@@ -10,6 +10,7 @@ permissions:
 jobs:
   windows:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { runner: windows-2025, target: x86_64-pc-windows-msvc, arch: x64 }
@@ -37,6 +38,7 @@ jobs:
           include-hidden-files: true
           path: .dist/*.msi
           if-no-files-found: error
+          overwrite: true
 
   ubuntu:
     runs-on: ubuntu-24.04
@@ -52,6 +54,7 @@ jobs:
           include-hidden-files: true
           path: .dist/*.deb
           if-no-files-found: error
+          overwrite: true
 
   fedora:
     runs-on: ubuntu-24.04
@@ -69,6 +72,7 @@ jobs:
           include-hidden-files: true
           path: .dist/*.rpm
           if-no-files-found: error
+          overwrite: true
 
   arch:
     runs-on: ubuntu-24.04
@@ -95,3 +99,24 @@ jobs:
           include-hidden-files: true
           path: .dist/*.pkg.tar.*
           if-no-files-found: error
+          overwrite: true
+
+  release-draft:
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    needs: [windows, ubuntu, fedora, arch]
+    runs-on: ubuntu-24.04
+    concurrency: ti-respire-release-draft
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/ti-respire-artifacts
+      - name: Upload packages to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 packaging/release-draft.py "$RUNNER_TEMP/ti-respire-artifacts"

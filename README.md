@@ -21,7 +21,7 @@ In der **Rechneransicht** kannst du mit der physischen Tastatur oder mit den Bil
 | Ubuntu x86‑64 | `.deb`, gebaut auf Ubuntu 24.04 |
 | Fedora x86‑64 | `.rpm`, gebaut auf Fedora 44 |
 | CachyOS und Arch x86‑64 | `.pkg.tar.zst` |
-| macOS Intel und Apple Silicon | Workflow für ein universelles `.dmg` ab macOS 12 |
+| macOS Intel und Apple Silicon | Manuelles Paketrezept für ein universelles `.dmg` ab macOS 12 |
 
 Unter Windows verwendet TI-ReSpire die bestehende WinUSB-Bindung. Schließe für Dateioperationen die TI-Schülersoftware, falls sie das Gerät gerade geöffnet hält. Unter Linux installiert das Paket die udev-Regel für den CX II. Stecke den Rechner nach der Installation erneut ein, damit die Regel für die aktive Desktop-Sitzung greift.
 
@@ -34,4 +34,4 @@ cargo run --release --locked
 
 `ti-respire-cli` eignet sich für Prüfungen ohne Oberfläche. `inspect` listet gespeicherte Definitionen, `build` erzeugt eine TNS aus einer oder mehreren TI‑Basic-Definitionen, und `device-info`, `device-list`, `push` und `pull` prüfen den Datenaustausch. `push` reserviert einen neuen Namen und verifiziert den Inhalt durch Rücklesen. `TI_RESPIRE_HOME` kann die Einstellungen, Entwürfe und Sicherungen für einen Testlauf in ein separates lokales Verzeichnis legen.
 
-Die Paketrezepte liegen unter `packaging`. Den Arch-Paketbau startest du mit `makepkg` im Ordner `packaging/linux`. Der CI-Workflow baut und testet die Zielplattformen auf den jeweiligen Runnern und packt beide macOS-Architekturen zusammen. Geräteabnahmen erfordern einen angeschlossenen CX II.
+Die Paketrezepte liegen unter `packaging`. Den Arch-Paketbau startest du mit `makepkg` im Ordner `packaging/linux`. GitHub Actions baut und testet Windows x64 und ARM64 sowie Ubuntu, Fedora und Arch auf x86-64. Bei einem Push auf den Standardbranch lädt der Workflow die erfolgreichen Pakete in den Release-Entwurf der Cargo-Version hoch. Geräteabnahmen erfordern einen angeschlossenen CX II.

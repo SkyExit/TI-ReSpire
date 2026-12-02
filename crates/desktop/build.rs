@@ -16,7 +16,8 @@ fn embed_icon() {
 
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"))
         .join("ti-respire.res");
-    let status = cc::windows_registry::find(&target, "rc.exe")
+    let host = env::var("HOST").expect("Cargo host");
+    let status = cc::windows_registry::find(&host, "rc.exe")
         .expect("Windows SDK resource compiler (rc.exe)")
         .current_dir("assets")
         .args(["/nologo", "/fo"])
