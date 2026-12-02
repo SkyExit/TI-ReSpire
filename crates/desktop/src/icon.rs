@@ -1,6 +1,6 @@
 use iced::advanced::widget::{Tree, Widget};
 use iced::advanced::{Layout, Renderer as _, layout, mouse, renderer};
-use iced::{Border, Color, Element, Length, Rectangle, Renderer, Size, Theme};
+use iced::{Border, Color, Element, Length, Rectangle, Renderer, Size, Theme, color, window};
 
 use crate::app::Message;
 
@@ -17,6 +17,11 @@ pub enum Icon {
 
 pub fn draw(icon: Icon, size: f32, color: Color) -> Element<'static, Message> {
     Element::new(Symbol { icon, size, color })
+}
+
+pub fn window() -> Option<window::Icon> {
+    let pixels = include_bytes!("../assets/ti-respire.rgba");
+    window::icon::from_rgba(pixels.to_vec(), 64, 64).ok()
 }
 
 struct Symbol {
@@ -46,7 +51,7 @@ impl Widget<Message, Theme, Renderer> for Symbol {
     ) {
         let bounds = layout.bounds();
         let scale = bounds.width.min(bounds.height) / 24.0;
-        let mut quad = |[x, y, width, height]: [f32; 4], stroke: f32, radius: f32| {
+        let mut quad = |[x, y, width, height]: [f32; 4], stroke: f32, radius: f32, color| {
             let frame = Rectangle {
                 x: bounds.x + x * scale,
                 y: bounds.y + y * scale,
@@ -54,13 +59,13 @@ impl Widget<Message, Theme, Renderer> for Symbol {
                 height: height * scale,
             };
             let border = Border::default()
-                .color(self.color)
+                .color(color)
                 .width(stroke * scale)
                 .rounded(radius * scale);
             let fill = if stroke > 0.0 {
                 Color::TRANSPARENT
             } else {
-                self.color
+                color
             };
             renderer.fill_quad(
                 renderer::Quad {
@@ -71,12 +76,35 @@ impl Widget<Message, Theme, Renderer> for Symbol {
                 fill,
             );
         };
-        match self.icon {
-            Icon::Mark => {
-                quad([6.0, 5.0, 6.5, 2.1], 0.0, 1.0);
-                quad([4.0, 11.0, 16.0, 2.1], 0.0, 1.0);
-                quad([12.0, 17.0, 6.5, 2.1], 0.0, 1.0);
+        if matches!(self.icon, Icon::Mark) {
+            let cream = color!(0xfff8e6);
+            let mint = color!(0x7ff5ad);
+            quad([0.0, 0.0, 24.0, 24.0], 0.0, 5.0, color!(0x184f47));
+            quad([5.6, 2.8, 12.8, 18.4], 1.0, 3.1, cream);
+            quad([7.5, 5.3, 9.0, 5.8], 0.8, 1.2, cream);
+            for (x, y) in [
+                (9.55, 6.85),
+                (10.15, 7.3),
+                (10.75, 7.75),
+                (10.15, 8.2),
+                (9.55, 8.65),
+            ] {
+                quad([x, y, 0.94, 0.94], 0.0, 0.45, mint);
             }
+            quad([12.1, 8.8, 2.4, 0.7], 0.0, 0.35, mint);
+            for (x, y, color) in [
+                (10.8, 12.2, cream),
+                (8.2, 14.8, cream),
+                (13.4, 14.8, cream),
+                (10.8, 17.4, mint),
+            ] {
+                quad([x, y, 2.4, 2.2], 0.0, 0.6, color);
+            }
+            return;
+        }
+        let mut quad = |bounds, stroke, radius| quad(bounds, stroke, radius, self.color);
+        match self.icon {
+            Icon::Mark => unreachable!(),
             Icon::Folder => {
                 quad([3.0, 6.0, 9.0, 4.0], 0.0, 1.2);
                 quad([3.0, 8.0, 18.0, 11.0], 1.7, 1.7);

@@ -1,6 +1,6 @@
 # TI-ReSpire
 
-TI-ReSpire bearbeitet TI‑Nspire-BASIC und verwaltet `.tns`-Dokumente auf dem PC und dem per USB angeschlossenen TI‑Nspire CX II. Die Rust-Desktopanwendung arbeitet offline. [Implementierungsplan](IMPLEMENTIERUNGSPLAN.md)
+TI-ReSpire bearbeitet TI-Nspire-BASIC und verwaltet `.tns`-Dokumente auf dem PC und dem per USB angeschlossenen TI-Nspire CX II. Die Bearbeitung funktioniert offline. Beim Start prüft TI-ReSpire im Hintergrund, ob auf GitHub eine neuere Version verfügbar ist. [Implementierungsplan](IMPLEMENTIERUNGSPLAN.md)
 
 ## Erste Bibliothek
 

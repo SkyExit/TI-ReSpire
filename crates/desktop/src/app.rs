@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use iced::futures::{SinkExt, StreamExt};
-use iced::widget::text_editor;
+use iced::widget::{pane_grid, text_editor};
 use iced::{Subscription, Task};
 use ti_basic::{Access, Diagnostic, Kind};
 use ti_library::{AppData, Draft, DraftOrigin, DraftWriter, Library};
@@ -14,7 +14,8 @@ use ti_usb::{Device, DeviceId, DevicePath};
 use crate::calculator::{self, Calculator};
 use crate::editor::{Editor, Field, Mode, Template};
 use crate::files::{FileAction, FileResult, Modal};
-use crate::math;
+use crate::listing::Listing;
+use crate::{math, updates};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -23,6 +24,12 @@ pub enum Page {
     Editor,
     Calculator,
     Drafts,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum EditorPane {
+    Problems,
+    Code,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +45,7 @@ pub enum EditorAction {
     Source(text_editor::Action),
     Field(Field, String),
     Line(usize),
+    FocusField(Field),
     AddLine(usize),
     DeleteLine,
     Template(Template),
@@ -52,6 +60,7 @@ pub enum Message {
     Page(Page),
     New,
     Editor(EditorAction),
+    ResizeEditor(pane_grid::ResizeEvent),
     Calculator(calculator::Action),
     Search(String),
     Scroll(usize, usize),
@@ -65,6 +74,8 @@ pub enum Message {
     Output(u64, String, Vec<String>, Option<String>, Option<Diagnostic>),
     Dismiss,
     FocusNext(bool),
+    ReleaseChecked(Option<String>),
+    OpenReleases,
 }
 
 #[derive(Debug, Clone)]
@@ -83,12 +94,14 @@ pub struct App {
     pub recovered: Vec<Draft>,
     pub library: Option<Library>,
     pub folder: Option<PathBuf>,
-    pub local_files: Vec<ti_library::Entry>,
+    pub local_files: Listing<ti_library::Entry>,
+    pub local_scanning: bool,
+    pub local_refresh_pending: bool,
     pub devices: Vec<Device>,
     pub selected_device: Option<DeviceId>,
     pub device_info: Option<ti_usb::Info>,
     pub device_folder: DevicePath,
-    pub device_files: Vec<ti_usb::Entry>,
+    pub device_files: Listing<ti_usb::Entry>,
     pub transferred: HashMap<DevicePath, SystemTime>,
     pub usb_busy: bool,
     pub file_busy: bool,
@@ -96,9 +109,11 @@ pub struct App {
     pub list_offset: usize,
     pub list_count: usize,
     pub editor: Option<Editor>,
+    pub editor_panes: pane_grid::State<EditorPane>,
     pub calculator: Calculator,
     pub notice: Option<Notice>,
     pub modal: Option<Modal>,
+    pub new_release: Option<String>,
 }
 
 impl App {
@@ -124,12 +139,14 @@ impl App {
             recovered: Vec::new(),
             library,
             folder,
-            local_files: Vec::new(),
+            local_files: Listing::default(),
+            local_scanning: false,
+            local_refresh_pending: false,
             devices: Vec::new(),
             selected_device: None,
             device_info: None,
             device_folder: DevicePath::root(),
-            device_files: Vec::new(),
+            device_files: Listing::default(),
             transferred: HashMap::new(),
             usb_busy: false,
             file_busy: false,
@@ -137,12 +154,22 @@ impl App {
             list_offset: 0,
             list_count: 28,
             editor: None,
+            editor_panes: pane_grid::State::with_configuration(pane_grid::Configuration::Split {
+                axis: pane_grid::Axis::Vertical,
+                ratio: 0.19,
+                a: Box::new(pane_grid::Configuration::Pane(EditorPane::Problems)),
+                b: Box::new(pane_grid::Configuration::Pane(EditorPane::Code)),
+            }),
             calculator: Calculator::default(),
             notice,
             modal: None,
+            new_release: None,
         };
 
-        let mut jobs = vec![state.refresh_local()];
+        let mut jobs = vec![
+            state.refresh_local(),
+            Task::perform(blocking::unblock(updates::check), Message::ReleaseChecked),
+        ];
         if let Some(path) = std::env::args_os()
             .nth(1)
             .map(PathBuf::from)
@@ -160,9 +187,9 @@ impl App {
         match message {
             Message::Page(page) => {
                 self.page = page;
-                self.search.clear();
-                self.list_offset = 0;
-                match page {
+                self.set_search(String::new());
+                let scroll = self.reset_scroll();
+                let task = match page {
                     Page::Device
                         if self.selected_device.is_some() && self.device_files.is_empty() =>
                     {
@@ -177,7 +204,8 @@ impl App {
                     }
                     Page::Calculator => iced::widget::operation::focus(calculator::INPUT_ID),
                     _ => Task::none(),
-                }
+                };
+                Task::batch([scroll, task])
             }
             Message::New => {
                 if self.file_busy {
@@ -192,9 +220,14 @@ impl App {
                 Task::none()
             }
             Message::Editor(action) => self.edit(action),
+            Message::ResizeEditor(event) => {
+                self.editor_panes
+                    .resize(event.split, event.ratio.clamp(0.16, 0.36));
+                Task::none()
+            }
             Message::Calculator(action) => self.calculate(action),
             Message::Search(text) => {
-                self.search = text;
+                self.set_search(text);
                 self.reset_scroll()
             }
             Message::Scroll(offset, count) => {
@@ -222,7 +255,7 @@ impl App {
                         if next != self.selected_device {
                             self.selected_device = next;
                             self.device_folder = DevicePath::root();
-                            self.device_files.clear();
+                            self.device_files = Listing::default();
                             self.device_info = None;
                             self.transferred.clear();
                             if self.page == Page::Device && next.is_some() {
@@ -246,7 +279,7 @@ impl App {
                 }
                 self.selected_device = Some(id);
                 self.device_folder = DevicePath::root();
-                self.device_files.clear();
+                self.device_files = Listing::default();
                 self.device_info = None;
                 self.transferred.clear();
                 self.refresh_device()
@@ -282,6 +315,13 @@ impl App {
                     iced::widget::operation::focus_next()
                 }
             }
+            Message::ReleaseChecked(release) => {
+                self.new_release = release;
+                Task::none()
+            }
+            Message::OpenReleases => {
+                Task::future(blocking::unblock(updates::open_releases)).discard()
+            }
         }
     }
 
@@ -314,6 +354,18 @@ impl App {
     pub fn reset_scroll(&mut self) -> Task<Message> {
         self.list_offset = 0;
         iced::widget::operation::snap_to(LIST_ID, iced::widget::scrollable::RelativeOffset::START)
+    }
+
+    pub fn set_search(&mut self, text: String) {
+        let query = text.to_lowercase();
+        self.local_files
+            .filter(if self.page == Page::Local { &query } else { "" });
+        self.device_files.filter(if self.page == Page::Device {
+            &query
+        } else {
+            ""
+        });
+        self.search = text;
     }
 
     pub fn success(&mut self, value: impl Into<String>) {
@@ -380,6 +432,12 @@ impl App {
                 task = iced::widget::operation::focus(format!("code-{line}-0"));
                 Ok(())
             }
+            EditorAction::FocusField(field) => {
+                editor.selected_line = field.line;
+                task = iced::widget::operation::focus(field.id());
+                editor.field = Some(field);
+                Ok(())
+            }
             EditorAction::AddLine(line) => {
                 editor.add_line(line);
                 if editor.mode == Mode::Inline {
@@ -395,7 +453,7 @@ impl App {
             EditorAction::Template(template) => {
                 if let Some((line, col)) = editor.template(template)
                     && let Some(routine) = editor.routine()
-                    && let Some(range) = crate::editor::line_range(&routine.body, line)
+                    && let Some(range) = editor.line_range(line)
                 {
                     let field = math::diagnostic_field(&routine.body[range], col);
                     task = iced::widget::operation::focus(format!("code-{line}-{field}"));
@@ -413,8 +471,7 @@ impl App {
             EditorAction::Diagnostic => {
                 if let Some(diagnostic) = editor.diagnostic.clone()
                     && let Some(routine) = editor.routine()
-                    && let Some(line) =
-                        crate::editor::line_range(&routine.body, diagnostic.line.saturating_sub(1))
+                    && let Some(line) = editor.line_range(diagnostic.line.saturating_sub(1))
                 {
                     let line_number = diagnostic.line.saturating_sub(1);
                     let column = diagnostic

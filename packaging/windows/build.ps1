@@ -21,7 +21,8 @@ $metadata = cargo metadata --format-version 1 --no-deps --locked --manifest-path
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $metadata = $metadata | ConvertFrom-Json
 $version = ($metadata.packages | Where-Object name -eq 'ti-respire').version
+$productVersion = ($version -split '[-+]', 2)[0]
 [IO.Directory]::CreateDirectory($OutputDirectory) | Out-Null
 $output = Join-Path $OutputDirectory "TI-ReSpire-$version-windows-$Architecture.msi"
-& $Wix build -arch $Architecture -d "ProductVersion=$version" -d "BinaryDir=$binaries" -d "SourceDir=$repository" -out $output (Join-Path $PSScriptRoot 'package.wxs')
+& $Wix build -arch $Architecture -d "ProductVersion=$productVersion" -d "BinaryDir=$binaries" -d "SourceDir=$repository" -out $output (Join-Path $PSScriptRoot 'package.wxs')
 exit $LASTEXITCODE

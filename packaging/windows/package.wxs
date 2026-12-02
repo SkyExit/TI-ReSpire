@@ -4,13 +4,15 @@
            UpgradeCode="F0C95C3E-F899-4344-82DC-F514922589B9" Scope="perMachine" Language="1033">
     <MajorUpgrade DowngradeErrorMessage="A newer version of TI-ReSpire is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <Icon Id="TiRespireIcon" SourceFile="$(var.SourceDir)\crates\desktop\assets\ti-respire.ico" />
+    <Property Id="ARPPRODUCTICON" Value="TiRespireIcon" />
 
     <StandardDirectory Id="ProgramFiles6432Folder">
       <Directory Id="INSTALLFOLDER" Name="TI-ReSpire">
         <Component Id="Desktop" Guid="*">
           <File Id="TiRespireExe" Source="$(var.BinaryDir)\ti-respire.exe" KeyPath="yes">
             <Shortcut Id="TiRespireStart" Directory="ProgramMenuFolder" Name="TI-ReSpire"
-                      Advertise="yes" WorkingDirectory="INSTALLFOLDER" />
+                      Advertise="yes" WorkingDirectory="INSTALLFOLDER" Icon="TiRespireIcon" />
           </File>
         </Component>
         <Component Id="CommandLine" Guid="*">

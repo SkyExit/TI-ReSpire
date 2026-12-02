@@ -1,7 +1,7 @@
 use std::ops::Range;
 
-use iced::widget::{Column, Row, Space, container, text, text_input};
-use iced::{Alignment, Border, Color, Element, Length};
+use iced::widget::{Column, Row, Space, container, mouse_area, text, text_input};
+use iced::{Alignment, Border, Color, Element, Length, mouse};
 use ti_basic::{Expr, ExprKind, expression_layout};
 
 use crate::app::{EditorAction, Message};
@@ -9,7 +9,7 @@ use crate::editor::Field;
 use crate::ui::{CODE, FOCUS};
 
 #[derive(Debug)]
-enum Part {
+pub enum Part {
     Text {
         range: Range<usize>,
         operand: bool,
@@ -112,7 +112,7 @@ fn shape(expr: &Expr) -> Part {
     }
 }
 
-fn layout(line: &str) -> Vec<Part> {
+pub fn layout(line: &str) -> Vec<Part> {
     split(0..line.len(), &expression_layout(line), false, false)
 }
 
@@ -158,24 +158,26 @@ pub fn diagnostic_field(line: &str, column: usize) -> usize {
 }
 
 pub fn line(
+    pieces: &[Part],
     source: &str,
     start: usize,
     number: usize,
     editable: bool,
+    active: bool,
     highlight: bool,
 ) -> Element<'static, Message> {
-    let pieces = layout(source);
-    let full = matches!(pieces.as_slice(), [Part::Text { .. }]);
+    let full = matches!(pieces, [Part::Text { .. }]);
     let mut builder = Render {
         source,
         start,
         number,
         index: 0,
         editable,
+        active,
         highlight,
         font_size: 15,
     };
-    builder.row(&pieces, full)
+    builder.row(pieces, full)
 }
 
 pub fn display(source: &str, font_size: u32) -> Element<'static, Message> {
@@ -185,6 +187,7 @@ pub fn display(source: &str, font_size: u32) -> Element<'static, Message> {
         number: 0,
         index: 0,
         editable: false,
+        active: false,
         highlight: false,
         font_size,
     };
@@ -197,6 +200,7 @@ struct Render<'a> {
     number: usize,
     index: usize,
     editable: bool,
+    active: bool,
     highlight: bool,
     font_size: u32,
 }
@@ -276,6 +280,38 @@ impl Render<'_> {
                 };
                 let highlight = self.highlight;
                 let operand = *operand;
+                if !self.active {
+                    return mouse_area(
+                        container(
+                            text(
+                                if input.is_empty() && operand {
+                                    "□"
+                                } else {
+                                    input
+                                }
+                                .to_owned(),
+                            )
+                            .font(CODE)
+                            .size(self.font_size)
+                            .wrapping(text::Wrapping::None),
+                        )
+                        .width(width)
+                        .padding([3, 5])
+                        .clip(true)
+                        .style(move |theme| {
+                            let style =
+                                field_style(theme, text_input::Status::Active, operand, highlight);
+                            container::Style {
+                                background: Some(style.background),
+                                border: style.border,
+                                ..Default::default()
+                            }
+                        }),
+                    )
+                    .interaction(mouse::Interaction::Text)
+                    .on_press(Message::Editor(EditorAction::FocusField(field)))
+                    .into();
+                }
                 text_input(if operand { "□" } else { "" }, input)
                     .id(field.id())
                     .width(width)

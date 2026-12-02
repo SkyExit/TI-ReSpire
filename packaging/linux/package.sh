@@ -6,6 +6,7 @@ binaries=$(realpath "$2")
 out=$(realpath -m "$3")
 repository=$(cd "$(dirname "$0")/../.." && pwd)
 version=$(awk -F '"' '/^version = "/ {print $2; exit}' "$repository/Cargo.toml")
+version=${version/-/~}
 mkdir -p "$out"
 
 case "$format" in
@@ -29,7 +30,7 @@ Section: education
 Priority: optional
 Architecture: amd64
 Maintainer: TI-ReSpire contributors <ti-respire@localhost>
-Depends: libc6 (>= $runtime_libc), libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcb1, libwayland-client0, fontconfig, xdg-desktop-portal, udev
+Depends: libc6 (>= $runtime_libc), libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcb1, libwayland-client0, fontconfig, xdg-desktop-portal, xdg-utils, curl, udev
 Description: TI-Nspire CX II TI-Basic and TNS editor
  Edit native TNS documents, organize ordinary folders, test TI-Basic
  locally and transfer documents to a TI-Nspire CX II handheld over USB.

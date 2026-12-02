@@ -1,8 +1,12 @@
-use iced::widget::{Column, Space, button, column, container, row, scrollable, text, text_editor};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+
+use iced::widget::{
+    Space, button, column, container, keyed_column, pane_grid, row, scrollable, text, text_editor,
+};
 use iced::{Alignment, Border, Element, Length};
 use ti_basic::{Access, Kind};
 
-use crate::app::{App, CODE_ID, EditorAction as Edit, Message};
+use crate::app::{App, CODE_ID, EditorAction as Edit, EditorPane, Message};
 use crate::editor::{Editor, LINES_PER_PAGE, Mode, Template};
 use crate::files::FileAction as File;
 use crate::math;
@@ -54,20 +58,31 @@ pub fn document(app: &App) -> Element<'_, Message> {
         ),
     ]
     .spacing(7);
-    let dimensions = panel(
-        row![
-            tree(editor),
-            container(Space::new().width(1).height(Length::Fill))
-                .style(|_| container::background(BORDER)),
-            code(app, editor),
-        ]
-        .height(Length::Fill),
-        PANEL,
-        8,
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .clip(true);
+    let panes = pane_grid(&app.editor_panes, |_, pane, _| {
+        let body = match pane {
+            EditorPane::Problems => tree(editor),
+            EditorPane::Code => code(app, editor),
+        };
+        pane_grid::Content::new(container(body).clip(true))
+    })
+    .spacing(1)
+    .min_size(132)
+    .on_resize(9, Message::ResizeEditor)
+    .style(|theme| {
+        let line = pane_grid::Line {
+            color: FOCUS,
+            width: 1.0,
+        };
+        pane_grid::Style {
+            hovered_split: line,
+            picked_split: line,
+            ..pane_grid::default(theme)
+        }
+    });
+    let dimensions = panel(panes, BORDER, 8)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true);
     content(column![
         row![heading(title, editor.origin_label()), tools]
             .spacing(10)
@@ -132,7 +147,7 @@ fn tree(editor: &Editor) -> Element<'_, Message> {
     let contents = column![
         text("Probleme").font(SEMIBOLD).size(16),
         divider(BORDER),
-        scrollable(list.spacing(3))
+        scrollable(list.spacing(3).clip(true))
             .height(Length::Fill)
             .width(Length::Fill),
         divider(BORDER),
@@ -156,7 +171,7 @@ fn tree(editor: &Editor) -> Element<'_, Message> {
     .padding([13, 10]);
     container(contents)
         .style(|_| container::background(FIELD))
-        .width(166)
+        .width(Length::Fill)
         .height(Length::Fill)
         .into()
 }
@@ -326,6 +341,7 @@ fn code<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
             .placeholder("TI-Basic")
             .font(CODE)
             .size(15)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
             .padding(11)
             .height(Length::Fill)
             .on_action(|action| Message::Editor(Edit::Source(action)))
@@ -397,6 +413,7 @@ fn code<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
     )
     .width(Length::Fill)
     .height(Length::Fill)
+    .style(|_| container::background(PANEL))
     .into()
 }
 
@@ -419,42 +436,41 @@ fn segment(label: &str, active: bool, enabled: bool, edit: Edit) -> Element<'sta
 
 fn inline<'a>(editor: &'a Editor, source: &'a str, editable: bool) -> Element<'a, Message> {
     let selected_page = editor.selected_line / LINES_PER_PAGE;
-    let mut count = 0;
-    let mut offset = 0;
-    let mut lines = Column::new().width(Length::Fill).spacing(3);
-    for (index, line) in source.split('\n').enumerate() {
-        count += 1;
-        if index / LINES_PER_PAGE == selected_page {
-            let selected = editor.selected_line == index;
-            let number = button(
-                text(format!("{}", index + 1))
-                    .font(CODE)
-                    .size(12)
-                    .color(if selected { GREEN } else { MUTED }),
-            )
-            .padding([3, 5])
-            .width(38)
-            .on_press(Message::Editor(Edit::Line(index)))
-            .style(|_, status| button_style(Tone::Quiet, status));
-            let bad_line = editor
-                .diagnostic
-                .as_ref()
-                .is_some_and(|diagnostic| diagnostic.line == index + 1);
-            let formula = math::line(line, offset, index, editable, bad_line);
-            let row = row![number, formula]
-                .align_y(Alignment::Center)
-                .spacing(5)
-                .padding([2, 4]);
-            lines = lines.push(container(row).width(Length::Fill).style(move |_| {
-                container::background(if selected {
-                    TINT.scale_alpha(0.58)
-                } else {
-                    FIELD
-                })
-            }));
-        }
-        offset += line.len() + 1;
-    }
+    let count = editor.line_count();
+    let first = selected_page * LINES_PER_PAGE;
+    let last = (first + LINES_PER_PAGE).min(count);
+    let bad_line = editor.diagnostic.as_ref().map(|diagnostic| diagnostic.line);
+    let lines = iced::widget::Column::with_children((first..last).map(|index| {
+        let range = editor.line_range(index).expect("indexed source line");
+        let line = &source[range.clone()];
+        let selected = editor.selected_line == index;
+        inline_line(
+            editor.formula(index, line),
+            line,
+            range.start,
+            index,
+            editable,
+            selected,
+            bad_line == Some(index + 1),
+        )
+    }))
+    .width(Length::Fill)
+    .padding(5)
+    .spacing(3)
+    .clip(true);
+    let document_id = BuildHasherDefault::<DefaultHasher>::default().hash_one(&editor.id);
+    let scroller = keyed_column([(
+        (
+            document_id,
+            editor.problem,
+            editor.definition,
+            selected_page,
+        ),
+        scrollable(lines)
+            .height(Length::Fill)
+            .width(Length::Fill)
+            .into(),
+    )]);
 
     let nav = row![
         action_if(
@@ -489,7 +505,7 @@ fn inline<'a>(editor: &'a Editor, source: &'a str, editable: bool) -> Element<'a
         nav
     };
     column![
-        panel(scrollable(lines.padding(5)).height(Length::Fill), FIELD, 7)
+        panel(scroller, FIELD, 7)
             .width(Length::Fill)
             .height(Length::Fill),
         nav,
@@ -497,4 +513,40 @@ fn inline<'a>(editor: &'a Editor, source: &'a str, editable: bool) -> Element<'a
     .spacing(5)
     .height(Length::Fill)
     .into()
+}
+
+fn inline_line(
+    parts: &[math::Part],
+    line: &str,
+    offset: usize,
+    index: usize,
+    editable: bool,
+    selected: bool,
+    highlight: bool,
+) -> Element<'static, Message> {
+    let number = button(
+        text((index + 1).to_string())
+            .font(CODE)
+            .size(12)
+            .color(if selected { GREEN } else { MUTED }),
+    )
+    .padding([3, 5])
+    .width(38)
+    .on_press(Message::Editor(Edit::Line(index)))
+    .style(|_, status| button_style(Tone::Quiet, status));
+    let formula = math::line(parts, line, offset, index, editable, selected, highlight);
+    let row = row![number, formula]
+        .align_y(Alignment::Center)
+        .spacing(5)
+        .padding([2, 4]);
+    container(row)
+        .width(Length::Fill)
+        .style(move |_| {
+            container::background(if selected {
+                TINT.scale_alpha(0.58)
+            } else {
+                FIELD
+            })
+        })
+        .into()
 }

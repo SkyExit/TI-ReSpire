@@ -2957,7 +2957,7 @@ dependencies = [
 
 [[package]]
 name = "ti-basic"
-version = "0.2.0"
+version = "0.2.0-BETA"
 dependencies = [
  "num-bigint",
  "num-rational",
@@ -2968,7 +2968,7 @@ dependencies = [
 
 [[package]]
 name = "ti-library"
-version = "0.2.0"
+version = "0.2.0-BETA"
 dependencies = [
  "directories",
  "notify",
@@ -2982,13 +2982,18 @@ dependencies = [
 
 [[package]]
 name = "ti-respire"
-version = "0.2.0"
+version = "0.2.0-BETA"
 dependencies = [
  "anyhow",
+ "blocking",
+ "cc",
  "chrono",
  "futures-lite",
  "iced",
  "rfd",
+ "semver",
+ "serde",
+ "serde_json",
  "sha2",
  "ti-basic",
  "ti-library",
@@ -2998,7 +3003,7 @@ dependencies = [
 
 [[package]]
 name = "ti-tns"
-version = "0.2.0"
+version = "0.2.0-BETA"
 dependencies = [
  "crc32fast",
  "des",
@@ -3010,7 +3015,7 @@ dependencies = [
 
 [[package]]
 name = "ti-usb"
-version = "0.2.0"
+version = "0.2.0-BETA"
 dependencies = [
  "nusb",
  "sha2",

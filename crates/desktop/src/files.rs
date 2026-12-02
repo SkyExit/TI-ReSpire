@@ -7,6 +7,7 @@ use ti_usb::{DeviceId, DevicePath};
 
 use crate::app::{App, Message, Page};
 use crate::editor::{Editor, stem};
+use crate::listing::Listing;
 
 #[derive(Debug, Clone)]
 pub enum FileAction {
@@ -108,7 +109,7 @@ impl From<ti_tns::Error> for SaveFailure {
 #[derive(Debug, Clone)]
 pub enum FileResult {
     Library(Option<Library>),
-    Local(PathBuf, Result<Vec<Entry>, String>),
+    Local(PathBuf, Result<Listing<Entry>, String>),
     Open(Result<Option<Opened>, String>),
     Copy(Result<Option<PathBuf>, String>),
     Destination(Option<PathBuf>),
@@ -117,7 +118,7 @@ pub enum FileResult {
     UsbList(
         DeviceId,
         DevicePath,
-        Result<(Option<ti_usb::Info>, Vec<ti_usb::Entry>), String>,
+        Result<(Option<ti_usb::Info>, Listing<ti_usb::Entry>), String>,
     ),
     UsbOpen(Result<Opened, String>),
     UsbFolder(Result<DevicePath, String>),
@@ -160,7 +161,10 @@ impl App {
                 self.file_busy = true;
                 Task::future(async move {
                     let result = match dialog().pick_file().await {
-                        Some(handle) => open_local(handle.path().to_owned()).map(Some),
+                        Some(handle) => {
+                            let path = handle.path().to_owned();
+                            blocking::unblock(move || open_local(path)).await.map(Some)
+                        }
                         None => Ok(None),
                     };
                     Message::FileResult(FileResult::Open(result))
@@ -168,15 +172,16 @@ impl App {
             }
             FileAction::OpenLocal(path) => {
                 self.file_busy = true;
-                Task::future(async move {
-                    Message::FileResult(FileResult::Open(open_local(path).map(Some)))
-                })
+                Task::perform(
+                    blocking::unblock(move || open_local(path).map(Some)),
+                    |result| Message::FileResult(FileResult::Open(result)),
+                )
             }
             FileAction::OpenRemote(path) => self.open_remote(path),
             FileAction::Folder(path) => {
                 self.folder = Some(path);
-                self.search.clear();
-                self.local_files.clear();
+                self.set_search(String::new());
+                self.local_files = Listing::default();
                 let scroll = self.reset_scroll();
                 Task::batch([scroll, self.refresh_local()])
             }
@@ -185,8 +190,8 @@ impl App {
                     return Task::none();
                 }
                 self.device_folder = path;
-                self.device_files.clear();
-                self.search.clear();
+                self.device_files = Listing::default();
+                self.set_search(String::new());
                 let scroll = self.reset_scroll();
                 Task::batch([scroll, self.refresh_device()])
             }
@@ -350,11 +355,20 @@ impl App {
             }
             FileResult::Library(None) => {}
             FileResult::Local(folder, files) => {
+                self.local_scanning = false;
                 if self.folder.as_ref() == Some(&folder) {
                     match files {
-                        Ok(files) => self.local_files = files,
+                        Ok(mut files) => {
+                            if self.page == Page::Local {
+                                files.filter(&self.search.to_lowercase());
+                            }
+                            self.local_files = files;
+                        }
                         Err(error) => self.error(error),
                     }
+                }
+                if std::mem::take(&mut self.local_refresh_pending) {
+                    return self.refresh_local();
                 }
             }
             FileResult::Open(result) => {
@@ -415,9 +429,12 @@ impl App {
                 self.usb_busy = false;
                 if self.selected_device == Some(device) && self.device_folder == folder {
                     match result {
-                        Ok((info, files)) => {
+                        Ok((info, mut files)) => {
                             if let Some(info) = info {
                                 self.device_info = Some(info);
+                            }
+                            if self.page == Page::Device {
+                                files.filter(&self.search.to_lowercase());
                             }
                             self.device_files = files;
                         }
@@ -482,14 +499,23 @@ impl App {
         }
     }
 
-    pub fn refresh_local(&self) -> Task<Message> {
-        let Some((library, folder)) = self.library.clone().zip(self.folder.clone()) else {
+    pub fn refresh_local(&mut self) -> Task<Message> {
+        let Some((library, folder)) = self.library.as_ref().zip(self.folder.as_ref()) else {
             return Task::none();
         };
-        Task::future(async move {
-            let result = library.list(&folder).map_err(|error| error.to_string());
+        if self.local_scanning {
+            self.local_refresh_pending = true;
+            return Task::none();
+        }
+        let (library, folder) = (library.clone(), folder.clone());
+        self.local_scanning = true;
+        Task::future(blocking::unblock(move || {
+            let result = library
+                .list(&folder)
+                .map(|files| Listing::new(files, |entry| Some(entry.name.to_lowercase())))
+                .map_err(|error| error.to_string());
             Message::FileResult(FileResult::Local(folder, result))
-        })
+        }))
     }
 
     fn save(&mut self, copy: bool) -> Task<Message> {

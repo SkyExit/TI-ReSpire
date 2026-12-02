@@ -40,6 +40,27 @@ fn create_edit_and_reopen_stored_library_definitions() {
 }
 
 #[test]
+fn reads_compact_and_mixed_statement_separators_as_lines() {
+    let source = r#"x:=2:Disp "a:""b":© keep: this"#;
+    let value = format!("Prgm:{source}\r\n:\r:Disp x:EndPrgm");
+    let xml = format!("<e t=\"7\"><n>demo</n><v>{}</v></e>", xml::text(&value));
+    let root = xml::parse(&xml).unwrap();
+    let routine = program::read(&root, &xml).unwrap().unwrap().routine;
+    assert_eq!(
+        routine.body,
+        "x:=2\nDisp \"a:\"\"b\"\n© keep: this\n\nDisp x"
+    );
+
+    let stored = format!("Define demo()=\n {value}");
+    let card = format!(
+        "<data><dirty>0</dirty><laststoredexpr>{}</laststoredexpr></data>",
+        xml::text(&stored)
+    );
+    let editor = xml::parse(&card).unwrap();
+    assert!(program::draft_matches(&editor, &card, &routine));
+}
+
+#[test]
 fn foreign_card_same_problem_and_second_problem_are_byte_preserved() {
     let notes = "<card clay=\"0\"><wdgt type=\"TI.Notepad\" ver=\"2.0\"><opaque>©&amp; α</opaque></wdgt></card>";
     let p1 = format!(

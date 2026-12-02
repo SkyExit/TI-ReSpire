@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::Path;
@@ -8,6 +9,8 @@ use iced::widget::text_editor::{self, Action, Cursor, Edit, Position};
 use ti_basic::{Access, Diagnostic, Kind, Routine, compile};
 use ti_library::{Draft, DraftOrigin, Recovery};
 use ti_tns::Document;
+
+use crate::math;
 
 pub const LINES_PER_PAGE: usize = 70;
 
@@ -69,8 +72,14 @@ pub struct Editor {
     pub checked: bool,
     pub revision: u64,
     pub dirty: bool,
+    lines: Vec<SourceLine>,
     undo: VecDeque<String>,
     redo: VecDeque<String>,
+}
+
+struct SourceLine {
+    range: Range<usize>,
+    formula: OnceCell<Vec<math::Part>>,
 }
 
 impl Editor {
@@ -93,6 +102,7 @@ impl Editor {
             checked: false,
             revision: 0,
             dirty: false,
+            lines: Vec::new(),
             undo: VecDeque::new(),
             redo: VecDeque::new(),
         };
@@ -187,8 +197,7 @@ impl Editor {
     }
 
     fn reset_selection(&mut self) {
-        self.source =
-            text_editor::Content::with_text(self.routine().map_or("", |routine| &routine.body));
+        self.refresh_body_view();
         self.params = self
             .routine()
             .map_or_else(String::new, |routine| routine.params.join(", "));
@@ -198,6 +207,48 @@ impl Editor {
         self.checked = false;
         self.undo.clear();
         self.redo.clear();
+    }
+
+    fn refresh_body_view(&mut self) {
+        self.reindex_lines();
+        self.source = if self.mode == Mode::Source {
+            text_editor::Content::with_text(self.routine().map_or("", |routine| &routine.body))
+        } else {
+            text_editor::Content::new()
+        };
+    }
+
+    fn reindex_lines(&mut self) {
+        let body = self
+            .document
+            .problems
+            .get(self.problem)
+            .and_then(|problem| problem.definitions.get(self.definition))
+            .map_or("", |definition| definition.routine.body.as_str());
+        let mut start = 0;
+        self.lines.clear();
+        self.lines.extend(body.split('\n').map(|line| {
+            let range = start..start + line.len();
+            start = range.end + 1;
+            SourceLine {
+                range,
+                formula: OnceCell::new(),
+            }
+        }));
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn line_range(&self, line: usize) -> Option<Range<usize>> {
+        Some(self.lines.get(line)?.range.clone())
+    }
+
+    pub fn formula(&self, index: usize, source: &str) -> &[math::Part] {
+        self.lines[index]
+            .formula
+            .get_or_init(|| math::layout(source))
     }
 
     fn selected_mut(&mut self) -> Option<&mut Routine> {
@@ -297,8 +348,10 @@ impl Editor {
         let old = std::mem::replace(&mut routine.body, body);
         push_history(&mut self.undo, old);
         self.redo.clear();
-        if update_source && self.mode == Mode::Source {
-            self.source = text_editor::Content::with_text(self.routine().map_or("", |r| &r.body));
+        if update_source {
+            self.refresh_body_view();
+        } else {
+            self.reindex_lines();
         }
         self.changed();
     }
@@ -309,10 +362,11 @@ impl Editor {
         }
         self.mode = mode;
         if mode == Mode::Source {
-            self.source = text_editor::Content::with_text(self.routine().map_or("", |r| &r.body));
+            self.refresh_body_view();
             self.goto(self.selected_line, 0);
         } else {
             self.selected_line = self.source.cursor().position.line;
+            self.source = text_editor::Content::new();
         }
         self.field = None;
     }
@@ -378,7 +432,7 @@ impl Editor {
         let Some(routine) = self.routine() else {
             return;
         };
-        let Some(range) = line_range(&routine.body, line) else {
+        let Some(range) = self.line_range(line) else {
             return;
         };
         let mut updated = routine.body.clone();
@@ -395,7 +449,7 @@ impl Editor {
         let Some(routine) = self.routine() else {
             return;
         };
-        let Some(range) = line_range(&routine.body, self.selected_line) else {
+        let Some(range) = self.line_range(self.selected_line) else {
             return;
         };
         let removed = if routine.body.as_bytes().get(range.end) == Some(&b'\n') {
@@ -406,9 +460,7 @@ impl Editor {
         let mut body = routine.body.clone();
         body.replace_range(removed, "");
         self.replace_body(body, true);
-        let last = self
-            .routine()
-            .map_or(0, |routine| routine.body.matches('\n').count());
+        let last = self.line_count() - 1;
         self.selected_line = self.selected_line.min(last);
         self.field = None;
     }
@@ -425,7 +477,7 @@ impl Editor {
             None
         } else {
             let routine = self.routine()?;
-            let line = line_range(&routine.body, self.selected_line)?;
+            let line = self.line_range(self.selected_line)?;
             let range = match &self.field {
                 Some(field) if field.line == self.selected_line => field.range.clone(),
                 _ => line.end..line.end,
@@ -475,10 +527,8 @@ impl Editor {
             };
             let old = std::mem::replace(&mut routine.body, body);
             push_history(if redo { &mut self.undo } else { &mut self.redo }, old);
-            self.source = text_editor::Content::with_text(self.routine().map_or("", |r| &r.body));
-            let last = self
-                .routine()
-                .map_or(0, |routine| routine.body.matches('\n').count());
+            self.refresh_body_view();
+            let last = self.line_count() - 1;
             self.selected_line = self.selected_line.min(last);
             self.field = None;
             self.changed();
@@ -496,13 +546,15 @@ impl Editor {
     pub fn goto(&mut self, line: usize, byte_column: usize) {
         self.selected_line = line;
         self.field = None;
-        self.source.move_to(Cursor {
-            position: Position {
-                line,
-                column: byte_column,
-            },
-            selection: None,
-        });
+        if self.mode == Mode::Source {
+            self.source.move_to(Cursor {
+                position: Position {
+                    line,
+                    column: byte_column,
+                },
+                selection: None,
+            });
+        }
     }
 
     pub fn save_as(&mut self, document: Document, path: &Path) {
@@ -510,6 +562,12 @@ impl Editor {
         self.origin = DraftOrigin::Local(path.to_owned());
         self.base = document.original_shared();
         self.document = document;
+        self.refresh_body_view();
+        self.selected_line = self.selected_line.min(self.line_count() - 1);
+        self.field = None;
+        if self.mode == Mode::Source {
+            self.goto(self.selected_line, 0);
+        }
         self.dirty = false;
         self.id = Draft::id();
     }
@@ -520,18 +578,6 @@ pub fn stem(path: &Path) -> String {
         .and_then(|name| name.to_str())
         .unwrap_or("dokument")
         .into()
-}
-
-pub fn line_range(body: &str, target: usize) -> Option<Range<usize>> {
-    let mut start = 0;
-    for (index, line) in body.split('\n').enumerate() {
-        let end = start + line.len();
-        if index == target {
-            return Some(start..end);
-        }
-        start = end + 1;
-    }
-    None
 }
 
 fn push_history(history: &mut VecDeque<String>, snapshot: String) {

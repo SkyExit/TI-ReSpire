@@ -9,10 +9,14 @@ description = "TI-Nspire CX II CAS document and TI-Basic editor"
 
 [dependencies]
 anyhow.workspace = true
+blocking.workspace = true
 chrono.workspace = true
 futures-lite.workspace = true
 iced.workspace = true
 rfd.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 ti-basic.workspace = true
 ti-tns.workspace = true
@@ -21,3 +25,6 @@ ti-library.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+cc = "1"

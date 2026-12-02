@@ -31,7 +31,10 @@ impl App {
                 } else {
                     None
                 };
-                let entries = session.list(&folder)?;
+                let entries = crate::listing::Listing::new(session.list(&folder)?, |entry| {
+                    let name = entry.path.name().to_ascii_lowercase();
+                    (entry.folder || name.ends_with(".tns")).then_some(name)
+                });
                 Ok((info, entries))
             })()
             .map_err(usb_error);

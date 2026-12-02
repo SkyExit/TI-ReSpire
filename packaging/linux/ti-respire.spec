@@ -5,7 +5,7 @@ Version: %{version_arg}
 Release: 1%{?dist}
 Summary: TI-Nspire CX II TI-Basic and TNS editor
 License: MIT
-Requires: libxkbcommon, libxkbcommon-x11, libX11, libxcb, libwayland-client, fontconfig, xdg-desktop-portal, systemd-udev
+Requires: libxkbcommon, libxkbcommon-x11, libX11, libxcb, libwayland-client, fontconfig, xdg-desktop-portal, xdg-utils, curl, systemd-udev
 ExclusiveArch: x86_64
 
 %description
@@ -26,7 +26,7 @@ bash "%{repository}/packaging/linux/install.sh" "%{binaries}" "%{buildroot}" "%{
 %{_bindir}/ti-respire-cli
 %{_udevrulesdir}/60-ti-respire.rules
 %{_datadir}/applications/ti-respire.desktop
-%{_datadir}/icons/hicolor/scalable/apps/ti-respire.svg
+%{_datadir}/icons/hicolor/512x512/apps/ti-respire.png
 %{_datadir}/mime/packages/ti-respire.xml
 %dir %{_datadir}/licenses/ti-respire
 %license %{_datadir}/licenses/ti-respire/LICENSE

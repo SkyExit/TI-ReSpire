@@ -6,10 +6,12 @@ mod device;
 mod editor;
 mod files;
 mod icon;
+mod listing;
 mod math;
 mod ui;
 mod ui_calculator;
 mod ui_editor;
+mod updates;
 
 fn main() -> iced::Result {
     iced::application(app::App::boot, app::App::update, ui::view)
@@ -24,6 +26,7 @@ fn main() -> iced::Result {
             size: iced::Size::new(1230.0, 840.0),
             min_size: Some(iced::Size::new(920.0, 610.0)),
             position: iced::window::Position::Centered,
+            icon: icon::window(),
             ..Default::default()
         })
         .run()

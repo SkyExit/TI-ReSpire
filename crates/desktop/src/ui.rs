@@ -9,6 +9,7 @@ use std::time::SystemTime;
 use crate::app::{App, LIST_ID, Message, Page};
 use crate::files::{FileAction as File, Modal};
 use crate::icon::{self, Icon};
+use crate::updates;
 
 pub const BG: Color = color!(0xf5f3ed);
 pub const RAIL: Color = color!(0x20312b);
@@ -78,11 +79,7 @@ fn rail(app: &App) -> Element<'_, Message> {
         (Page::Calculator, "Rechneransicht", Icon::Calculator),
     ];
     let logo = row![
-        container(icon::draw(Icon::Mark, 23.0, RAIL))
-            .padding(5)
-            .style(|_| {
-                container::background(color!(0xc9ded0)).border(Border::default().rounded(7))
-            }),
+        icon::draw(Icon::Mark, 34.0, RAIL),
         text("TI-ReSpire").font(SEMIBOLD).size(23).color(RAIL_TEXT),
     ]
     .align_y(Alignment::Center)
@@ -160,7 +157,30 @@ fn rail(app: &App) -> Element<'_, Message> {
             )
             .padding([10, 6]),
         );
-    container(list.spacing(4))
+    let version = text(format!("v{}", updates::VERSION))
+        .size(12)
+        .color(RAIL_MUTED);
+    let mut footer = column![version].spacing(3);
+    if let Some(release) = &app.new_release {
+        footer = footer.push(iced::widget::tooltip(
+            button(text("Neue Version verfügbar").font(SEMIBOLD).size(13))
+                .padding(0)
+                .on_press(Message::OpenReleases)
+                .style(|_, status| button::Style {
+                    text_color: if status == button::Status::Hovered {
+                        RAIL_TEXT
+                    } else {
+                        color!(0x9ed4b2)
+                    },
+                    ..Default::default()
+                }),
+            container(text(release).size(13))
+                .padding(6)
+                .style(|_| container::background(PANEL)),
+            iced::widget::tooltip::Position::Top,
+        ));
+    }
+    container(list.push(container(footer).padding([4, 6])).spacing(4))
         .style(|_| container::background(RAIL))
         .padding([23, 12])
         .width(188)
@@ -288,19 +308,13 @@ fn local(app: &App) -> Element<'_, Message> {
     )
     .spacing(10)
     .align_y(Alignment::Center);
-    let needle = app.search.to_lowercase();
-    let visible: Vec<_> = app
-        .local_files
-        .iter()
-        .filter(|entry| entry.name.to_lowercase().contains(&needle))
-        .collect();
     let list = table(
         app,
-        visible.len(),
+        app.local_files.len(),
         "Geändert",
         LOCAL_ACTIONS_WIDTH,
         |index| {
-            let entry = visible[index];
+            let entry = app.local_files.get(index);
             let open = if entry.folder {
                 File::Folder(entry.path.clone())
             } else {
@@ -412,43 +426,40 @@ fn device(app: &App) -> Element<'_, Message> {
         ));
     }
     nav = nav.push(search(app));
-    let needle = app.search.to_lowercase();
-    let visible: Vec<_> = app
-        .device_files
-        .iter()
-        .filter(|entry| {
-            let name = entry.path.name().to_ascii_lowercase();
-            (entry.folder || name.ends_with(".tns")) && name.contains(&needle)
-        })
-        .collect();
-    let list = table(app, visible.len(), "Zuletzt übertragen", 0, |index| {
-        let entry = visible[index];
-        let open = if entry.folder {
-            File::DeviceFolder(entry.path.clone())
-        } else {
-            File::OpenRemote(entry.path.clone())
-        };
-        row_surface(row![
-            row_name(entry.path.name(), entry.folder, open),
-            text(if entry.folder {
-                "Ordner".into()
+    let list = table(
+        app,
+        app.device_files.len(),
+        "Zuletzt übertragen",
+        0,
+        |index| {
+            let entry = app.device_files.get(index);
+            let open = if entry.folder {
+                File::DeviceFolder(entry.path.clone())
             } else {
-                size(u64::from(entry.size))
-            })
-            .size(14)
-            .color(MUTED)
-            .width(SIZE_WIDTH),
-            text(
-                app.transferred
-                    .get(&entry.path)
-                    .copied()
-                    .map_or_else(|| "—".into(), date)
-            )
-            .size(14)
-            .color(MUTED)
-            .width(DATE_WIDTH),
-        ])
-    });
+                File::OpenRemote(entry.path.clone())
+            };
+            row_surface(row![
+                row_name(entry.path.name(), entry.folder, open),
+                text(if entry.folder {
+                    "Ordner".into()
+                } else {
+                    size(u64::from(entry.size))
+                })
+                .size(14)
+                .color(MUTED)
+                .width(SIZE_WIDTH),
+                text(
+                    app.transferred
+                        .get(&entry.path)
+                        .copied()
+                        .map_or_else(|| "—".into(), date)
+                )
+                .size(14)
+                .color(MUTED)
+                .width(DATE_WIDTH),
+            ])
+        },
+    );
     content(column![header_row].push(choices).push(nav).push(list))
 }
 
@@ -474,14 +485,16 @@ fn table<'a>(
     let start = app.list_offset.saturating_sub(3).min(total);
     let end = (app.list_offset + app.list_count + 5).min(total);
     let end = end.max(start);
-    let mut list = Column::new().width(Length::Fill);
+    let mut list = Column::new().width(Length::Fill).clip(true);
     list = list.push(Space::new().height(start as f32 * ROW_HEIGHT));
     for index in start..end {
         list = list.push(view_row(index));
     }
     list = list.push(Space::new().height((total - end) as f32 * ROW_HEIGHT));
     let rows: Element<'_, Message> = if total == 0 {
-        let label = if app.usb_busy {
+        let label = if app.page == Page::Local && app.local_scanning {
+            "Ordner wird gelesen …"
+        } else if app.page == Page::Device && app.usb_busy {
             "Geräteordner wird gelesen …"
         } else if app.search.is_empty() {
             "Dieser Ordner ist leer"

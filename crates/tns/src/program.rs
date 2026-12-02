@@ -33,16 +33,15 @@ pub fn read(symbol: &Node, xml: &str) -> Result<Option<Stored>> {
     };
     let parameters = symbol.text(xml, "p")?.unwrap_or_default();
     let (begin, close) = keywords(kind);
-    // Stored expressions use CR followed by a colon for a line break.
-    let normalized = value
-        .replace("\r\n", "\n")
-        .replace("\r:", "\n")
-        .replace('\r', "\n");
-    let Some(body) = normalized
+    let Some(body) = value
         .trim()
         .strip_prefix(begin)
         .and_then(|code| code.strip_suffix(close))
-        .map(|code| code.trim_matches(['\n', ':']).to_owned())
+        .map(|code| {
+            let code = normalize_stored_source(code);
+            let code = code.strip_prefix('\n').unwrap_or(&code);
+            code.strip_suffix('\n').unwrap_or(code).to_owned()
+        })
     else {
         return Ok(None);
     };
@@ -128,7 +127,7 @@ pub fn draft_matches(data: &Node, xml: &str, stored: &Routine) -> bool {
     let Some(source) = data.text(xml, "laststoredexpr").ok().flatten() else {
         return false;
     };
-    let normalized = source.replace("\r:", "\n").replace('\r', "\n");
+    let normalized = normalize_stored_source(&source);
     parse_definition(&normalized).is_ok_and(|routine| {
         name_key(&routine.name) == name_key(&stored.name)
             && routine.access == stored.access
@@ -178,6 +177,44 @@ fn visibility(access: Access) -> &'static str {
     }
 }
 
+fn normalize_stored_source(source: &str) -> String {
+    let mut result = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    let mut quoted = false;
+    let mut comment = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' | '\n' => {
+                if ch == '\r' {
+                    chars.next_if_eq(&'\n');
+                }
+                // Native TNS uses CR plus a colon. Some exporters use LF.
+                if chars.peek() == Some(&':') && chars.clone().nth(1) != Some('=') {
+                    chars.next();
+                }
+                result.push('\n');
+                quoted = false;
+                comment = false;
+            }
+            '"' if !comment => {
+                result.push(ch);
+                if quoted && chars.next_if_eq(&'"').is_some() {
+                    result.push('"');
+                } else {
+                    quoted = !quoted;
+                }
+            }
+            '©' if !quoted => {
+                result.push(ch);
+                comment = true;
+            }
+            ':' if !quoted && !comment && chars.peek() != Some(&'=') => result.push('\n'),
+            _ => result.push(ch),
+        }
+    }
+    result
+}
+
 fn device_value(routine: &Routine) -> Result<String> {
     let (begin, end) = keywords(routine.kind);
     let body = ti_basic::native_source(&routine.body).map_err(|source| Error::Compile {
@@ -185,10 +222,7 @@ fn device_value(routine: &Routine) -> Result<String> {
         routine: routine.name.clone(),
         source,
     })?;
-    let body = body
-        .trim_end_matches(['\n', '\r'])
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
+    let body = normalize_stored_source(body.trim_end_matches(['\n', '\r']));
     Ok(format!("{begin}\r:{}\r:{end}", body.replace('\n', "\r:")))
 }
 
@@ -242,6 +276,7 @@ fn editor_tree(routine: &Routine) -> Result<String> {
         routine: routine.name.clone(),
         source,
     })?;
+    let text = normalize_stored_source(text.trim_end_matches(['\n', '\r']));
     let declaration = format!(
         "Define {}{}=",
         visibility(routine.access),

@@ -1,10 +1,10 @@
 pkgname=ti-respire
-pkgver=0.2.0
+pkgver=0.2.0beta
 pkgrel=1
 pkgdesc='TI-Nspire CX II TI-Basic and TNS editor'
 arch=('x86_64')
 license=('MIT')
-depends=('glibc' 'libxkbcommon' 'libxkbcommon-x11' 'libx11' 'libxcb' 'wayland' 'fontconfig' 'xdg-desktop-portal' 'systemd')
+depends=('glibc' 'libxkbcommon' 'libxkbcommon-x11' 'libx11' 'libxcb' 'wayland' 'fontconfig' 'xdg-desktop-portal' 'xdg-utils' 'curl' 'systemd')
 makedepends=('cargo' 'pkgconf')
 options=('!lto' '!debug')
 
