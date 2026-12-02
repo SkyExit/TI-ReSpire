@@ -25,14 +25,13 @@ const LCD_INK: Color = color!(0x263e2f);
 const LCD_MUTE: Color = color!(0x526653);
 
 pub fn view(app: &App) -> Element<'_, Message> {
-    let active = app.editor.as_ref().map_or_else(
+    let active = app.editor().map_or_else(
         || "Lokale Vorschau".to_owned(),
         |editor| format!("{}.tns  /  Problem {}", editor.name, editor.problem + 1),
     );
     let title = row![heading("Rechneransicht", active)]
         .extend(
-            app.editor
-                .as_ref()
+            app.editor()
                 .map(|_| action("Zum Editor", Message::Page(Page::Editor), false)),
         )
         .align_y(Alignment::Center);
@@ -73,18 +72,18 @@ fn handheld(app: &App) -> Element<'_, Message> {
 }
 
 fn display(calc: &Calculator) -> Element<'_, Message> {
-    let expression = calc.expression();
-    let result = calc.results.first().and_then(|(source, values)| {
-        (source == &expression && calc.error.is_none() && calc.cancel.is_none())
-            .then(|| values.last())
+    let (expression, preview_parts) = calc.preview_parts();
+    let result = calc.results.first().and_then(|entry| {
+        (entry.input == expression && calc.error.is_none() && calc.cancel.is_none())
+            .then(|| entry.values.last())
             .flatten()
     });
     let preview = if let Some(value) = result {
-        math::display(value, 20)
+        math::display_parts(&value.parts, &value.text, 20)
     } else if expression.is_empty() {
         text("0").font(CODE).size(21).color(LCD_MUTE).into()
     } else {
-        math::display(&expression, 17)
+        math::display_parts(preview_parts, expression, 17)
     };
     let mode = if calc.cancel.is_some() {
         "Rechnet …"
@@ -165,7 +164,8 @@ fn calc_binding(event: KeyPress) -> Option<Binding<Message>> {
 
 fn navigation(app: &App) -> Element<'static, Message> {
     let calc = &app.calculator;
-    let doc = if app.editor.is_some() {
+    let has_editor = app.editor().is_some();
+    let doc = if has_editor {
         Message::Page(Page::Editor)
     } else {
         Message::New
@@ -174,7 +174,7 @@ fn navigation(app: &App) -> Element<'static, Message> {
         cap("esc", Message::Calculator(Calc::Escape), Cap::White, 29),
         cap(
             "ƒx",
-            Message::Calculator(if calc.ctrl && app.editor.is_some() {
+            Message::Calculator(if calc.ctrl && has_editor {
                 Calc::Save
             } else {
                 Calc::Palette(Palette::Commands)
@@ -522,16 +522,16 @@ fn log(app: &App) -> Element<'_, Message> {
             .padding(17),
         );
     }
-    for (index, (expression, values)) in calc.results.iter().enumerate() {
+    for (index, entry) in calc.results.iter().enumerate() {
         let mut result = column![
-            button(text(expression).font(CODE).size(13))
-                .on_press(Message::Calculator(Calc::Reuse(expression.clone())))
+            button(text(&entry.input).font(CODE).size(13))
+                .on_press(Message::Calculator(Calc::Reuse(entry.input.clone())))
                 .padding([5, 0])
                 .style(|_, status| button_style(Tone::Quiet, status)),
         ]
         .spacing(7);
-        for value in values {
-            result = result.push(math::display(value, 21));
+        for value in &entry.values {
+            result = result.push(math::display_parts(&value.parts, &value.text, 21));
         }
         history = history
             .push(
@@ -620,8 +620,7 @@ fn command_palette(app: &App, palette: Palette) -> Element<'_, Message> {
     let mut commands = column![title].spacing(9).padding([9, 14]);
     if palette == Palette::Definitions {
         let mut definitions = app
-            .editor
-            .as_ref()
+            .editor()
             .and_then(|editor| editor.document.problems.get(editor.problem))
             .into_iter()
             .flat_map(|problem| &problem.definitions)

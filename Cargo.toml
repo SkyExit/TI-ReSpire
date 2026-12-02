@@ -4,7 +4,7 @@ default-members = ["crates/desktop"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.1-BETA"
+version = "0.3.0-BETA"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
@@ -18,7 +18,7 @@ directories = "6"
 des = "0.8.1"
 flate2 = "1"
 futures-lite = "2.6"
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "wayland", "x11", "thread-pool", "advanced"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "lazy", "wayland", "x11", "thread-pool", "advanced"] }
 notify = "8.2"
 nusb = "0.2.9"
 num-bigint = "0.4"

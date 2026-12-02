@@ -3,13 +3,16 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use iced::Task;
-use ti_library::DraftOrigin;
+use ti_library::{Draft, DraftOrigin};
 use ti_tns::Document;
 use ti_usb::{DevicePath, Error, Expected, digest};
 
 use crate::app::{App, Message, Page};
-use crate::editor::{Editor, stem};
-use crate::files::{FileResult, Modal, Opened, SaveFailure, Upload};
+use crate::editor::stem;
+use crate::files::{
+    DeviceSavedOutcome, FileAction, FileResult, Modal, Opened, SaveFailure, Upload,
+};
+use crate::listing::{DeviceEntry, Listing, format_date};
 
 impl App {
     pub fn refresh_device(&mut self) -> Task<Message> {
@@ -22,7 +25,7 @@ impl App {
         let folder = self.device_folder.clone();
         let wanted_info = self.device_info.is_none();
         self.usb_busy = true;
-        Task::future(async move {
+        Task::future(blocking::unblock(move || {
             let id = device.id();
             let result = (|| {
                 let mut session = device.open()?;
@@ -31,42 +34,75 @@ impl App {
                 } else {
                     None
                 };
-                let entries = crate::listing::Listing::new(session.list(&folder)?, |entry| {
-                    let name = entry.path.name().to_ascii_lowercase();
-                    (entry.folder || name.ends_with(".tns")).then_some(name)
+                let rows = session
+                    .list(&folder)?
+                    .into_iter()
+                    .filter(|entry| {
+                        entry.folder || entry.path.name().to_ascii_lowercase().ends_with(".tns")
+                    })
+                    .map(DeviceEntry::from_entry)
+                    .collect();
+                let entries = Listing::new(rows, |row: &DeviceEntry| {
+                    Some(row.entry.path.name().to_ascii_lowercase())
                 });
                 Ok((info, entries))
             })()
             .map_err(usb_error);
             Message::FileResult(FileResult::UsbList(id, folder, result))
-        })
+        }))
     }
 
     pub fn open_remote(&mut self, path: DevicePath) -> Task<Message> {
+        let serial = self.device().and_then(|d| d.serial().map(str::to_owned));
+        let path_str = path.to_string();
+        if let Some(index) = self.editors.iter().position(|editor| {
+            matches!(
+                &editor.origin,
+                DraftOrigin::Device { path: p, serial: s, .. }
+                    if p == &path_str && (*s == serial || serial.is_none() || s.is_none())
+            )
+        }) {
+            return self.file_action(FileAction::SelectEditor(index));
+        }
         if self.usb_busy {
             return Task::none();
         }
         let Some(device) = self.device().cloned() else {
             return Task::none();
         };
+        let data = self.data.clone();
         self.usb_busy = true;
         self.file_busy = true;
-        Task::future(async move {
+        Task::future(blocking::unblock(move || {
             let result = (|| {
                 let mut session = device.open().map_err(usb_error)?;
                 let bytes = session.download(&path).map_err(usb_error)?;
                 let document = Document::open(bytes).map_err(|error| error.to_string())?;
+                let local_copy = match &data {
+                    Some(app_data) => Some(
+                        app_data
+                            .save_device_copy(
+                                None,
+                                &Draft::id(),
+                                path.name(),
+                                document.original(),
+                            )
+                            .map_err(|error| error.to_string())?,
+                    ),
+                    None => None,
+                };
                 Ok(Opened {
                     name: stem(Path::new(path.name())),
                     document,
                     origin: DraftOrigin::Device {
                         path: path.to_string(),
                         serial: device.serial().map(str::to_owned),
+                        local_copy,
                     },
                 })
             })();
             Message::FileResult(FileResult::UsbOpen(result))
-        })
+        }))
     }
 
     pub fn create_device_folder(&mut self, name: &str) -> Task<Message> {
@@ -84,7 +120,7 @@ impl App {
             }
         };
         self.usb_busy = true;
-        Task::future(async move {
+        Task::future(blocking::unblock(move || {
             let result = (|| {
                 let mut session = device.open()?;
                 session.mkdir(&path)?;
@@ -92,11 +128,121 @@ impl App {
             })()
             .map_err(usb_error);
             Message::FileResult(FileResult::UsbFolder(result))
-        })
+        }))
+    }
+
+    pub fn save_device_copy_and_upload(&mut self) -> Task<Message> {
+        if self.usb_busy {
+            self.error("USB-Vorgang läuft bereits");
+            return Task::none();
+        }
+        let Some(editor) = self.editor() else {
+            return Task::none();
+        };
+        let DraftOrigin::Device {
+            path,
+            serial,
+            local_copy,
+        } = &editor.origin
+        else {
+            return Task::none();
+        };
+        let target = match DevicePath::parse(path) {
+            Ok(target) => target,
+            Err(error) => {
+                self.error(error.to_string());
+                return Task::none();
+            }
+        };
+        let matching_device = if let Some(serial) = serial.as_deref() {
+            self.devices
+                .iter()
+                .find(|device| device.serial() == Some(serial))
+                .cloned()
+        } else {
+            self.device().cloned()
+        };
+        let document = editor.document.clone();
+        let base = editor.base.clone();
+        let editor_id = editor.id.clone();
+        let serial = serial.clone();
+        let local_copy = local_copy.clone();
+        let data = self.data.clone();
+        let library = document.has_library();
+
+        self.flush_autosave_now();
+        if matching_device.is_some() {
+            self.usb_busy = true;
+        }
+        self.file_busy = true;
+
+        Task::future(blocking::unblock(move || {
+            let result = (|| -> Result<DeviceSavedOutcome, SaveFailure> {
+                let file_name = target.name().to_owned();
+                let name = stem(Path::new(&file_name));
+                if library
+                    && target.parent() == DevicePath::library()
+                    && !ti_basic::valid_library_name(&name)
+                {
+                    return Err(ti_tns::Error::LibraryName(name).into());
+                }
+                let bytes = document.encode(&name)?;
+                let compiled_doc = Document::read(bytes)?;
+                let updated_copy = match &data {
+                    Some(app_data) => Some(
+                        app_data
+                            .save_device_copy(
+                                local_copy,
+                                &editor_id,
+                                &file_name,
+                                compiled_doc.original(),
+                            )
+                            .map_err(|error| SaveFailure::Message(error.to_string()))?,
+                    ),
+                    None => local_copy,
+                };
+
+                let Some(device) = matching_device else {
+                    return Ok(DeviceSavedOutcome::CompiledOffline {
+                        editor_id,
+                        local_copy: updated_copy,
+                    });
+                };
+
+                let expected = Expected::Content(digest(&base));
+                let mut session = device.open().map_err(save_usb_error)?;
+                let mut backup = None;
+                session
+                    .upload_verified(&target, expected, compiled_doc.original(), |previous| {
+                        let storage = data.as_ref().ok_or_else(|| {
+                            io::Error::other("Entwurfsspeicher für Sicherung fehlt")
+                        })?;
+                        backup = Some(
+                            storage
+                                .backup(&file_name, previous)
+                                .map_err(io::Error::other)?,
+                        );
+                        Ok(())
+                    })
+                    .map_err(save_usb_error)?;
+
+                Ok(DeviceSavedOutcome::Uploaded(Upload {
+                    editor_id,
+                    device: device.id(),
+                    path: target,
+                    document: compiled_doc,
+                    serial: device.serial().map(str::to_owned).or(serial),
+                    local_copy: updated_copy,
+                    library,
+                    backup,
+                }))
+            })();
+            Message::FileResult(FileResult::DeviceSaved(result))
+        }))
     }
 
     pub fn transfer_modal(&mut self) -> Task<Message> {
-        let Some(editor) = &self.editor else {
+        let Some(editor) = self.editor() else {
             return Task::none();
         };
         if let Some(reason) = editor.document.read_only() {
@@ -133,7 +279,7 @@ impl App {
         let Some(device) = self.device().cloned() else {
             return Task::none();
         };
-        let Some(editor) = &self.editor else {
+        let Some(editor) = self.editor() else {
             return Task::none();
         };
         let name = match ti_library::component(name) {
@@ -166,94 +312,107 @@ impl App {
         let data = self.data.clone();
         let library = document.has_library();
         let editor_id = editor.id.clone();
-        let prior = match &editor.origin {
-            DraftOrigin::Device { path, serial }
-                if path == &target.to_string() && serial.as_deref() == device.serial() =>
-            {
-                Some(digest(&editor.base))
+        let base_digest = digest(&editor.base);
+        let (prior, existing_copy) = match &editor.origin {
+            DraftOrigin::Device {
+                path,
+                serial,
+                local_copy,
+            } if path == &target.to_string() && serial.as_deref() == device.serial() => {
+                (Some(base_digest), local_copy.clone())
             }
-            _ => None,
+            DraftOrigin::Device { local_copy, .. } => (None, local_copy.clone()),
+            _ => (None, None),
         };
-        self.latest_draft();
+        self.flush_autosave_now();
         self.usb_busy = true;
         self.file_busy = true;
-        let result = move || -> Result<Upload, SaveFailure> {
-            let name = stem(Path::new(&file_name));
-            if library && folder == DevicePath::library() && !ti_basic::valid_library_name(&name) {
-                return Err(ti_tns::Error::LibraryName(name).into());
-            }
-            let bytes = document.encode(&name)?;
-            let document = Document::read(bytes)?;
-            let mut session = device.open().map_err(save_usb_error)?;
-            if folder == DevicePath::library()
-                && matches!(session.stat(&folder), Err(Error::Missing(_)))
-            {
-                session.mkdir(&folder).map_err(save_usb_error)?;
-            }
-            let expected = if let Some(prior) = prior {
-                Expected::Content(prior)
-            } else if replace {
-                match session.download(&target) {
-                    Ok(bytes) => Expected::Content(digest(&bytes)),
-                    Err(Error::Missing(_)) => Expected::Missing,
-                    Err(error) => return Err(save_usb_error(error)),
+        Task::future(blocking::unblock(move || {
+            let result = (|| -> Result<Upload, SaveFailure> {
+                let name = stem(Path::new(&file_name));
+                if library && folder == DevicePath::library() && !ti_basic::valid_library_name(&name)
+                {
+                    return Err(ti_tns::Error::LibraryName(name).into());
                 }
-            } else {
-                Expected::Missing
-            };
-            let mut backup = None;
-            session
-                .upload_verified(&target, expected, document.original(), |previous| {
-                    let storage = data
-                        .as_ref()
-                        .ok_or_else(|| io::Error::other("Entwurfsspeicher für Sicherung fehlt"))?;
-                    backup = Some(
+                let bytes = document.encode(&name)?;
+                let document = Document::read(bytes)?;
+                let mut session = device.open().map_err(save_usb_error)?;
+                if folder == DevicePath::library()
+                    && matches!(session.stat(&folder), Err(Error::Missing(_)))
+                {
+                    session.mkdir(&folder).map_err(save_usb_error)?;
+                }
+                let expected = if let Some(prior) = prior {
+                    Expected::Content(prior)
+                } else if replace {
+                    match session.download(&target) {
+                        Ok(bytes) => Expected::Content(digest(&bytes)),
+                        Err(Error::Missing(_)) => Expected::Missing,
+                        Err(error) => return Err(save_usb_error(error)),
+                    }
+                } else {
+                    Expected::Missing
+                };
+                let mut backup = None;
+                session
+                    .upload_verified(&target, expected, document.original(), |previous| {
+                        let storage = data.as_ref().ok_or_else(|| {
+                            io::Error::other("Entwurfsspeicher für Sicherung fehlt")
+                        })?;
+                        backup = Some(
+                            storage
+                                .backup(&file_name, previous)
+                                .map_err(io::Error::other)?,
+                        );
+                        Ok(())
+                    })
+                    .map_err(save_usb_error)?;
+                let local_copy = match (&data, existing_copy) {
+                    (Some(storage), Some(existing)) => Some(
                         storage
-                            .backup(&file_name, previous)
-                            .map_err(io::Error::other)?,
-                    );
-                    Ok(())
+                            .save_device_copy(
+                                Some(existing),
+                                &editor_id,
+                                &file_name,
+                                document.original(),
+                            )
+                            .map_err(|error| SaveFailure::Message(error.to_string()))?,
+                    ),
+                    (_, existing) => existing,
+                };
+                Ok(Upload {
+                    editor_id,
+                    device: device.id(),
+                    path: target,
+                    document,
+                    serial: device.serial().map(str::to_owned),
+                    local_copy,
+                    library,
+                    backup,
                 })
-                .map_err(save_usb_error)?;
-            Ok(Upload {
-                editor_id,
-                device: device.id(),
-                path: target,
-                document,
-                serial: device.serial().map(str::to_owned),
-                library,
-                backup,
-            })
-        };
-        Task::future(async move { Message::FileResult(FileResult::Transfer(result())) })
+            })();
+            Message::FileResult(FileResult::Transfer(result))
+        }))
     }
 
     pub fn transfer_succeeded(&mut self, upload: Upload) -> Task<Message> {
         if self.selected_device == Some(upload.device) {
             self.transferred
-                .insert(upload.path.clone(), SystemTime::now());
+                .insert(upload.path.clone(), format_date(SystemTime::now()));
         }
-        if let Some(editor) = &mut self.editor
-            && editor.id == upload.editor_id
+        if let Some(editor) = self
+            .editors
+            .iter_mut()
+            .find(|editor| editor.id == upload.editor_id)
             && !matches!(&editor.origin, DraftOrigin::Local(_))
         {
-            if let Some(writer) = &self.drafts {
-                writer.forget(editor.id.clone());
-            }
-            let problem = editor.problem;
-            let definition = editor.definition;
-            let mode = editor.mode;
-            let mut saved = Editor::open(
-                stem(Path::new(upload.path.name())),
+            editor.save_as_device(
                 upload.document,
-                DraftOrigin::Device {
-                    path: upload.path.to_string(),
-                    serial: upload.serial,
-                },
+                upload.path.to_string(),
+                upload.serial,
+                upload.local_copy,
             );
-            saved.select(problem, definition);
-            saved.mode(mode);
-            self.editor = Some(saved);
+            self.persist_editor_state(&upload.editor_id);
         }
         let library_note = if upload.library && upload.path.parent() == DevicePath::library() {
             " · Auf dem Gerät „Bibliotheken aktualisieren“ wählen."

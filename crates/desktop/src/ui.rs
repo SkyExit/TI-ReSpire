@@ -1,15 +1,21 @@
-use chrono::{DateTime, Local};
+use std::time::Instant;
+
+use iced::advanced::widget::{Operation, Tree, Widget, tree};
+use iced::advanced::{Clipboard, Layout, Shell, layout, mouse, overlay, renderer};
 use iced::widget::{
     Column, Row, Space, button, checkbox, column, container, opaque, row, scrollable, stack, text,
-    text_input,
+    text_input, tooltip,
 };
-use iced::{Alignment, Border, Color, Element, Font, Length, Theme, color, font, theme};
-use std::time::SystemTime;
+use iced::{
+    Alignment, Border, Color, Element, Event, Font, Length, Rectangle, Renderer, Size, Theme,
+    Vector, color, font, theme,
+};
 
 use crate::app::{App, LIST_ID, Message, Page};
+use crate::editor::display_path;
 use crate::files::{FileAction as File, Modal};
 use crate::icon::{self, Icon};
-use crate::updates;
+use crate::{perf, updates};
 
 pub const BG: Color = color!(0xf5f3ed);
 pub const RAIL: Color = color!(0x20312b);
@@ -28,6 +34,9 @@ const ROW_HEIGHT: f32 = 49.0;
 const SIZE_WIDTH: u32 = 74;
 const DATE_WIDTH: u32 = 144;
 const LOCAL_ACTIONS_WIDTH: u32 = 143;
+const VIRTUALIZE_THRESHOLD: usize = 160;
+const SCROLL_CHUNK_ROWS: usize = 16;
+const SCROLL_OVERSCAN_ROWS: usize = 24;
 
 pub const SANS: Font = Font::with_name("Barlow");
 pub const SEMIBOLD: Font = Font {
@@ -51,12 +60,12 @@ pub fn theme(_: &App) -> Theme {
 }
 
 pub fn view(app: &App) -> Element<'_, Message> {
+    let started = perf::enabled().then(Instant::now);
     let area = match app.page {
         Page::Local => local(app),
         Page::Device => device(app),
         Page::Editor => crate::ui_editor::document(app),
         Page::Calculator => crate::ui_calculator::view(app),
-        Page::Drafts => drafts(app),
     };
     let main = row![
         rail(app),
@@ -65,19 +74,17 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .height(Length::Fill)
     ];
     let base = container(main).style(|_| container::background(BG));
-    match app.modal.as_ref() {
+    let output: Element<'_, Message> = match app.modal.as_ref() {
         Some(modal) => stack![base, opaque(dialog(modal))].into(),
         None => base.into(),
+    };
+    if let Some(started) = started {
+        app.perf.record_view(started.elapsed());
     }
+    output
 }
 
 fn rail(app: &App) -> Element<'_, Message> {
-    let tabs = [
-        (Page::Local, "Lokale Bibliothek", Icon::Folder),
-        (Page::Device, "Gerätebibliothek", Icon::Device),
-        (Page::Drafts, "Entwürfe", Icon::Document),
-        (Page::Calculator, "Rechneransicht", Icon::Calculator),
-    ];
     let logo = row![
         icon::draw(Icon::Mark, 34.0, RAIL),
         text("TI-ReSpire").font(SEMIBOLD).size(23).color(RAIL_TEXT),
@@ -85,31 +92,82 @@ fn rail(app: &App) -> Element<'_, Message> {
     .align_y(Alignment::Center)
     .spacing(10)
     .padding([0, 4]);
-    let mut list = column![logo, Space::new().height(25)].width(Length::Fill);
-    for (page, label, icon) in tabs {
-        if page == Page::Calculator {
-            list = list.push(container(divider(RAIL_MUTED.scale_alpha(0.25))).padding([10, 7]));
+    let rail_divider = || container(divider(RAIL_MUTED.scale_alpha(0.28))).padding([8, 7]);
+    let mut list = column![logo, Space::new().height(25)]
+        .width(Length::Fill)
+        .push(rail_button(
+            "Lokale Bibliothek",
+            Icon::Folder,
+            Message::Page(Page::Local),
+            app.page == Page::Local,
+        ))
+        .push(rail_button(
+            "Gerätebibliothek",
+            Icon::Device,
+            Message::Page(Page::Device),
+            app.page == Page::Device,
+        ))
+        .push(rail_divider())
+        .push(rail_button(
+            "Rechneransicht",
+            Icon::Calculator,
+            Message::Page(Page::Calculator),
+            app.page == Page::Calculator,
+        ))
+        .push(rail_divider());
+
+    if app.editors.is_empty() {
+        list = list.push(Space::new().height(Length::Fill));
+    } else {
+        let mut docs = Column::new().spacing(3).width(Length::Fill);
+        for (index, editor) in app.editors.iter().enumerate() {
+            let active = app.page == Page::Editor && app.active_editor == Some(index);
+            let close_color = if active { RAIL_TEXT } else { RAIL_MUTED };
+            let open_btn = button(
+                row![
+                    icon::draw(Icon::Document, 15.0, close_color),
+                    container(
+                        text(format!("{}.tns", editor.name))
+                            .font(if active { SEMIBOLD } else { SANS })
+                            .size(13)
+                            .wrapping(iced::widget::text::Wrapping::None)
+                    )
+                    .width(Length::Fill)
+                    .clip(true),
+                ]
+                .extend(editor.dirty.then(|| {
+                    text("*")
+                        .font(SEMIBOLD)
+                        .size(14)
+                        .color(color!(0xf3c36f))
+                        .into()
+                }))
+                .align_y(Alignment::Center)
+                .spacing(6),
+            )
+            .on_press(Message::Files(File::SelectEditor(index)))
+            .width(Length::Fill)
+            .padding([8, 7])
+            .style(move |_, status| rail_item_style(active, status));
+
+            let close_btn = button(icon::draw(Icon::Close, 12.0, close_color))
+                .on_press(Message::Files(File::CloseEditor(index)))
+                .padding([7, 5])
+                .style(move |_, status| rail_item_style(false, status));
+
+            docs = docs.push(
+                row![open_btn, close_btn]
+                    .spacing(2)
+                    .align_y(Alignment::Center),
+            );
         }
-        list = list.push(rail_button(
-            label,
-            icon,
-            Message::Page(page),
-            app.page == page,
-        ));
+        list = list.push(
+            scrollable(docs)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        );
     }
-    if let Some(editor) = &app.editor {
-        let label = if editor.dirty {
-            format!("{}.tns  *", editor.name)
-        } else {
-            format!("{}.tns", editor.name)
-        };
-        list = list.push(Space::new().height(12)).push(rail_button(
-            label,
-            Icon::Document,
-            Message::Page(Page::Editor),
-            app.page == Page::Editor,
-        ));
-    }
+
     let (usb, indicator) = if app.usb_busy {
         ("USB aktiv", color!(0xf3c36f))
     } else if app.devices.is_empty() {
@@ -118,7 +176,6 @@ fn rail(app: &App) -> Element<'_, Message> {
         ("CX II verbunden", color!(0x9ed4b2))
     };
     list = list
-        .push(Space::new().height(Length::Fill))
         .push(rail_button(
             "Datei öffnen …",
             Icon::Folder,
@@ -162,7 +219,7 @@ fn rail(app: &App) -> Element<'_, Message> {
         .color(RAIL_MUTED);
     let mut footer = column![version].spacing(3);
     if let Some(release) = &app.new_release {
-        footer = footer.push(iced::widget::tooltip(
+        footer = footer.push(tooltip(
             button(text("Neue Version verfügbar").font(SEMIBOLD).size(13))
                 .padding(0)
                 .on_press(Message::OpenReleases)
@@ -177,15 +234,30 @@ fn rail(app: &App) -> Element<'_, Message> {
             container(text(release).size(13))
                 .padding(6)
                 .style(|_| container::background(PANEL)),
-            iced::widget::tooltip::Position::Top,
+            tooltip::Position::Top,
         ));
     }
     container(list.push(container(footer).padding([4, 6])).spacing(4))
         .style(|_| container::background(RAIL))
         .padding([23, 12])
-        .width(188)
+        .width(212)
         .height(Length::Fill)
         .into()
+}
+
+fn rail_item_style(active: bool, status: button::Status) -> button::Style {
+    button::Style {
+        background: match (active, status) {
+            (true, _) => Some(color!(0x3a5348).into()),
+            (_, button::Status::Hovered | button::Status::Pressed) => {
+                Some(color!(0x30443b).into())
+            }
+            _ => None,
+        },
+        text_color: if active { RAIL_TEXT } else { RAIL_MUTED },
+        border: Border::default().rounded(6),
+        ..Default::default()
+    }
 }
 
 fn rail_button(
@@ -210,18 +282,7 @@ fn rail_button(
         .on_press(message)
         .width(Length::Fill)
         .padding([9, 10])
-        .style(move |_, status| button::Style {
-            background: match (active, status) {
-                (true, _) => Some(color!(0x3a5348).into()),
-                (_, button::Status::Hovered | button::Status::Pressed) => {
-                    Some(color!(0x30443b).into())
-                }
-                _ => None,
-            },
-            text_color: if active { RAIL_TEXT } else { RAIL_MUTED },
-            border: Border::default().rounded(6),
-            ..Default::default()
-        })
+        .style(move |_, status| rail_item_style(active, status))
         .into()
 }
 
@@ -249,7 +310,7 @@ fn status(app: &App) -> Element<'_, Message> {
 
 pub fn heading(title: impl Into<String>, subtitle: impl Into<String>) -> Element<'static, Message> {
     let subtitle = subtitle.into();
-    let mut labels = column![text(title.into()).font(SEMIBOLD).size(36).line_height(1.05)];
+    let mut labels = column![text(title.into()).font(SEMIBOLD).size(36).line_height(1.2)];
     if !subtitle.is_empty() {
         labels = labels.push(text(subtitle).size(15).color(MUTED));
     }
@@ -273,10 +334,8 @@ fn local(app: &App) -> Element<'_, Message> {
         ]);
     };
     let root = library.root();
-    let root_name = root
-        .file_name()
-        .unwrap_or(root.as_os_str())
-        .to_string_lossy();
+    let full_folder_path = display_path(folder);
+    let full_root_path = display_path(root);
     let relative = folder.strip_prefix(root).unwrap_or(folder);
     let tools = row![
         action("+ Ordner", Message::Files(File::NewFolder), false),
@@ -284,19 +343,34 @@ fn local(app: &App) -> Element<'_, Message> {
     ]
     .spacing(8);
     let location = if relative.as_os_str().is_empty() {
-        row![text(root_name).font(SEMIBOLD).size(15)]
+        row![
+            text(full_root_path)
+                .font(SEMIBOLD)
+                .size(15)
+                .wrapping(iced::widget::text::Wrapping::None)
+        ]
     } else {
         row![
-            quiet_action(root_name, Message::Files(File::Folder(root.to_owned()))),
-            text("›").size(17).color(MUTED),
-            text(relative.display().to_string()).font(SEMIBOLD).size(15),
+            quiet_action(full_root_path, Message::Files(File::Folder(root.to_owned()))),
+            text("›").size(16).color(MUTED),
+            text(display_path(relative))
+                .font(SEMIBOLD)
+                .size(15)
+                .wrapping(iced::widget::text::Wrapping::None),
         ]
     };
-    let nav = row![
-        icon::draw(Icon::Folder, 18.0, GREEN),
-        container(location.align_y(Alignment::Center).spacing(8))
+    let location_bar = tooltip(
+        container(location.align_y(Alignment::Center).spacing(6))
             .width(Length::Fill)
             .clip(true),
+        container(text(full_folder_path).size(13))
+            .padding(6)
+            .style(|_| container::background(PANEL).border(Border::default().color(BORDER).width(1).rounded(5))),
+        tooltip::Position::Bottom,
+    );
+    let nav = row![
+        icon::draw(Icon::Folder, 18.0, GREEN),
+        location_bar,
         quiet_action("Ordner wechseln …", Message::Files(File::ChooseLibrary)),
         search(app),
     ]
@@ -304,7 +378,7 @@ fn local(app: &App) -> Element<'_, Message> {
         folder
             .parent()
             .filter(|_| folder != root)
-            .map(|parent| action("↑", Message::Files(File::Folder(parent.to_owned())), false)),
+            .map(|parent| icon_action(Icon::ArrowUp, Message::Files(File::Folder(parent.to_owned())))),
     )
     .spacing(10)
     .align_y(Alignment::Center);
@@ -314,7 +388,8 @@ fn local(app: &App) -> Element<'_, Message> {
         "Geändert",
         LOCAL_ACTIONS_WIDTH,
         |index| {
-            let entry = app.local_files.get(index);
+            let row_data = app.local_files.get(index);
+            let entry = &row_data.entry;
             let open = if entry.folder {
                 File::Folder(entry.path.clone())
             } else {
@@ -322,15 +397,11 @@ fn local(app: &App) -> Element<'_, Message> {
             };
             let row = row![
                 row_name(&entry.name, entry.folder, open),
-                text(if entry.folder {
-                    "Ordner".into()
-                } else {
-                    size(entry.size)
-                })
-                .size(14)
-                .color(MUTED)
-                .width(SIZE_WIDTH),
-                text(entry.modified.map_or_else(|| "—".into(), date))
+                text(row_data.size_label.as_str())
+                    .size(14)
+                    .color(MUTED)
+                    .width(SIZE_WIDTH),
+                text(row_data.date_label.as_str())
                     .size(14)
                     .color(MUTED)
                     .width(DATE_WIDTH),
@@ -366,7 +437,7 @@ fn device(app: &App) -> Element<'_, Message> {
                 "{}, TI-OS {}, {} frei",
                 info.model,
                 info.os,
-                size(info.storage_free)
+                crate::listing::format_size(info.storage_free)
             )
         })
         .unwrap_or_default();
@@ -419,11 +490,19 @@ fn device(app: &App) -> Element<'_, Message> {
     .spacing(10)
     .align_y(Alignment::Center);
     if app.device_folder != ti_usb::DevicePath::root() {
-        nav = nav.push(action(
-            "↑ Übergeordnet",
-            Message::Files(File::DeviceFolder(app.device_folder.parent())),
-            false,
-        ));
+        nav = nav.push(
+            button(
+                row![
+                    icon::draw(Icon::ArrowUp, 14.0, TEXT),
+                    text("Übergeordnet").font(SEMIBOLD).size(14),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 12])
+            .on_press(Message::Files(File::DeviceFolder(app.device_folder.parent())))
+            .style(|_, status| button_style(Tone::Secondary, status)),
+        );
     }
     nav = nav.push(search(app));
     let list = table(
@@ -432,7 +511,8 @@ fn device(app: &App) -> Element<'_, Message> {
         "Zuletzt übertragen",
         0,
         |index| {
-            let entry = app.device_files.get(index);
+            let row_data = app.device_files.get(index);
+            let entry = &row_data.entry;
             let open = if entry.folder {
                 File::DeviceFolder(entry.path.clone())
             } else {
@@ -440,19 +520,14 @@ fn device(app: &App) -> Element<'_, Message> {
             };
             row_surface(row![
                 row_name(entry.path.name(), entry.folder, open),
-                text(if entry.folder {
-                    "Ordner".into()
-                } else {
-                    size(u64::from(entry.size))
-                })
-                .size(14)
-                .color(MUTED)
-                .width(SIZE_WIDTH),
+                text(row_data.size_label.as_str())
+                    .size(14)
+                    .color(MUTED)
+                    .width(SIZE_WIDTH),
                 text(
                     app.transferred
                         .get(&entry.path)
-                        .copied()
-                        .map_or_else(|| "—".into(), date)
+                        .map_or("—", String::as_str)
                 )
                 .size(14)
                 .color(MUTED)
@@ -476,22 +551,13 @@ fn search(app: &App) -> Element<'_, Message> {
 }
 
 fn table<'a>(
-    app: &App,
+    app: &'a App,
     total: usize,
     date_header: &'static str,
     action_width: u32,
     mut view_row: impl FnMut(usize) -> Element<'a, Message>,
 ) -> Element<'a, Message> {
-    let start = app.list_offset.saturating_sub(3).min(total);
-    let end = (app.list_offset + app.list_count + 5).min(total);
-    let end = end.max(start);
-    let mut list = Column::new().width(Length::Fill).clip(true);
-    list = list.push(Space::new().height(start as f32 * ROW_HEIGHT));
-    for index in start..end {
-        list = list.push(view_row(index));
-    }
-    list = list.push(Space::new().height((total - end) as f32 * ROW_HEIGHT));
-    let rows: Element<'_, Message> = if total == 0 {
+    let rows: Element<'a, Message> = if total == 0 {
         let label = if app.page == Page::Local && app.local_scanning {
             "Ordner wird gelesen …"
         } else if app.page == Page::Device && app.usb_busy {
@@ -505,8 +571,28 @@ fn table<'a>(
             .center_x(Length::Fill)
             .center_y(Length::Fill)
             .into()
-    } else {
+    } else if total <= VIRTUALIZE_THRESHOLD {
+        let mut list = Column::new().width(Length::Fill).clip(true);
+        for index in 0..total {
+            list = list.push(view_row(index));
+        }
         scrollable(list)
+            .id(LIST_ID)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        let start = app.list_offset.saturating_sub(SCROLL_OVERSCAN_ROWS).min(total);
+        let end = (app.list_offset + app.list_count + SCROLL_OVERSCAN_ROWS + SCROLL_CHUNK_ROWS)
+            .min(total)
+            .max(start);
+        let mut list = Column::new().width(Length::Fill).clip(true);
+        list = list.push(Space::new().height(start as f32 * ROW_HEIGHT));
+        for index in start..end {
+            list = list.push(view_row(index));
+        }
+        list = list.push(Space::new().height((total - end) as f32 * ROW_HEIGHT));
+        let scroller = scrollable(list)
             .id(LIST_ID)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -515,8 +601,12 @@ fn table<'a>(
                     (viewport.absolute_offset().y / ROW_HEIGHT).floor() as usize,
                     (viewport.bounds().height / ROW_HEIGHT).ceil() as usize,
                 )
-            })
-            .into()
+            });
+        Element::new(ScrollThrottle {
+            child: scroller.into(),
+            generation: app.scroll_generation,
+            total,
+        })
     };
     let column_title = |label| text(label).font(SEMIBOLD).size(13).color(MUTED);
     let header = row![
@@ -546,7 +636,193 @@ fn table<'a>(
     .into()
 }
 
-fn row_surface(row: Row<'_, Message>) -> Element<'_, Message> {
+struct ScrollThrottle<'a> {
+    child: Element<'a, Message>,
+    generation: u64,
+    total: usize,
+}
+
+#[derive(Default)]
+struct ThrottleState {
+    generation: u64,
+    total: usize,
+    last: Option<(usize, usize)>,
+}
+
+impl Widget<Message, Theme, Renderer> for ScrollThrottle<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<ThrottleState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(ThrottleState {
+            generation: self.generation,
+            total: self.total,
+            last: None,
+        })
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.child)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        let state = tree.state.downcast_mut::<ThrottleState>();
+        if state.generation != self.generation || state.total != self.total {
+            state.generation = self.generation;
+            state.total = self.total;
+            state.last = None;
+        }
+        tree.diff_children(std::slice::from_ref(&self.child));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.child.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.child.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.child
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.child
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let mut raw = Vec::new();
+        let (layout_invalid, widgets_invalid, redraw, captured, ime) = {
+            let mut inner = Shell::new(&mut raw);
+            self.child.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                layout,
+                cursor,
+                renderer,
+                clipboard,
+                &mut inner,
+                viewport,
+            );
+            (
+                inner.is_layout_invalid(),
+                inner.are_widgets_invalid(),
+                inner.redraw_request(),
+                inner.is_event_captured(),
+                inner.input_method().clone(),
+            )
+        };
+        let state = tree.state.downcast_mut::<ThrottleState>();
+        for msg in raw {
+            match msg {
+                Message::Scroll(offset, count) => {
+                    let quantized = (offset / SCROLL_CHUNK_ROWS) * SCROLL_CHUNK_ROWS;
+                    let rounded_count = count.div_ceil(SCROLL_CHUNK_ROWS).max(2) * SCROLL_CHUNK_ROWS;
+                    if state.last != Some((quantized, rounded_count)) {
+                        state.last = Some((quantized, rounded_count));
+                        shell.publish(Message::Scroll(quantized, rounded_count));
+                    }
+                }
+                other => shell.publish(other),
+            }
+        }
+        if layout_invalid {
+            shell.invalidate_layout();
+        }
+        if widgets_invalid {
+            shell.invalidate_widgets();
+        }
+        shell.request_redraw_at(redraw);
+        if captured {
+            shell.capture_event();
+        }
+        shell.request_input_method(&ime);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.child.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.child.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        self.child.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+fn row_surface<'a>(row: Row<'a, Message>) -> Element<'a, Message> {
     let body = container(row.align_y(Alignment::Center).spacing(10))
         .padding([0, 16])
         .center_y(Length::Fill)
@@ -576,36 +852,6 @@ fn row_name(name: &str, folder: bool, action: File) -> Element<'static, Message>
     .on_press(Message::Files(action))
     .style(|_, status| button_style(Tone::Quiet, status))
     .into()
-}
-
-fn drafts(app: &App) -> Element<'_, Message> {
-    let body = if app.recovered.is_empty() {
-        empty(
-            Icon::Document,
-            "Keine Entwürfe",
-            "Hier findest du Änderungen, die du noch nicht als TNS gespeichert hast.",
-            None,
-        )
-    } else {
-        let rows = Column::with_children(app.recovered.iter().map(|draft| {
-            row_surface(row![
-                row_name(
-                    &format!("{}.tns", draft.name),
-                    false,
-                    File::Draft(draft.id.clone())
-                ),
-                quiet_action(
-                    "Wiederherstellen",
-                    Message::Files(File::Draft(draft.id.clone()))
-                ),
-            ])
-        }));
-        panel(scrollable(rows).height(Length::Fill), PANEL, 8)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    };
-    content(column![heading("Entwürfe", ""), body])
 }
 
 fn empty(
@@ -676,7 +922,7 @@ fn dialog(modal: &Modal) -> Element<'_, Message> {
         Modal::Move { destination, .. } => {
             fields = fields
                 .push(
-                    text(destination.display().to_string())
+                    text(display_path(destination))
                         .size(13)
                         .color(MUTED),
                 )
@@ -770,6 +1016,14 @@ pub fn input<'a>(placeholder: &str, value: &str) -> text_input::TextInput<'a, Me
         })
 }
 
+fn icon_action(icon: Icon, message: Message) -> Element<'static, Message> {
+    button(icon::draw(icon, 15.0, TEXT))
+        .padding([8, 10])
+        .on_press(message)
+        .style(|_, status| button_style(Tone::Secondary, status))
+        .into()
+}
+
 pub fn action(
     label: impl Into<String>,
     message: Message,
@@ -838,20 +1092,4 @@ pub fn button_style(tone: Tone, status: button::Status) -> button::Style {
         },
         ..Default::default()
     }
-}
-
-fn size(bytes: u64) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.1} KiB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-fn date(time: SystemTime) -> String {
-    DateTime::<Local>::from(time)
-        .format("%d.%m.%Y %H:%M")
-        .to_string()
 }

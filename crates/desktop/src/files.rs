@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use iced::Task;
 use ti_library::{DraftOrigin, Entry, Expected, Library, fingerprint};
@@ -7,7 +8,7 @@ use ti_usb::{DeviceId, DevicePath};
 
 use crate::app::{App, Message, Page};
 use crate::editor::{Editor, stem};
-use crate::listing::Listing;
+use crate::listing::{DeviceEntry, Listing, LocalEntry, format_date};
 
 #[derive(Debug, Clone)]
 pub enum FileAction {
@@ -15,6 +16,8 @@ pub enum FileAction {
     ChooseOpen,
     OpenLocal(PathBuf),
     OpenRemote(DevicePath),
+    SelectEditor(usize),
+    CloseEditor(usize),
     Folder(PathBuf),
     DeviceFolder(DevicePath),
     Refresh,
@@ -25,7 +28,6 @@ pub enum FileAction {
     Export(PathBuf),
     Save(bool),
     Transfer,
-    Draft(String),
     EditName(String),
     EditDeviceFolder(String),
     ChooseDestination,
@@ -75,8 +77,18 @@ pub struct Upload {
     pub path: DevicePath,
     pub document: Document,
     pub serial: Option<String>,
+    pub local_copy: Option<PathBuf>,
     pub library: bool,
     pub backup: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub enum DeviceSavedOutcome {
+    Uploaded(Upload),
+    CompiledOffline {
+        editor_id: String,
+        local_copy: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -109,16 +121,17 @@ impl From<ti_tns::Error> for SaveFailure {
 #[derive(Debug, Clone)]
 pub enum FileResult {
     Library(Option<Library>),
-    Local(PathBuf, Result<Listing<Entry>, String>),
+    Local(PathBuf, Result<Listing<LocalEntry>, String>),
     Open(Result<Option<Opened>, String>),
     Copy(Result<Option<PathBuf>, String>),
     Destination(Option<PathBuf>),
     Save(Result<Option<Saved>, SaveFailure>),
     Transfer(Result<Upload, SaveFailure>),
+    DeviceSaved(Result<DeviceSavedOutcome, SaveFailure>),
     UsbList(
         DeviceId,
         DevicePath,
-        Result<(Option<ti_usb::Info>, Listing<ti_usb::Entry>), String>,
+        Result<(Option<ti_usb::Info>, Listing<DeviceEntry>), String>,
     ),
     UsbOpen(Result<Opened, String>),
     UsbFolder(Result<DevicePath, String>),
@@ -130,7 +143,10 @@ impl App {
         if self.file_busy
             && !matches!(
                 &action,
-                FileAction::Refresh | FileAction::RefreshDevices | FileAction::CloseModal
+                FileAction::Refresh
+                    | FileAction::RefreshDevices
+                    | FileAction::CloseModal
+                    | FileAction::SelectEditor(_)
             )
         {
             return Task::none();
@@ -171,6 +187,11 @@ impl App {
                 })
             }
             FileAction::OpenLocal(path) => {
+                if let Some(index) = self.editors.iter().position(|editor| {
+                    matches!(&editor.origin, DraftOrigin::Local(existing) if existing == &path)
+                }) {
+                    return self.file_action(FileAction::SelectEditor(index));
+                }
                 self.file_busy = true;
                 Task::perform(
                     blocking::unblock(move || open_local(path).map(Some)),
@@ -178,6 +199,50 @@ impl App {
                 )
             }
             FileAction::OpenRemote(path) => self.open_remote(path),
+            FileAction::SelectEditor(index) => {
+                if index < self.editors.len() {
+                    self.active_editor = Some(index);
+                    self.page = Page::Editor;
+                    self.save_session();
+                }
+                Task::none()
+            }
+            FileAction::CloseEditor(index) => {
+                if index >= self.editors.len() {
+                    return Task::none();
+                }
+                let removed = self.editors.remove(index);
+                if let Some(writer) = &self.drafts {
+                    writer.forget(removed.id.clone());
+                }
+                if let (
+                    Some(data),
+                    DraftOrigin::Device {
+                        local_copy: Some(copy_path),
+                        ..
+                    },
+                ) = (&self.data, &removed.origin)
+                {
+                    data.remove_device_copy(copy_path);
+                }
+                if self.editors.is_empty() {
+                    self.active_editor = None;
+                    if self.page == Page::Editor {
+                        self.page = Page::Local;
+                    }
+                } else if let Some(active) = self.active_editor {
+                    let next = if active > index {
+                        active - 1
+                    } else if active == index {
+                        index.min(self.editors.len() - 1)
+                    } else {
+                        active
+                    };
+                    self.active_editor = Some(next);
+                }
+                self.save_session();
+                Task::none()
+            }
             FileAction::Folder(path) => {
                 self.folder = Some(path);
                 self.set_search(String::new());
@@ -240,10 +305,16 @@ impl App {
                         .pick_file()
                         .await
                     {
-                        Some(handle) => library
-                            .import(handle.path(), &folder)
-                            .map(Some)
-                            .map_err(|error| error.to_string()),
+                        Some(handle) => {
+                            let from = handle.path().to_owned();
+                            blocking::unblock(move || {
+                                library
+                                    .import(&from, &folder)
+                                    .map(Some)
+                                    .map_err(|error| error.to_string())
+                            })
+                            .await
+                        }
                         None => Ok(None),
                     };
                     Message::FileResult(FileResult::Copy(result))
@@ -262,14 +333,17 @@ impl App {
                         .save_file()
                         .await
                     {
-                        Some(handle) => (|| {
-                            let data =
-                                ti_library::read(&source).map_err(|error| error.to_string())?;
+                        Some(handle) => {
                             let target = tns_path(handle.path());
-                            ti_library::save(&target, &data, Expected::Missing)
-                                .map_err(|error| error.to_string())?;
-                            Ok(Some(target))
-                        })(),
+                            blocking::unblock(move || {
+                                let data =
+                                    ti_library::read(&source).map_err(|error| error.to_string())?;
+                                ti_library::save(&target, &data, Expected::Missing)
+                                    .map_err(|error| error.to_string())?;
+                                Ok(Some(target))
+                            })
+                            .await
+                        }
                         None => Ok(None),
                     };
                     Message::FileResult(FileResult::Copy(result))
@@ -277,23 +351,6 @@ impl App {
             }
             FileAction::Save(copy) => self.save(copy),
             FileAction::Transfer => self.transfer_modal(),
-            FileAction::Draft(id) => {
-                let Some(data) = &self.data else {
-                    return Task::none();
-                };
-                match data
-                    .recover(&id)
-                    .map_err(anyhow::Error::from)
-                    .and_then(Editor::recover)
-                {
-                    Ok(editor) => {
-                        self.editor = Some(editor);
-                        self.page = Page::Editor;
-                    }
-                    Err(error) => self.error(error.to_string()),
-                }
-                Task::none()
-            }
             FileAction::EditName(value) => {
                 match self.modal.as_mut() {
                     Some(
@@ -403,16 +460,14 @@ impl App {
                 self.file_busy = false;
                 match result {
                     Ok(Some(saved)) => {
-                        if let Some(editor) = &mut self.editor
-                            && editor.id == saved.id
+                        if let Some(editor) =
+                            self.editors.iter_mut().find(|editor| editor.id == saved.id)
                         {
-                            if let Some(writer) = &self.drafts {
-                                writer.forget(saved.id);
-                            }
                             editor.save_as(saved.document, &saved.path);
                         }
+                        self.persist_editor_state(&saved.id);
                         self.success(format!(
-                            "{} gespeichert",
+                            "{} kompiliert und gespeichert",
                             saved
                                 .path
                                 .file_name()
@@ -422,7 +477,7 @@ impl App {
                         return self.refresh_local();
                     }
                     Ok(None) => {}
-                    Err(error) => self.save_error(error),
+                    Err(error) => return self.save_error(error),
                 }
             }
             FileResult::UsbList(device, folder, result) => {
@@ -452,7 +507,7 @@ impl App {
                         if let DraftOrigin::Device { path, .. } = &opened.origin
                             && let Ok(path) = DevicePath::parse(path)
                         {
-                            self.transferred.insert(path, std::time::SystemTime::now());
+                            self.transferred.insert(path, format_date(SystemTime::now()));
                         }
                         self.install_editor(opened);
                     }
@@ -474,7 +529,34 @@ impl App {
                 self.file_busy = false;
                 match result {
                     Ok(upload) => return self.transfer_succeeded(upload),
-                    Err(error) => self.save_error(error),
+                    Err(error) => return self.save_error(error),
+                }
+            }
+            FileResult::DeviceSaved(result) => {
+                self.usb_busy = false;
+                self.file_busy = false;
+                match result {
+                    Ok(DeviceSavedOutcome::Uploaded(upload)) => {
+                        return self.transfer_succeeded(upload);
+                    }
+                    Ok(DeviceSavedOutcome::CompiledOffline {
+                        editor_id,
+                        local_copy,
+                    }) => {
+                        if let Some(editor) =
+                            self.editors.iter_mut().find(|editor| editor.id == editor_id)
+                            && let DraftOrigin::Device {
+                                local_copy: slot, ..
+                            } = &mut editor.origin
+                        {
+                            *slot = local_copy;
+                        }
+                        self.persist_editor_state(&editor_id);
+                        self.error(
+                            "Lokal kompiliert (Arbeitskopie gespeichert), aber kein passender CX II verbunden – Gerät anschließen und erneut speichern zum Hochladen.",
+                        );
+                    }
+                    Err(error) => return self.save_error(error),
                 }
             }
             FileResult::Error(error) => {
@@ -485,18 +567,48 @@ impl App {
         Task::none()
     }
 
-    fn install_editor(&mut self, opened: Opened) {
-        self.editor = Some(Editor::open(opened.name, opened.document, opened.origin));
-        self.page = Page::Editor;
-    }
-
-    pub fn refresh_drafts(&mut self) {
-        if let Some(data) = &self.data {
-            match data.drafts() {
-                Ok(recovered) => self.recovered = recovered,
-                Err(error) => self.error(error.to_string()),
+    pub fn install_editor(&mut self, opened: Opened) {
+        if let Some(existing) = self
+            .editors
+            .iter()
+            .position(|editor| match (&editor.origin, &opened.origin) {
+                (DraftOrigin::Local(a), DraftOrigin::Local(b)) => a == b,
+                (
+                    DraftOrigin::Device {
+                        path: a,
+                        serial: sa,
+                        ..
+                    },
+                    DraftOrigin::Device {
+                        path: b,
+                        serial: sb,
+                        ..
+                    },
+                ) => a == b && (sa == sb || sa.is_none() || sb.is_none()),
+                _ => false,
+            })
+        {
+            if let (
+                Some(data),
+                DraftOrigin::Device {
+                    local_copy: Some(new_copy),
+                    ..
+                },
+            ) = (&self.data, &opened.origin)
+            {
+                data.remove_device_copy(new_copy);
             }
+            self.active_editor = Some(existing);
+            self.page = Page::Editor;
+            self.save_session();
+            return;
         }
+        let editor = Editor::open(opened.name, opened.document, opened.origin);
+        let id = editor.id.clone();
+        self.editors.push(editor);
+        self.active_editor = Some(self.editors.len() - 1);
+        self.page = Page::Editor;
+        self.persist_editor_state(&id);
     }
 
     pub fn refresh_local(&mut self) -> Task<Message> {
@@ -512,16 +624,26 @@ impl App {
         Task::future(blocking::unblock(move || {
             let result = library
                 .list(&folder)
-                .map(|files| Listing::new(files, |entry| Some(entry.name.to_lowercase())))
+                .map(|files| {
+                    let rows = files.into_iter().map(LocalEntry::from_entry).collect();
+                    Listing::new(rows, |row: &LocalEntry| Some(row.entry.name.to_lowercase()))
+                })
                 .map_err(|error| error.to_string());
             Message::FileResult(FileResult::Local(folder, result))
         }))
     }
 
     fn save(&mut self, copy: bool) -> Task<Message> {
-        let Some(editor) = &self.editor else {
+        let Some(editor) = self.editor() else {
             return Task::none();
         };
+        if !copy && matches!(&editor.origin, DraftOrigin::Device { .. }) {
+            if let Some(reason) = editor.document.read_only() {
+                self.error(reason.to_owned());
+                return Task::none();
+            }
+            return self.save_device_copy_and_upload();
+        }
         if let Some(reason) = editor.document.read_only() {
             if copy {
                 let bytes = editor.document.original_shared();
@@ -534,17 +656,21 @@ impl App {
                         .set_file_name(format!("{name}.tns"))
                         .save_file()
                         .await;
-                    let result = handle
-                        .map(|handle| {
+                    let result = match handle {
+                        Some(handle) => {
                             let destination = tns_path(handle.path());
-                            if !ti_library::is_tns(&destination) {
-                                return Err("Der Dateiname muss mit .tns enden".into());
-                            }
-                            ti_library::save(&destination, &bytes, Expected::Missing)
-                                .map_err(|error| error.to_string())?;
-                            Ok(destination)
-                        })
-                        .transpose();
+                            blocking::unblock(move || {
+                                if !ti_library::is_tns(&destination) {
+                                    return Err("Der Dateiname muss mit .tns enden".into());
+                                }
+                                ti_library::save(&destination, &bytes, Expected::Missing)
+                                    .map_err(|error| error.to_string())?;
+                                Ok(Some(destination))
+                            })
+                            .await
+                        }
+                        None => Ok(None),
+                    };
                     Message::FileResult(FileResult::Copy(result))
                 });
             }
@@ -563,7 +689,11 @@ impl App {
         self.file_busy = true;
         Task::future(async move {
             let result = if let Some(path) = local {
-                save_document(document, path, Expected::Content(fingerprint(&base)), id).map(Some)
+                blocking::unblock(move || {
+                    save_document(document, path, Expected::Content(fingerprint(&base)), id)
+                        .map(Some)
+                })
+                .await
             } else {
                 let pick = rfd::AsyncFileDialog::new()
                     .add_filter("TI-Nspire-Dokumente", &["tns"])
@@ -576,8 +706,11 @@ impl App {
                 };
                 match pick.save_file().await {
                     Some(handle) => {
-                        save_document(document, tns_path(handle.path()), Expected::Missing, id)
-                            .map(Some)
+                        let target = tns_path(handle.path());
+                        blocking::unblock(move || {
+                            save_document(document, target, Expected::Missing, id).map(Some)
+                        })
+                        .await
                     }
                     None => Ok(None),
                 }
@@ -586,7 +719,7 @@ impl App {
         })
     }
 
-    fn save_error(&mut self, failure: SaveFailure) {
+    fn save_error(&mut self, failure: SaveFailure) -> Task<Message> {
         match failure {
             SaveFailure::Message(error) => self.error(error),
             SaveFailure::Compile {
@@ -595,7 +728,7 @@ impl App {
                 diagnostic,
             } => {
                 self.error(format!("Problem {problem} · {routine} · {diagnostic}"));
-                if let Some(editor) = &mut self.editor
+                if let Some(editor) = self.editor_mut()
                     && let Some(problem_ref) =
                         editor.document.problems.get(problem.saturating_sub(1))
                     && let Some(selected) = problem_ref
@@ -611,7 +744,7 @@ impl App {
                 }
             }
         }
-        self.latest_draft();
+        self.mark_autosave_dirty()
     }
 
     fn confirm_modal(&mut self) -> Task<Message> {
@@ -634,18 +767,27 @@ impl App {
                 let result = library
                     .map(|library| library.move_entry(&source.path, destination, name))
                     .transpose();
-                if let Ok(Some(path)) = &result
-                    && let Some(editor) = &mut self.editor
-                    && let DraftOrigin::Local(orig) = &editor.origin
-                    && let Ok(tail) = orig.strip_prefix(&source.path)
-                {
-                    let dest = if tail.as_os_str().is_empty() {
-                        path.clone()
-                    } else {
-                        path.join(tail)
-                    };
-                    editor.origin = DraftOrigin::Local(dest);
-                    self.latest_draft();
+                if let Ok(Some(path)) = &result {
+                    let mut moved_ids = Vec::new();
+                    for editor in &mut self.editors {
+                        if let DraftOrigin::Local(orig) = &editor.origin
+                            && let Ok(tail) = orig.strip_prefix(&source.path)
+                        {
+                            let dest = if tail.as_os_str().is_empty() {
+                                path.clone()
+                            } else {
+                                path.join(tail)
+                            };
+                            if tail.as_os_str().is_empty() {
+                                editor.name = stem(&dest);
+                            }
+                            editor.origin = DraftOrigin::Local(dest);
+                            moved_ids.push(editor.id.clone());
+                        }
+                    }
+                    for id in moved_ids {
+                        self.persist_editor_state(&id);
+                    }
                 }
                 result.map(|path| path.map(|_| ()))
             }

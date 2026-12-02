@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,15 +10,21 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use ti_basic::Routine;
 
-use crate::{Error, Expected, Result, atomic_write, component, read, save};
+use crate::{Error, Expected, Result, atomic_write, component, fingerprint, read, save};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DraftOrigin {
     New,
     Local(PathBuf),
     Device {
         path: String,
         serial: Option<String>,
+        #[serde(default)]
+        local_copy: Option<PathBuf>,
     },
 }
 
@@ -29,6 +35,14 @@ pub struct Draft {
     pub origin: DraftOrigin,
     pub problems: Vec<Vec<Routine>>,
     pub has_base: bool,
+    #[serde(default = "default_true")]
+    pub dirty: bool,
+    #[serde(default)]
+    pub problem: usize,
+    #[serde(default)]
+    pub definition: usize,
+    #[serde(default = "default_true")]
+    pub source_mode: bool,
 }
 
 impl Draft {
@@ -44,6 +58,16 @@ impl Draft {
             NEXT.fetch_add(1, Ordering::Relaxed)
         )
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    #[serde(default)]
+    pub open_ids: Vec<String>,
+    #[serde(default)]
+    pub active_id: Option<String>,
+    #[serde(default)]
+    pub active_page: String,
 }
 
 #[derive(Debug)]
@@ -77,6 +101,7 @@ impl AppData {
     pub fn open(path: PathBuf) -> Result<Self> {
         fs::create_dir_all(path.join("drafts"))?;
         fs::create_dir_all(path.join("backups"))?;
+        fs::create_dir_all(path.join("device-copies"))?;
         Ok(Self { path })
     }
 
@@ -94,6 +119,50 @@ impl AppData {
             library: Some(library.into()),
         })?;
         atomic_write(&self.path.join("settings.json"), &bytes, None)
+    }
+
+    pub fn session(&self) -> Result<Session> {
+        let path = self.path.join("session.json");
+        match read(&path) {
+            Ok(bytes) => Ok(serde_json::from_slice::<Session>(&bytes)?),
+            Err(error) if error.is_missing() => Ok(Session::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn set_session(&self, session: &Session) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(session)?;
+        atomic_write(&self.path.join("session.json"), &bytes, None)
+    }
+
+    pub fn device_copy_path(&self, id: &str, file_name: &str) -> Result<PathBuf> {
+        Ok(self
+            .path
+            .join("device-copies")
+            .join(format!("{}-{}", component(id)?, component(file_name)?)))
+    }
+
+    pub fn save_device_copy(
+        &self,
+        existing: Option<PathBuf>,
+        id: &str,
+        file_name: &str,
+        bytes: &[u8],
+    ) -> Result<PathBuf> {
+        let copies_dir = self.path.join("device-copies");
+        let path = match existing {
+            Some(path) if path.starts_with(&copies_dir) => path,
+            _ => self.device_copy_path(id, file_name)?,
+        };
+        atomic_write(&path, bytes, None)?;
+        Ok(path)
+    }
+
+    pub fn remove_device_copy(&self, copy_path: &Path) {
+        let copies_dir = self.path.join("device-copies");
+        if copy_path.starts_with(&copies_dir) {
+            let _ = fs::remove_file(copy_path);
+        }
     }
 
     pub fn drafts(&self) -> Result<Vec<Draft>> {
@@ -128,6 +197,14 @@ impl AppData {
         Ok(path)
     }
 
+    pub fn write_draft_sync(&self, draft: &Draft, base: &[u8]) -> Result<()> {
+        self.write_draft(draft, base, true)
+    }
+
+    pub fn forget_draft(&self, id: &str) -> Result<()> {
+        self.forget(id)
+    }
+
     fn draft_path(&self, id: &str, extension: &str) -> Result<PathBuf> {
         Ok(self
             .path
@@ -135,11 +212,11 @@ impl AppData {
             .join(format!("{}.{extension}", component(id)?)))
     }
 
-    fn write_draft(&self, draft: &Draft, base: &[u8]) -> Result<()> {
+    fn write_draft(&self, draft: &Draft, base: &[u8], force_base: bool) -> Result<()> {
         if draft.has_base {
             let path = self.draft_path(&draft.id, "tns")?;
-            if !path.exists() {
-                save(&path, base, Expected::Missing)?;
+            if force_base || !path.exists() {
+                atomic_write(&path, base, None)?;
             }
         }
         let bytes = serde_json::to_vec(draft)?;
@@ -237,6 +314,8 @@ fn save_drafts(
         }
     };
     let mut pending = BTreeMap::<String, (Draft, Arc<[u8]>)>::new();
+    let mut written_bases = HashMap::<String, [u8; 32]>::new();
+
     loop {
         let command = if pending.is_empty() {
             commands
@@ -251,22 +330,114 @@ fn save_drafts(
             }
             Ok(Action::Forget(id)) => {
                 pending.remove(&id);
+                written_bases.remove(&id);
                 report(data.forget(&id));
             }
             Ok(Action::Flush(reply)) => {
                 for (_, (draft, base)) in std::mem::take(&mut pending) {
-                    report(data.write_draft(&draft, &base));
+                    report(write_pending(&data, &mut written_bases, draft, base));
                 }
                 let _ = reply.send(());
             }
             Err(error) => {
                 for (_, (draft, base)) in std::mem::take(&mut pending) {
-                    report(data.write_draft(&draft, &base));
+                    report(write_pending(&data, &mut written_bases, draft, base));
                 }
                 if error == mpsc::RecvTimeoutError::Disconnected {
                     break;
                 }
             }
         }
+    }
+}
+
+fn write_pending(
+    data: &AppData,
+    written_bases: &mut HashMap<String, [u8; 32]>,
+    draft: Draft,
+    base: Arc<[u8]>,
+) -> Result<()> {
+    let hash = draft.has_base.then(|| fingerprint(&base));
+    let force_base = hash.is_some_and(|h| written_bases.get(&draft.id) != Some(&h));
+    data.write_draft(&draft, &base, force_base)?;
+    if let Some(h) = hash {
+        written_bases.insert(draft.id, h);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_and_device_copy_roundtrip() {
+        let root = tempfile::tempdir().unwrap();
+        let data = AppData::open(root.path().to_path_buf()).unwrap();
+        assert_eq!(data.session().unwrap(), Session::default());
+
+        let session = Session {
+            open_ids: vec!["a".into(), "b".into()],
+            active_id: Some("b".into()),
+            active_page: "editor".into(),
+        };
+        data.set_session(&session).unwrap();
+        assert_eq!(data.session().unwrap(), session);
+
+        let copy_path = data.device_copy_path("copy1", "linalg.tns").unwrap();
+        assert!(copy_path.ends_with("copy1-linalg.tns"));
+        save(&copy_path, b"tns-bytes", Expected::Missing).unwrap();
+        assert_eq!(read(&copy_path).unwrap(), b"tns-bytes");
+        data.remove_device_copy(&copy_path);
+        assert!(!copy_path.exists());
+    }
+
+    #[test]
+    fn device_draft_json_backward_compatibility_and_update() {
+        let legacy_json = r#"{
+            "id": "legacy-1",
+            "name": "test",
+            "origin": { "Device": { "path": "/MyLib/test.tns", "serial": "SN123" } },
+            "problems": [],
+            "has_base": false
+        }"#;
+        let legacy: Draft = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.dirty);
+        assert!(legacy.source_mode);
+        assert_eq!(legacy.problem, 0);
+        assert_eq!(legacy.definition, 0);
+        assert_eq!(
+            legacy.origin,
+            DraftOrigin::Device {
+                path: "/MyLib/test.tns".into(),
+                serial: Some("SN123".into()),
+                local_copy: None,
+            }
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let data = AppData::open(root.path().to_path_buf()).unwrap();
+        let draft = Draft {
+            id: "doc-1".into(),
+            name: "test".into(),
+            origin: DraftOrigin::Device {
+                path: "/MyLib/test.tns".into(),
+                serial: Some("SN123".into()),
+                local_copy: Some(PathBuf::from("copy.tns")),
+            },
+            problems: Vec::new(),
+            has_base: true,
+            dirty: false,
+            problem: 1,
+            definition: 2,
+            source_mode: true,
+        };
+        data.write_draft_sync(&draft, b"base-v1").unwrap();
+        data.write_draft_sync(&draft, b"base-v2").unwrap();
+        let recovered = data.recover("doc-1").unwrap();
+        assert_eq!(recovered.base, b"base-v2");
+        assert!(!recovered.draft.dirty);
+        assert_eq!(recovered.draft.problem, 1);
+        assert_eq!(recovered.draft.definition, 2);
     }
 }

@@ -13,6 +13,11 @@ pub enum Icon {
     Calculator,
     Search,
     Space,
+    ChevronRight,
+    ChevronDown,
+    ArrowUp,
+    Check,
+    Close,
 }
 
 pub fn draw(icon: Icon, size: f32, color: Color) -> Element<'static, Message> {
@@ -103,6 +108,16 @@ impl Widget<Message, Theme, Renderer> for Symbol {
             return;
         }
         let mut quad = |bounds, stroke, radius| quad(bounds, stroke, radius, self.color);
+        let mut stroke_line = |x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32| {
+            let steps = ((x1 - x0).hypot(y1 - y0) * 1.6).ceil().max(2.0) as usize;
+            let half = thickness * 0.5;
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let x = x0 + (x1 - x0) * t - half;
+                let y = y0 + (y1 - y0) * t - half;
+                quad([x, y, thickness, thickness], 0.0, half);
+            }
+        };
         match self.icon {
             Icon::Mark => unreachable!(),
             Icon::Folder => {
@@ -139,6 +154,27 @@ impl Widget<Message, Theme, Renderer> for Symbol {
                 quad([3.0, 8.5, 2.0, 7.0], 0.0, 0.8);
                 quad([19.0, 8.5, 2.0, 7.0], 0.0, 0.8);
                 quad([3.1, 13.6, 17.8, 2.0], 0.0, 0.8);
+            }
+            Icon::ChevronRight => {
+                stroke_line(9.0, 6.5, 15.0, 12.0, 2.2);
+                stroke_line(15.0, 12.0, 9.0, 17.5, 2.2);
+            }
+            Icon::ChevronDown => {
+                stroke_line(6.5, 9.0, 12.0, 15.0, 2.2);
+                stroke_line(12.0, 15.0, 17.5, 9.0, 2.2);
+            }
+            Icon::ArrowUp => {
+                stroke_line(12.0, 5.5, 12.0, 18.5, 2.0);
+                stroke_line(12.0, 5.5, 7.0, 10.5, 2.0);
+                stroke_line(12.0, 5.5, 17.0, 10.5, 2.0);
+            }
+            Icon::Check => {
+                stroke_line(5.5, 12.5, 10.0, 17.0, 2.2);
+                stroke_line(10.0, 17.0, 18.5, 7.5, 2.2);
+            }
+            Icon::Close => {
+                stroke_line(7.0, 7.0, 17.0, 17.0, 2.1);
+                stroke_line(17.0, 7.0, 7.0, 17.0, 2.1);
             }
         }
     }

@@ -7,8 +7,28 @@ use ti_basic::{Diagnostic, Limits, compile, run};
 
 use crate::app::{App, Message};
 use crate::files::FileAction;
+use crate::math;
 
 pub const INPUT_ID: &str = "calculator-input";
+
+#[derive(Debug, Clone)]
+pub struct CalcValue {
+    pub text: String,
+    pub parts: Vec<math::Part>,
+}
+
+impl CalcValue {
+    pub fn new(text: String) -> Self {
+        let parts = math::layout(&text);
+        Self { text, parts }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CalcEntry {
+    pub input: String,
+    pub values: Vec<CalcValue>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Palette {
@@ -42,7 +62,7 @@ pub enum Action {
 #[derive(Default)]
 pub struct Calculator {
     pub input: text_editor::Content,
-    pub results: Vec<(String, Vec<String>)>,
+    pub results: Vec<CalcEntry>,
     pub answer: Option<String>,
     pub error: Option<Diagnostic>,
     pub cancel: Option<Arc<AtomicBool>>,
@@ -50,6 +70,8 @@ pub struct Calculator {
     pub ctrl: bool,
     pub shift: bool,
     pub palette: Option<Palette>,
+    preview_source: String,
+    preview_parts: Vec<math::Part>,
     history: Option<(usize, String)>,
 }
 
@@ -59,6 +81,22 @@ impl Calculator {
             .line(0)
             .map(|line| line.text.into_owned())
             .unwrap_or_default()
+    }
+
+    pub fn preview_parts(&self) -> (&str, &[math::Part]) {
+        (&self.preview_source, &self.preview_parts)
+    }
+
+    fn refresh_preview(&mut self) {
+        let current = self.expression();
+        if current != self.preview_source {
+            self.preview_parts = if current.is_empty() {
+                Vec::new()
+            } else {
+                math::layout(&current)
+            };
+            self.preview_source = current;
+        }
     }
 
     pub fn test_expression(&mut self, expression: &str) {
@@ -80,16 +118,21 @@ impl Calculator {
         self.input = text_editor::Content::with_text(value);
         self.input.perform(text_editor::Action::Move(Motion::End));
         self.error = None;
+        self.refresh_preview();
     }
 
     fn edit(&mut self, action: text_editor::Action) {
-        if action.is_edit() {
+        let is_edit = action.is_edit();
+        if is_edit {
             self.error = None;
             self.history = None;
             self.ctrl = false;
             self.shift = false;
         }
         self.input.perform(action);
+        if is_edit {
+            self.refresh_preview();
+        }
     }
 
     fn insert(&mut self, value: String) {
@@ -109,8 +152,8 @@ impl Calculator {
                 return;
             }
         };
-        if let Some((source, _)) = self.results.get(next) {
-            let source = source.clone();
+        if let Some(entry) = self.results.get(next) {
+            let source = entry.input.clone();
             let draft = self
                 .history
                 .take()
@@ -207,22 +250,21 @@ impl App {
     }
 
     fn run_calculator(&mut self) -> Task<Message> {
-        let calc = &mut self.calculator;
-        let input = calc.expression();
-        if calc.cancel.is_some() || input.trim().is_empty() {
+        let input = self.calculator.expression();
+        if self.calculator.cancel.is_some() || input.trim().is_empty() {
             return Task::none();
         }
         let problem = self
-            .editor
-            .as_ref()
+            .editor()
             .and_then(|editor| editor.document.problems.get(editor.problem));
         let routines: Vec<_> = problem
             .into_iter()
             .flat_map(|problem| &problem.definitions)
             .map(|definition| definition.routine.clone())
             .collect();
-        let library = self.editor.as_ref().map(|editor| editor.name.clone());
+        let library = self.editor().map(|editor| editor.name.clone());
         let cancel = Arc::new(AtomicBool::new(false));
+        let calc = &mut self.calculator;
         calc.cancel = Some(Arc::clone(&cancel));
         calc.generation += 1;
         calc.error = None;
@@ -230,41 +272,48 @@ impl App {
         calc.ctrl = false;
         calc.shift = false;
         let generation = calc.generation;
-        Task::future(async move {
-            let compiled = routines
-                .iter()
-                .filter_map(|routine| compile(routine).ok())
-                .collect::<Vec<_>>();
-            match run(
-                &input,
-                &compiled,
-                library.as_deref(),
-                &cancel,
-                Limits::default(),
-            ) {
-                Ok(output) => {
-                    let mut rows: Vec<_> = output
-                        .display
-                        .iter()
-                        .map(|values| {
-                            values
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>()
-                                .join("  ")
-                        })
-                        .collect();
-                    let answer = output.result.map(|value| value.to_string());
-                    if let Some(value) = answer.clone() {
-                        rows.push(value.to_string());
+        Task::perform(
+            blocking::unblock(move || {
+                let compiled = routines
+                    .iter()
+                    .filter_map(|routine| compile(routine).ok())
+                    .collect::<Vec<_>>();
+                match run(
+                    &input,
+                    &compiled,
+                    library.as_deref(),
+                    &cancel,
+                    Limits::default(),
+                ) {
+                    Ok(output) => {
+                        let mut rows: Vec<_> = output
+                            .display
+                            .iter()
+                            .map(|values| {
+                                CalcValue::new(
+                                    values
+                                        .iter()
+                                        .map(ToString::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join("  "),
+                                )
+                            })
+                            .collect();
+                        let answer = output.result.map(|value| value.to_string());
+                        if let Some(value) = answer.clone() {
+                            rows.push(CalcValue::new(value));
+                        }
+                        if rows.is_empty() {
+                            rows.push(CalcValue::new("Ausgeführt".into()));
+                        }
+                        Message::Output(generation, input, rows, answer, None)
                     }
-                    if rows.is_empty() {
-                        rows.push("Ausgeführt".into());
+                    Err(error) => {
+                        Message::Output(generation, input, Vec::new(), None, Some(error))
                     }
-                    Message::Output(generation, input, rows, answer, None)
                 }
-                Err(error) => Message::Output(generation, input, Vec::new(), None, Some(error)),
-            }
-        })
+            }),
+            |message| message,
+        )
     }
 }

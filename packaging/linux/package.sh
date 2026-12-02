@@ -6,7 +6,8 @@ binaries=$(realpath "$2")
 out=$(realpath -m "$3")
 repository=$(cd "$(dirname "$0")/../.." && pwd)
 version=$(awk -F '"' '/^version = "/ {print $2; exit}' "$repository/Cargo.toml")
-version=${version/-/~}
+tilde='~'
+version=${version/-/$tilde}
 mkdir -p "$out"
 
 case "$format" in

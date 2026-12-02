@@ -11,7 +11,7 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-pub use recovery::{AppData, Draft, DraftOrigin, DraftWriter, Recovery};
+pub use recovery::{AppData, Draft, DraftOrigin, DraftWriter, Recovery, Session};
 
 pub const MAX_DOCUMENT: usize = 64 * 1024 * 1024;
 

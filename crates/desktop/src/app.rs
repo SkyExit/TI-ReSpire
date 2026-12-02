@@ -1,21 +1,21 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use iced::futures::{SinkExt, StreamExt};
 use iced::widget::{pane_grid, text_editor};
 use iced::{Subscription, Task};
 use ti_basic::{Access, Diagnostic, Kind};
-use ti_library::{AppData, Draft, DraftOrigin, DraftWriter, Library};
+use ti_library::{AppData, DraftOrigin, DraftWriter, Library, Session};
 use ti_tns::Document;
 use ti_usb::{Device, DeviceId, DevicePath};
 
-use crate::calculator::{self, Calculator};
-use crate::editor::{Editor, Field, Mode, Template};
+use crate::calculator::{self, CalcEntry, CalcValue, Calculator};
+use crate::editor::{Editor, Field, Mode, Template, stem};
 use crate::files::{FileAction, FileResult, Modal};
-use crate::listing::Listing;
-use crate::{math, updates};
+use crate::listing::{DeviceEntry, Listing, LocalEntry};
+use crate::{math, perf, updates};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -23,7 +23,26 @@ pub enum Page {
     Device,
     Editor,
     Calculator,
-    Drafts,
+}
+
+impl Page {
+    fn as_key(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Device => "device",
+            Self::Editor => "editor",
+            Self::Calculator => "calculator",
+        }
+    }
+
+    fn from_key(key: &str) -> Self {
+        match key {
+            "device" => Self::Device,
+            "editor" => Self::Editor,
+            "calculator" => Self::Calculator,
+            _ => Self::Local,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -35,14 +54,18 @@ pub enum EditorPane {
 #[derive(Debug, Clone)]
 pub enum EditorAction {
     Select(usize, usize),
+    ToggleProblem(usize),
     Problem,
-    Routine(bool),
+    Routine,
     Name(String),
     Params(String),
     Access(Access),
     Kind(Kind),
     Mode(Mode),
     Source(text_editor::Action),
+    Copy,
+    Paste,
+    PasteText(Option<String>),
     Field(Field, String),
     Line(usize),
     FocusField(Field),
@@ -71,11 +94,14 @@ pub enum Message {
     SelectDevice(DeviceId),
     SelectDeviceIndex(usize),
     UsbWatch(String),
-    Output(u64, String, Vec<String>, Option<String>, Option<Diagnostic>),
+    Output(u64, String, Vec<CalcValue>, Option<String>, Option<Diagnostic>),
     Dismiss,
     FocusNext(bool),
     ReleaseChecked(Option<String>),
     OpenReleases,
+    AutosaveTick,
+    CloseRequested(iced::window::Id),
+    PerfFrame(Instant),
 }
 
 #[derive(Debug, Clone)]
@@ -91,36 +117,41 @@ pub struct App {
     pub page: Page,
     pub data: Option<AppData>,
     pub drafts: Option<DraftWriter>,
-    pub recovered: Vec<Draft>,
     pub library: Option<Library>,
     pub folder: Option<PathBuf>,
-    pub local_files: Listing<ti_library::Entry>,
+    pub local_files: Listing<LocalEntry>,
     pub local_scanning: bool,
     pub local_refresh_pending: bool,
     pub devices: Vec<Device>,
     pub selected_device: Option<DeviceId>,
     pub device_info: Option<ti_usb::Info>,
     pub device_folder: DevicePath,
-    pub device_files: Listing<ti_usb::Entry>,
-    pub transferred: HashMap<DevicePath, SystemTime>,
+    pub device_files: Listing<DeviceEntry>,
+    pub transferred: HashMap<DevicePath, String>,
     pub usb_busy: bool,
     pub file_busy: bool,
     pub search: String,
     pub list_offset: usize,
     pub list_count: usize,
-    pub editor: Option<Editor>,
+    pub scroll_generation: u64,
+    pub editors: Vec<Editor>,
+    pub active_editor: Option<usize>,
     pub editor_panes: pane_grid::State<EditorPane>,
     pub calculator: Calculator,
     pub notice: Option<Notice>,
     pub modal: Option<Modal>,
     pub new_release: Option<String>,
+    pub perf: perf::Tracker,
+    autosave_dirty_ids: HashSet<String>,
+    autosave_scheduled: bool,
+    last_edit_at: Option<Instant>,
 }
 
 impl App {
     pub fn boot() -> (Self, Task<Message>) {
         let data = AppData::discover();
         let notice = data.as_ref().err().map(|error| Notice {
-            text: format!("Einstellungen und Entwürfe: {error}"),
+            text: format!("Einstellungen und Speicher: {error}"),
             error: true,
         });
         let data = data.ok();
@@ -132,11 +163,15 @@ impl App {
             .and_then(|data| data.library().ok().flatten())
             .and_then(|root| Library::open(&root).ok());
         let folder = library.as_ref().map(|library| library.root().to_path_buf());
+        let (editors, active_editor, page) = data
+            .as_ref()
+            .map(restore_session)
+            .unwrap_or((Vec::new(), None, Page::Local));
+
         let mut state = Self {
-            page: Page::Local,
+            page,
             data,
             drafts,
-            recovered: Vec::new(),
             library,
             folder,
             local_files: Listing::default(),
@@ -152,11 +187,13 @@ impl App {
             file_busy: false,
             search: String::new(),
             list_offset: 0,
-            list_count: 28,
-            editor: None,
+            list_count: 32,
+            scroll_generation: 0,
+            editors,
+            active_editor,
             editor_panes: pane_grid::State::with_configuration(pane_grid::Configuration::Split {
                 axis: pane_grid::Axis::Vertical,
-                ratio: 0.19,
+                ratio: 0.22,
                 a: Box::new(pane_grid::Configuration::Pane(EditorPane::Problems)),
                 b: Box::new(pane_grid::Configuration::Pane(EditorPane::Code)),
             }),
@@ -164,6 +201,10 @@ impl App {
             notice,
             modal: None,
             new_release: None,
+            perf: perf::Tracker::default(),
+            autosave_dirty_ids: HashSet::new(),
+            autosave_scheduled: false,
+            last_edit_at: None,
         };
 
         let mut jobs = vec![
@@ -180,13 +221,60 @@ impl App {
         (state, Task::batch(jobs))
     }
 
+    pub fn editor(&self) -> Option<&Editor> {
+        self.active_editor.and_then(|index| self.editors.get(index))
+    }
+
+    pub fn editor_mut(&mut self) -> Option<&mut Editor> {
+        self.active_editor
+            .and_then(|index| self.editors.get_mut(index))
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let started = perf::enabled().then(Instant::now);
+        let task = self.handle_message(message);
+        if let Some(started) = started {
+            self.perf.record_update(started.elapsed());
+        }
+        task
+    }
+
+    fn handle_message(&mut self, message: Message) -> Task<Message> {
         if let Some(error) = self.drafts.as_ref().and_then(DraftWriter::take_error) {
-            self.error(format!("Entwurfsspeicher: {error}"));
+            self.error(format!("Lokale Autospeicherung: {error}"));
         }
         match message {
+            Message::PerfFrame(at) => {
+                self.perf.record_frame(at);
+                Task::none()
+            }
+            Message::CloseRequested(window_id) => {
+                self.save_all_sync();
+                iced::window::close(window_id)
+            }
+            Message::AutosaveTick => {
+                self.autosave_scheduled = false;
+                if self.autosave_dirty_ids.is_empty() {
+                    return Task::none();
+                }
+                if let Some(last) = self.last_edit_at {
+                    let elapsed = last.elapsed();
+                    if elapsed < Duration::from_millis(320) {
+                        let wait = Duration::from_millis(350).saturating_sub(elapsed);
+                        self.autosave_scheduled = true;
+                        return Task::perform(
+                            blocking::unblock(move || std::thread::sleep(wait)),
+                            |()| Message::AutosaveTick,
+                        );
+                    }
+                }
+                self.flush_autosave_now();
+                Task::none()
+            }
             Message::Page(page) => {
+                self.flush_autosave_now();
                 self.page = page;
+                self.save_session();
                 self.set_search(String::new());
                 let scroll = self.reset_scroll();
                 let task = match page {
@@ -194,13 +282,6 @@ impl App {
                         if self.selected_device.is_some() && self.device_files.is_empty() =>
                     {
                         self.refresh_device()
-                    }
-                    Page::Drafts => {
-                        if let Some(writer) = &self.drafts {
-                            writer.flush();
-                        }
-                        self.refresh_drafts();
-                        Task::none()
                     }
                     Page::Calculator => iced::widget::operation::focus(calculator::INPUT_ID),
                     _ => Task::none(),
@@ -211,18 +292,18 @@ impl App {
                 if self.file_busy {
                     return Task::none();
                 }
-                self.editor = Some(Editor::open(
-                    "dokument".into(),
-                    Document::new(),
-                    DraftOrigin::New,
-                ));
+                let editor = Editor::open("dokument".into(), Document::new(), DraftOrigin::New);
+                let id = editor.id.clone();
+                self.editors.push(editor);
+                self.active_editor = Some(self.editors.len() - 1);
                 self.page = Page::Editor;
+                self.persist_editor_state(&id);
                 Task::none()
             }
             Message::Editor(action) => self.edit(action),
             Message::ResizeEditor(event) => {
                 self.editor_panes
-                    .resize(event.split, event.ratio.clamp(0.16, 0.36));
+                    .resize(event.split, event.ratio.clamp(0.16, 0.38));
                 Task::none()
             }
             Message::Calculator(action) => self.calculate(action),
@@ -298,7 +379,13 @@ impl App {
                         self.calculator.answer = Some(answer);
                     }
                     if !results.is_empty() {
-                        self.calculator.results.insert(0, (input, results));
+                        self.calculator.results.insert(
+                            0,
+                            CalcEntry {
+                                input,
+                                values: results,
+                            },
+                        );
                         self.calculator.results.truncate(24);
                     }
                 }
@@ -329,7 +416,11 @@ impl App {
         let mut subscriptions = vec![
             Subscription::run(watch_usb),
             iced::event::listen_with(shortcuts),
+            iced::window::close_requests().map(Message::CloseRequested),
         ];
+        if perf::enabled() {
+            subscriptions.push(iced::window::frames().map(Message::PerfFrame));
+        }
         if let Some(folder) = &self.folder {
             subscriptions.push(Subscription::run_with(folder.clone(), |folder| {
                 watch_folder(folder)
@@ -343,16 +434,77 @@ impl App {
         self.devices.iter().find(|device| device.id() == id)
     }
 
-    pub fn latest_draft(&self) {
-        if let Some((writer, editor)) = self.drafts.as_ref().zip(self.editor.as_ref())
-            && editor.dirty
+    pub fn save_session(&self) {
+        let Some(data) = &self.data else {
+            return;
+        };
+        let session = Session {
+            open_ids: self.editors.iter().map(|e| e.id.clone()).collect(),
+            active_id: self.editor().map(|e| e.id.clone()),
+            active_page: self.page.as_key().to_owned(),
+        };
+        let _ = data.set_session(&session);
+    }
+
+    pub fn persist_editor_state(&mut self, id: &str) {
+        self.autosave_dirty_ids.remove(id);
+        if let Some((writer, editor)) = self
+            .drafts
+            .as_ref()
+            .zip(self.editors.iter().find(|editor| editor.id == id))
         {
             writer.record(editor.draft(), Arc::clone(&editor.base));
+        }
+        self.save_session();
+    }
+
+    pub fn mark_autosave_dirty(&mut self) -> Task<Message> {
+        let Some(id) = self.editor().map(|e| e.id.clone()) else {
+            return Task::none();
+        };
+        self.autosave_dirty_ids.insert(id);
+        self.last_edit_at = Some(Instant::now());
+        if self.autosave_scheduled {
+            return Task::none();
+        }
+        self.autosave_scheduled = true;
+        Task::perform(
+            blocking::unblock(|| std::thread::sleep(Duration::from_millis(350))),
+            |()| Message::AutosaveTick,
+        )
+    }
+
+    pub fn flush_autosave_now(&mut self) {
+        if self.autosave_dirty_ids.is_empty() {
+            return;
+        }
+        let ids: Vec<_> = self.autosave_dirty_ids.drain().collect();
+        if let Some(writer) = &self.drafts {
+            for id in ids {
+                if let Some(editor) = self.editors.iter().find(|editor| editor.id == id) {
+                    writer.record(editor.draft(), Arc::clone(&editor.base));
+                }
+            }
+        }
+        self.save_session();
+    }
+
+    fn save_all_sync(&mut self) {
+        self.autosave_dirty_ids.clear();
+        if let Some(data) = &self.data {
+            for editor in &self.editors {
+                let _ = data.write_draft_sync(&editor.draft(), &editor.base);
+            }
+        }
+        self.save_session();
+        if let Some(writer) = &self.drafts {
+            writer.flush();
         }
     }
 
     pub fn reset_scroll(&mut self) -> Task<Message> {
         self.list_offset = 0;
+        self.scroll_generation = self.scroll_generation.wrapping_add(1);
         iced::widget::operation::snap_to(LIST_ID, iced::widget::scrollable::RelativeOffset::START)
     }
 
@@ -386,7 +538,10 @@ impl App {
         if self.file_busy || self.modal.is_some() {
             return Task::none();
         }
-        let Some(editor) = &mut self.editor else {
+        if matches!(action, EditorAction::Undo(_)) && self.page != Page::Editor {
+            return Task::none();
+        }
+        let Some(editor) = self.editor_mut() else {
             return Task::none();
         };
         let revision = editor.revision;
@@ -396,8 +551,12 @@ impl App {
                 editor.select(problem, definition);
                 Ok(())
             }
+            EditorAction::ToggleProblem(problem) => {
+                editor.toggle_problem(problem);
+                Ok(())
+            }
             EditorAction::Problem => editor.add_problem(),
-            EditorAction::Routine(library) => editor.add_routine(library),
+            EditorAction::Routine => editor.add_routine(),
             EditorAction::Name(name) => {
                 editor.name(name);
                 Ok(())
@@ -422,6 +581,22 @@ impl App {
                 editor.edit_source(action);
                 Ok(())
             }
+            EditorAction::Copy => {
+                if let Some(text) = editor.copy_text() {
+                    task = iced::clipboard::write(text);
+                }
+                Ok(())
+            }
+            EditorAction::Paste => {
+                task = iced::clipboard::read()
+                    .map(|text| Message::Editor(EditorAction::PasteText(text)));
+                Ok(())
+            }
+            EditorAction::PasteText(Some(text)) => {
+                editor.paste_text(&text);
+                Ok(())
+            }
+            EditorAction::PasteText(None) => Ok(()),
             EditorAction::Field(field, text) => {
                 editor.edit_field(field, &text);
                 Ok(())
@@ -469,6 +644,7 @@ impl App {
                 Ok(())
             }
             EditorAction::Diagnostic => {
+                editor.ensure_lines_indexed();
                 if let Some(diagnostic) = editor.diagnostic.clone()
                     && let Some(routine) = editor.routine()
                     && let Some(line) = editor.line_range(diagnostic.line.saturating_sub(1))
@@ -504,19 +680,103 @@ impl App {
                     self.calculator.test_expression(&expression);
                 }
                 self.page = Page::Calculator;
-                task = iced::widget::operation::focus(calculator::INPUT_ID);
-                Ok(())
+                self.save_session();
+                return iced::widget::operation::focus(calculator::INPUT_ID);
             }
         };
-        let changed = editor.revision != revision;
+        let changed = self.editor().is_some_and(|editor| editor.revision != revision);
         if let Err(error) = outcome {
             self.error(error.to_string());
         }
         if changed {
-            self.latest_draft();
+            let autosave_task = self.mark_autosave_dirty();
+            return Task::batch([task, autosave_task]);
         }
         task
     }
+}
+
+fn restore_session(data: &AppData) -> (Vec<Editor>, Option<usize>, Page) {
+    let Ok(session) = data.session() else {
+        return (Vec::new(), None, Page::Local);
+    };
+    let mut editors = Vec::new();
+    let mut seen = HashSet::new();
+    let mut active_editor = None;
+
+    for id in &session.open_ids {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Ok(recovery) = data.recover(id) else {
+            continue;
+        };
+        let editor = if !recovery.draft.dirty
+            && let DraftOrigin::Local(path) = &recovery.draft.origin
+        {
+            if !path.exists() {
+                continue;
+            }
+            match ti_library::read(path)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| Document::open(bytes).map_err(anyhow::Error::from))
+            {
+                Ok(document) => {
+                    let mut restored = Editor::open(
+                        stem(path),
+                        document,
+                        DraftOrigin::Local(path.clone()),
+                    );
+                    restored.id = recovery.draft.id;
+                    restored.dirty = false;
+                    let target_mode = if recovery.draft.source_mode {
+                        Mode::Source
+                    } else {
+                        Mode::Inline
+                    };
+                    let p = recovery
+                        .draft
+                        .problem
+                        .min(restored.document.problems.len().saturating_sub(1));
+                    let d = restored
+                        .document
+                        .problems
+                        .get(p)
+                        .map_or(0, |prob| {
+                            recovery
+                                .draft
+                                .definition
+                                .min(prob.definitions.len().saturating_sub(1))
+                        });
+                    restored.mode = target_mode;
+                    restored.select(p, d);
+                    restored
+                }
+                Err(_) => match Editor::recover(recovery) {
+                    Ok(ed) => ed,
+                    Err(_) => continue,
+                },
+            }
+        } else {
+            match Editor::recover(recovery) {
+                Ok(ed) => ed,
+                Err(_) => continue,
+            }
+        };
+        if session.active_id.as_deref() == Some(id.as_str()) {
+            active_editor = Some(editors.len());
+        }
+        editors.push(editor);
+    }
+
+    if active_editor.is_none() && !editors.is_empty() {
+        active_editor = Some(0);
+    }
+    let mut page = Page::from_key(&session.active_page);
+    if page == Page::Editor && editors.is_empty() {
+        page = Page::Local;
+    }
+    (editors, active_editor, page)
 }
 
 fn watch_usb() -> impl iced::futures::Stream<Item = Message> {
@@ -547,17 +807,31 @@ fn watch_folder(folder: &Path) -> impl iced::futures::Stream<Item = Message> + u
     let path = folder.to_path_buf();
     iced::stream::channel(
         1,
-        |out: iced::futures::channel::mpsc::Sender<Message>| async move {
-            let destination = path.clone();
-            let out = Mutex::new(out);
+        |mut out: iced::futures::channel::mpsc::Sender<Message>| async move {
+            let (tx, rx) = mpsc::channel();
             let guard = ti_library::watch(&path, move || {
-                if let Ok(mut out) = out.lock() {
-                    let _ = out.try_send(Message::FolderChanged(destination.clone()));
-                }
+                let _ = tx.send(());
             });
-            if guard.is_ok() {
+            if guard.is_err() {
+                return;
+            }
+            let destination = path.clone();
+            let worker = std::thread::Builder::new()
+                .name("ti-respire-watch-debounce".into())
+                .spawn(move || {
+                    while rx.recv().is_ok() {
+                        while rx.recv_timeout(Duration::from_millis(150)).is_ok() {}
+                        if let Err(err) = out.try_send(Message::FolderChanged(destination.clone()))
+                            && err.is_disconnected()
+                        {
+                            break;
+                        }
+                    }
+                });
+            if worker.is_ok() {
                 std::future::pending::<()>().await;
             }
+            drop(guard);
         },
     )
 }
@@ -602,5 +876,78 @@ fn shortcuts(
             Some(Message::FocusNext(modifiers.shift()))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_session_reopens_clean_local_dirty_and_device_editors() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = AppData::open(dir.path().to_path_buf()).unwrap();
+
+        // 1. Saved local TNS file (compiled, clean)
+        let local_path = dir.path().join("alpha.tns");
+        let mut doc1 = Document::new();
+        let mut r1 = ti_basic::Routine::new("hello");
+        r1.kind = Kind::Program;
+        r1.access = Access::Public;
+        r1.body = "Disp \"hi\"".into();
+        doc1.problems[0].add_definition(r1).unwrap();
+        let bytes1 = doc1.encode("alpha").unwrap();
+        ti_library::save(&local_path, &bytes1, ti_library::Expected::Missing).unwrap();
+        let mut ed1 = Editor::open(
+            "alpha".into(),
+            Document::open(bytes1).unwrap(),
+            DraftOrigin::Local(local_path.clone()),
+        );
+        ed1.dirty = false;
+        data.write_draft_sync(&ed1.draft(), &ed1.base).unwrap();
+
+        // 2. Uncompiled local draft (dirty = true)
+        let mut ed2 = Editor::open("beta".into(), Document::new(), DraftOrigin::New);
+        ed2.add_routine().unwrap();
+        ed2.paste_text("Disp 42");
+        assert!(ed2.dirty);
+        data.write_draft_sync(&ed2.draft(), &ed2.base).unwrap();
+
+        // 3. Device document with local working copy
+        let copy_path = data.device_copy_path("dev1", "gamma.tns").unwrap();
+        ti_library::save(&copy_path, &ed1.base, ti_library::Expected::Missing).unwrap();
+        let mut ed3 = Editor::open(
+            "gamma".into(),
+            Document::open(ed1.base.to_vec()).unwrap(),
+            DraftOrigin::Device {
+                path: "/MyLib/gamma.tns".into(),
+                serial: Some("CX2-01".into()),
+                local_copy: Some(copy_path.clone()),
+            },
+        );
+        ed3.add_routine().unwrap();
+        data.write_draft_sync(&ed3.draft(), &ed3.base).unwrap();
+
+        data.set_session(&Session {
+            open_ids: vec![ed1.id.clone(), ed2.id.clone(), ed3.id.clone()],
+            active_id: Some(ed3.id.clone()),
+            active_page: "editor".into(),
+        })
+        .unwrap();
+
+        let (restored, active, page) = restore_session(&data);
+        assert_eq!(restored.len(), 3);
+        assert_eq!(active, Some(2));
+        assert_eq!(page, Page::Editor);
+        assert!(!restored[0].dirty);
+        assert!(restored[1].dirty);
+        assert!(restored[2].dirty);
+        assert_eq!(restored[0].name, "alpha");
+        assert_eq!(restored[1].name, "beta");
+        assert_eq!(restored[2].name, "gamma");
+        assert!(matches!(
+            &restored[2].origin,
+            DraftOrigin::Device { local_copy: Some(p), .. } if p == &copy_path
+        ));
     }
 }

@@ -1,5 +1,5 @@
 pkgname=ti-respire
-pkgver=0.2.1beta
+pkgver=0.3.0beta
 pkgrel=1
 pkgdesc='TI-Nspire CX II TI-Basic and TNS editor'
 arch=('x86_64')

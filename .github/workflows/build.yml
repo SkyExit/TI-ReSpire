@@ -82,7 +82,7 @@ jobs:
       - name: Build Arch package as an unprivileged user
         shell: bash
         run: |
-          pacman -Syu --noconfirm --needed rust pkgconf glibc libxkbcommon libxkbcommon-x11 libx11 libxcb wayland fontconfig xdg-desktop-portal systemd
+          pacman -Syu --noconfirm --needed rust pkgconf glibc libxkbcommon libxkbcommon-x11 libx11 libxcb wayland fontconfig xdg-desktop-portal xdg-utils curl systemd
           useradd --create-home builder
           mkdir -p /tmp/ti-respire
           cp -a Cargo.toml Cargo.lock crates packaging LICENSE NOTICE.md /tmp/ti-respire/

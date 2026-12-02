@@ -8,7 +8,7 @@ use crate::app::{EditorAction, Message};
 use crate::editor::Field;
 use crate::ui::{CODE, FOCUS};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Part {
     Text {
         range: Range<usize>,
@@ -180,7 +180,7 @@ pub fn line(
     builder.row(pieces, full)
 }
 
-pub fn display(source: &str, font_size: u32) -> Element<'static, Message> {
+pub fn display_parts(parts: &[Part], source: &str, font_size: u32) -> Element<'static, Message> {
     let mut builder = Render {
         source,
         start: 0,
@@ -191,7 +191,7 @@ pub fn display(source: &str, font_size: u32) -> Element<'static, Message> {
         highlight: false,
         font_size,
     };
-    builder.row(&layout(source), false)
+    builder.row(parts, false)
 }
 
 struct Render<'a> {

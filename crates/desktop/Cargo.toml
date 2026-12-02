@@ -23,6 +23,9 @@ ti-tns.workspace = true
 ti-usb.workspace = true
 ti-library.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true
 

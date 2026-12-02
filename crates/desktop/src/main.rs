@@ -8,6 +8,7 @@ mod files;
 mod icon;
 mod listing;
 mod math;
+mod perf;
 mod ui;
 mod ui_calculator;
 mod ui_editor;
@@ -27,6 +28,7 @@ fn main() -> iced::Result {
             min_size: Some(iced::Size::new(920.0, 610.0)),
             position: iced::window::Position::Centered,
             icon: icon::window(),
+            exit_on_close_request: false,
             ..Default::default()
         })
         .run()

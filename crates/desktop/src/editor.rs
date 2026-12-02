@@ -1,8 +1,9 @@
 use std::cell::OnceCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use iced::widget::text_editor::{self, Action, Cursor, Edit, Position};
 
@@ -63,6 +64,7 @@ pub struct Editor {
     pub base: Arc<[u8]>,
     pub problem: usize,
     pub definition: usize,
+    pub expanded_problems: HashSet<usize>,
     pub mode: Mode,
     pub source: text_editor::Content,
     pub params: String,
@@ -73,8 +75,11 @@ pub struct Editor {
     pub revision: u64,
     pub dirty: bool,
     lines: Vec<SourceLine>,
+    lines_dirty: bool,
     undo: VecDeque<String>,
     redo: VecDeque<String>,
+    last_undo_at: Option<Instant>,
+    last_undo_typing: bool,
 }
 
 struct SourceLine {
@@ -85,6 +90,7 @@ struct SourceLine {
 impl Editor {
     pub fn open(name: String, document: Document, origin: DraftOrigin) -> Self {
         let base = document.original_shared();
+        let expanded_problems = (0..document.problems.len()).collect();
         let mut editor = Self {
             document,
             name,
@@ -93,7 +99,8 @@ impl Editor {
             base,
             problem: 0,
             definition: 0,
-            mode: Mode::Inline,
+            expanded_problems,
+            mode: Mode::Source,
             source: text_editor::Content::new(),
             params: String::new(),
             selected_line: 0,
@@ -103,8 +110,11 @@ impl Editor {
             revision: 0,
             dirty: false,
             lines: Vec::new(),
+            lines_dirty: false,
             undo: VecDeque::new(),
             redo: VecDeque::new(),
+            last_undo_at: None,
+            last_undo_typing: false,
         };
         editor.reset_selection();
         editor
@@ -121,6 +131,7 @@ impl Editor {
         for (index, definitions) in draft.problems.into_iter().enumerate() {
             if index >= editor.document.problems.len() {
                 editor.document.add_problem()?;
+                editor.expanded_problems.insert(index);
             }
             let problem = &mut editor.document.problems[index];
             for (slot, routine) in definitions.into_iter().enumerate() {
@@ -134,7 +145,21 @@ impl Editor {
             }
         }
         editor.id = draft.id;
-        editor.dirty = true;
+        editor.dirty = draft.dirty;
+        editor.mode = if draft.source_mode {
+            Mode::Source
+        } else {
+            Mode::Inline
+        };
+        let problem_count = editor.document.problems.len();
+        editor.problem = draft.problem.min(problem_count.saturating_sub(1));
+        let def_count = editor
+            .document
+            .problems
+            .get(editor.problem)
+            .map_or(0, |p| p.definitions.len());
+        editor.definition = draft.definition.min(def_count.saturating_sub(1));
+        editor.expanded_problems.insert(editor.problem);
         editor.reset_selection();
         Ok(editor)
     }
@@ -157,6 +182,10 @@ impl Editor {
                 })
                 .collect(),
             has_base: !self.base.is_empty(),
+            dirty: self.dirty,
+            problem: self.problem,
+            definition: self.definition,
+            source_mode: self.mode == Mode::Source,
         }
     }
 
@@ -182,17 +211,23 @@ impl Editor {
     pub fn origin_label(&self) -> String {
         match &self.origin {
             DraftOrigin::New => "Neues Dokument".into(),
-            DraftOrigin::Local(path) => path.parent().and_then(Path::file_name).map_or_else(
-                || "Lokale Datei".into(),
-                |folder| folder.to_string_lossy().into(),
-            ),
-            DraftOrigin::Device { path, .. } => path.clone(),
+            DraftOrigin::Local(path) => display_path(path),
+            DraftOrigin::Device { path, .. } => {
+                format!("Taschenrechner: {path} (lokale Arbeitskopie)")
+            }
+        }
+    }
+
+    pub fn toggle_problem(&mut self, problem: usize) {
+        if !self.expanded_problems.remove(&problem) {
+            self.expanded_problems.insert(problem);
         }
     }
 
     pub fn select(&mut self, problem: usize, definition: usize) {
         self.problem = problem;
         self.definition = definition;
+        self.expanded_problems.insert(problem);
         self.reset_selection();
     }
 
@@ -207,15 +242,25 @@ impl Editor {
         self.checked = false;
         self.undo.clear();
         self.redo.clear();
+        self.last_undo_at = None;
+        self.last_undo_typing = false;
     }
 
     fn refresh_body_view(&mut self) {
         self.reindex_lines();
+        self.lines_dirty = false;
         self.source = if self.mode == Mode::Source {
             text_editor::Content::with_text(self.routine().map_or("", |routine| &routine.body))
         } else {
             text_editor::Content::new()
         };
+    }
+
+    pub fn ensure_lines_indexed(&mut self) {
+        if self.lines_dirty {
+            self.reindex_lines();
+            self.lines_dirty = false;
+        }
     }
 
     fn reindex_lines(&mut self) {
@@ -307,16 +352,17 @@ impl Editor {
 
     pub fn add_problem(&mut self) -> Result<(), ti_tns::Error> {
         let problem = self.document.add_problem()?;
+        self.expanded_problems.insert(problem);
         self.select(problem, 0);
         self.changed();
         Ok(())
     }
 
-    pub fn add_routine(&mut self, library: bool) -> Result<(), ti_tns::Error> {
+    pub fn add_routine(&mut self) -> Result<(), ti_tns::Error> {
         if let Some(reason) = self.document.read_only() {
             return Err(ti_tns::Error::ReadOnly(reason.into()));
         }
-        let problem = if library { 0 } else { self.problem };
+        let problem = self.problem;
         let target = &mut self.document.problems[problem];
         let mut number = target.definitions.len() + 1;
         let mut name = format!("funktion{number}");
@@ -329,29 +375,50 @@ impl Editor {
             name = format!("funktion{number}");
         }
         let mut routine = Routine::new(name);
-        if library {
-            routine.access = Access::Public;
-        }
+        routine.kind = Kind::Program;
+        routine.access = if problem == 0 {
+            Access::Public
+        } else {
+            Access::Local
+        };
+        routine.body = "Disp \"\"".into();
         let definition = target.add_definition(routine)?;
         self.select(problem, definition);
         self.changed();
         Ok(())
     }
 
-    fn replace_body(&mut self, body: String, update_source: bool) {
+    fn replace_body(&mut self, body: String, update_source: bool, coalesce_typing: bool) {
+        if !self.writable() {
+            return;
+        }
+        if self.routine().is_some_and(|routine| routine.body == body) {
+            return;
+        }
+        let now = Instant::now();
+        let coalesce = coalesce_typing
+            && self.last_undo_typing
+            && self
+                .last_undo_at
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(500))
+            && !self.undo.is_empty();
         let Some(routine) = self.selected_mut() else {
             return;
         };
-        if routine.body == body {
-            return;
-        }
         let old = std::mem::replace(&mut routine.body, body);
-        push_history(&mut self.undo, old);
+        if !coalesce {
+            push_history(&mut self.undo, old);
+        }
+        self.last_undo_at = Some(now);
+        self.last_undo_typing = coalesce_typing;
         self.redo.clear();
         if update_source {
             self.refresh_body_view();
+        } else if self.mode == Mode::Source {
+            self.lines_dirty = true;
         } else {
             self.reindex_lines();
+            self.lines_dirty = false;
         }
         self.changed();
     }
@@ -367,21 +434,82 @@ impl Editor {
         } else {
             self.selected_line = self.source.cursor().position.line;
             self.source = text_editor::Content::new();
+            self.ensure_lines_indexed();
         }
         self.field = None;
+    }
+
+    pub fn copy_text(&self) -> Option<String> {
+        if self.mode == Mode::Source {
+            self.source
+                .selection()
+                .filter(|s| !s.is_empty())
+                .or_else(|| self.routine().map(|r| r.body.clone()))
+        } else {
+            self.field
+                .as_ref()
+                .and_then(|field| self.routine()?.body.get(field.range.clone()).map(str::to_owned))
+                .filter(|s| !s.is_empty() && s != "□")
+                .or_else(|| self.routine().map(|r| r.body.clone()))
+        }
+    }
+
+    pub fn paste_text(&mut self, text: &str) {
+        if !self.writable() || text.is_empty() {
+            return;
+        }
+        let clean = normalize_newlines(text);
+        if self.mode == Mode::Source {
+            self.edit_source(Action::Edit(Edit::Paste(Arc::new(clean))));
+        } else if let Some(field) = self.field.clone() {
+            self.edit_field(field, &clean);
+        } else {
+            self.ensure_lines_indexed();
+            let Some(routine) = self.routine() else {
+                return;
+            };
+            let Some(range) = self.line_range(self.selected_line) else {
+                return;
+            };
+            if routine.body.len().saturating_add(clean.len()) > 256 * 1024 {
+                return;
+            }
+            let added_lines = clean.bytes().filter(|&b| b == b'\n').count();
+            let mut body = routine.body.clone();
+            if range.is_empty() {
+                body.replace_range(range, &clean);
+            } else {
+                body.insert_str(range.end, &clean);
+            }
+            self.selected_line = self.selected_line.saturating_add(added_lines);
+            self.field = None;
+            self.replace_body(body, false, false);
+        }
     }
 
     pub fn edit_source(&mut self, action: Action) {
         if action.is_edit() && !self.writable() {
             return;
         }
+        let action = match action {
+            Action::Edit(Edit::Paste(text)) if text.contains('\r') => {
+                Action::Edit(Edit::Paste(Arc::new(normalize_newlines(&text))))
+            }
+            other => other,
+        };
         let edit = action.is_edit();
+        let typing = matches!(
+            action,
+            Action::Edit(Edit::Insert(_))
+                | Action::Edit(Edit::Backspace)
+                | Action::Edit(Edit::Delete)
+        );
         self.source.perform(action);
         self.selected_line = self.source.cursor().position.line;
         if edit {
             let code = self.source.text();
             if code.len() <= 256 * 1024 {
-                self.replace_body(code, false);
+                self.replace_body(code, false, typing);
             } else {
                 self.source =
                     text_editor::Content::with_text(self.routine().map_or("", |r| &r.body));
@@ -391,15 +519,24 @@ impl Editor {
     }
 
     pub fn edit_field(&mut self, field: Field, value: &str) {
+        self.ensure_lines_indexed();
+        let value = normalize_newlines(value);
         let Some(routine) = self.routine() else {
             return;
         };
-        if routine.body.len().saturating_add(value.len()) > 256 * 1024
-            || value.contains(['\n', '\r'])
-        {
+        if routine.body.len().saturating_add(value.len()) > 256 * 1024 {
             return;
         }
         if routine.body.get(field.range.clone()).is_none() {
+            return;
+        }
+        if value.contains('\n') {
+            let added_lines = value.bytes().filter(|&b| b == b'\n').count();
+            let mut body = routine.body.clone();
+            body.replace_range(field.range.clone(), &value);
+            self.selected_line = field.line.saturating_add(added_lines);
+            self.field = None;
+            self.replace_body(body, false, false);
             return;
         }
         let field_value = if value.is_empty() && field.operand {
@@ -412,7 +549,7 @@ impl Editor {
         {
             format!("({value})")
         } else {
-            value.into()
+            value
         };
         let mut body = routine.body.clone();
         body.replace_range(field.range.clone(), &field_value);
@@ -421,7 +558,7 @@ impl Editor {
             range: field.range.start..field.range.start + field_value.len(),
             ..field
         });
-        self.replace_body(body, false);
+        self.replace_body(body, false, true);
     }
 
     pub fn add_line(&mut self, line: usize) {
@@ -429,6 +566,7 @@ impl Editor {
             self.edit_source(Action::Edit(Edit::Enter));
             return;
         }
+        self.ensure_lines_indexed();
         let Some(routine) = self.routine() else {
             return;
         };
@@ -437,7 +575,7 @@ impl Editor {
         };
         let mut updated = routine.body.clone();
         updated.insert(range.end, '\n');
-        self.replace_body(updated, false);
+        self.replace_body(updated, false, false);
         self.selected_line = line + 1;
         self.field = None;
     }
@@ -446,6 +584,7 @@ impl Editor {
         if !self.writable() {
             return;
         }
+        self.ensure_lines_indexed();
         let Some(routine) = self.routine() else {
             return;
         };
@@ -459,8 +598,8 @@ impl Editor {
         };
         let mut body = routine.body.clone();
         body.replace_range(removed, "");
-        self.replace_body(body, true);
-        let last = self.line_count() - 1;
+        self.replace_body(body, true, false);
+        let last = self.line_count().saturating_sub(1);
         self.selected_line = self.selected_line.min(last);
         self.field = None;
     }
@@ -476,6 +615,7 @@ impl Editor {
             ))));
             None
         } else {
+            self.ensure_lines_indexed();
             let routine = self.routine()?;
             let line = self.line_range(self.selected_line)?;
             let range = match &self.field {
@@ -511,7 +651,7 @@ impl Editor {
                 .map(|col| (self.selected_line, range.start - line.start + col));
             body.replace_range(range, &term);
             self.field = None;
-            self.replace_body(body, false);
+            self.replace_body(body, false, false);
             hole
         }
     }
@@ -527,8 +667,10 @@ impl Editor {
             };
             let old = std::mem::replace(&mut routine.body, body);
             push_history(if redo { &mut self.undo } else { &mut self.redo }, old);
+            self.last_undo_at = None;
+            self.last_undo_typing = false;
             self.refresh_body_view();
-            let last = self.line_count() - 1;
+            let last = self.line_count().saturating_sub(1);
             self.selected_line = self.selected_line.min(last);
             self.field = None;
             self.changed();
@@ -563,13 +705,47 @@ impl Editor {
         self.base = document.original_shared();
         self.document = document;
         self.refresh_body_view();
-        self.selected_line = self.selected_line.min(self.line_count() - 1);
+        self.selected_line = self.selected_line.min(self.line_count().saturating_sub(1));
         self.field = None;
         if self.mode == Mode::Source {
             self.goto(self.selected_line, 0);
         }
         self.dirty = false;
-        self.id = Draft::id();
+    }
+
+    pub fn save_as_device(
+        &mut self,
+        document: Document,
+        path: String,
+        serial: Option<String>,
+        local_copy: Option<PathBuf>,
+    ) {
+        self.name = stem(Path::new(&path));
+        self.origin = DraftOrigin::Device {
+            path,
+            serial,
+            local_copy,
+        };
+        self.base = document.original_shared();
+        self.document = document;
+        self.refresh_body_view();
+        self.selected_line = self.selected_line.min(self.line_count().saturating_sub(1));
+        self.field = None;
+        if self.mode == Mode::Source {
+            self.goto(self.selected_line, 0);
+        }
+        self.dirty = false;
+    }
+}
+
+pub fn display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_owned()
+    } else {
+        raw.into_owned()
     }
 }
 
@@ -580,9 +756,110 @@ pub fn stem(path: &Path) -> String {
         .into()
 }
 
+fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 fn push_history(history: &mut VecDeque<String>, snapshot: String) {
     history.push_back(snapshot);
     while history.len() > 40 || history.iter().map(String::len).sum::<usize>() > 2 * 1024 * 1024 {
         history.pop_front();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_path_strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            display_path(Path::new(r"\\?\C:\Users\laurin\MyLib")),
+            r"C:\Users\laurin\MyLib"
+        );
+        assert_eq!(
+            display_path(Path::new(r"\\?\UNC\server\share\MyLib")),
+            r"\\server\share\MyLib"
+        );
+        assert_eq!(
+            display_path(Path::new("/home/laurin/MyLib")),
+            "/home/laurin/MyLib"
+        );
+    }
+
+    #[test]
+    fn new_routine_defaults_to_libpub_prgm_and_source_mode() {
+        let mut editor = Editor::open("lib".into(), Document::new(), DraftOrigin::New);
+        assert_eq!(editor.mode, Mode::Source);
+
+        editor.add_routine().unwrap();
+        let routine = editor.routine().unwrap();
+        assert_eq!(routine.kind, Kind::Program);
+        assert_eq!(routine.access, Access::Public);
+        assert!(compile(routine).is_ok());
+
+        editor.add_problem().unwrap();
+        editor.add_routine().unwrap();
+        let second = editor.routine().unwrap();
+        assert_eq!(second.kind, Kind::Program);
+        assert_eq!(second.access, Access::Local);
+        assert!(compile(second).is_ok());
+    }
+
+    #[test]
+    fn paste_normalizes_crlf_and_handles_partial_replacement() {
+        let mut editor = Editor::open("doc".into(), Document::new(), DraftOrigin::New);
+        editor.add_routine().unwrap();
+        editor.paste_text("Local a\r\na:=1\rDisp a");
+        assert_eq!(
+            editor.routine().unwrap().body,
+            "Local a\na:=1\nDisp aDisp \"\""
+        );
+
+        // Partial selection: select the last line ("Disp aDisp \"\"") and replace it
+        editor.goto(2, 0);
+        editor.edit_source(Action::Select(text_editor::Motion::End));
+        assert_eq!(editor.copy_text().as_deref(), Some("Disp aDisp \"\""));
+        editor.paste_text("Disp a*2\r\n");
+        assert_eq!(editor.routine().unwrap().body, "Local a\na:=1\nDisp a*2\n");
+
+        // Full selection + copy + replace
+        editor.edit_source(Action::SelectAll);
+        assert_eq!(
+            editor.copy_text().as_deref(),
+            Some("Local a\na:=1\nDisp a*2\n")
+        );
+        editor.paste_text("Disp \"OK\"\r\n");
+        assert_eq!(editor.routine().unwrap().body, "Disp \"OK\"\n");
+    }
+
+    #[test]
+    fn inline_field_accepts_multiline_paste() {
+        let mut editor = Editor::open("doc".into(), Document::new(), DraftOrigin::New);
+        editor.add_routine().unwrap();
+        editor.mode(Mode::Inline);
+        let field = Field {
+            line: 0,
+            index: 0,
+            range: 0..7,
+            wrap: false,
+            operand: false,
+        };
+        editor.edit_field(field, "Local x\r\nx:=42\r\nDisp x");
+        assert_eq!(editor.routine().unwrap().body, "Local x\nx:=42\nDisp x");
+        assert_eq!(editor.line_count(), 3);
+        assert_eq!(editor.selected_line, 2);
+    }
+
+    #[test]
+    fn problem_tree_expand_collapse_tracks_problems() {
+        let mut editor = Editor::open("doc".into(), Document::new(), DraftOrigin::New);
+        assert!(editor.expanded_problems.contains(&0));
+        editor.add_problem().unwrap();
+        assert!(editor.expanded_problems.contains(&1));
+        editor.toggle_problem(0);
+        assert!(!editor.expanded_problems.contains(&0));
+        editor.select(0, 0);
+        assert!(editor.expanded_problems.contains(&0));
     }
 }
