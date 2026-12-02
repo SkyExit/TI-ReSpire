@@ -1,0 +1,20 @@
+pkgname=ti-respire
+pkgver=0.2.0
+pkgrel=1
+pkgdesc='TI-Nspire CX II TI-Basic and TNS editor'
+arch=('x86_64')
+license=('MIT')
+depends=('glibc' 'libxkbcommon' 'libxkbcommon-x11' 'libx11' 'libxcb' 'wayland' 'fontconfig' 'xdg-desktop-portal' 'systemd')
+makedepends=('cargo' 'pkgconf')
+options=('!lto' '!debug')
+
+build() {
+  local repo="${TI_RESPIRE_REPO:-$startdir/../..}"
+  cargo build --manifest-path "$repo/Cargo.toml" --workspace --release --locked
+}
+
+package() {
+  local repo="${TI_RESPIRE_REPO:-$startdir/../..}"
+  local binaries="${CARGO_TARGET_DIR:-$repo/target}/release"
+  bash "$repo/packaging/linux/install.sh" "$binaries" "$pkgdir" "$repo"
+}

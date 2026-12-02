@@ -1,0 +1,2 @@
+# TI-Nspire CX II document interface, available to the active desktop user.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0451", ATTR{idProduct}=="e022", TAG+="uaccess"

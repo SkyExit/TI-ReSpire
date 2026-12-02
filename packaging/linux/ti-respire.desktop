@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=TI-ReSpire
+Comment=Edit TI-Nspire BASIC and manage TNS documents
+Comment[de]=TI-Nspire-BASIC bearbeiten und TNS-Dokumente verwalten
+Exec=ti-respire %f
+Icon=ti-respire
+Terminal=false
+Categories=Education;Math;Development;
+MimeType=application/x-ti-nspire;
+StartupWMClass=ti-respire

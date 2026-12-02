@@ -1,0 +1,135 @@
+name: Test and package
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    strategy:
+      matrix:
+        include:
+          - { runner: windows-2025, target: x86_64-pc-windows-msvc, arch: x64 }
+          - { runner: windows-11-arm, target: aarch64-pc-windows-msvc, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_INCREMENTAL: 0
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: false
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - run: rustup default stable
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo test --workspace --locked --target ${{ matrix.target }}
+      - run: cargo build --workspace --locked --release --target ${{ matrix.target }}
+      - run: dotnet tool install wix --version 5.0.2 --tool-path .wix
+      - run: ./packaging/windows/build.ps1 -Architecture ${{ matrix.arch }} -Wix (Resolve-Path .wix/wix.exe).Path
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}
+          include-hidden-files: true
+          path: .dist/*.msi
+          if-no-files-found: error
+
+  ubuntu:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --workspace --locked
+      - run: cargo build --workspace --locked --release
+      - run: bash packaging/linux/package.sh deb target/release .dist
+      - run: dpkg-deb --info .dist/*.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-amd64
+          include-hidden-files: true
+          path: .dist/*.deb
+          if-no-files-found: error
+
+  fedora:
+    runs-on: ubuntu-24.04
+    container: fedora:44
+    steps:
+      - uses: actions/checkout@v4
+      - run: dnf install --assumeyes cargo gcc rpm-build systemd-rpm-macros
+      - run: cargo test --workspace --locked
+      - run: cargo build --workspace --locked --release
+      - run: bash packaging/linux/package.sh rpm target/release .dist
+      - run: rpm -qp .dist/*.rpm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fedora-x86_64
+          include-hidden-files: true
+          path: .dist/*.rpm
+          if-no-files-found: error
+
+  arch:
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Arch package as an unprivileged user
+        shell: bash
+        run: |
+          pacman -Syu --noconfirm --needed rust pkgconf glibc libxkbcommon libxkbcommon-x11 libx11 libxcb wayland fontconfig xdg-desktop-portal systemd
+          useradd --create-home builder
+          mkdir -p /tmp/ti-respire
+          cp -a Cargo.toml Cargo.lock crates packaging LICENSE NOTICE.md /tmp/ti-respire/
+          chown -R builder:builder /tmp/ti-respire
+          cd /tmp/ti-respire
+          runuser -u builder -- cargo test --workspace --locked
+          cd packaging/linux
+          runuser -u builder -- makepkg --noconfirm
+          mkdir -p "$GITHUB_WORKSPACE/.dist"
+          cp ./*.pkg.tar.zst "$GITHUB_WORKSPACE/.dist/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch-x86_64
+          include-hidden-files: true
+          path: .dist/*.pkg.tar.*
+          if-no-files-found: error
+
+  macos-build:
+    strategy:
+      matrix:
+        include:
+          - { runner: macos-15, target: aarch64-apple-darwin, arch: arm64 }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin, arch: x64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --workspace --locked --target ${{ matrix.target }}
+      - run: cargo build --workspace --locked --release --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}-binaries
+          path: |
+            target/${{ matrix.target }}/release/ti-respire
+            target/${{ matrix.target }}/release/ti-respire-cli
+          if-no-files-found: error
+
+  macos-package:
+    needs: macos-build
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: macos-*-binaries
+          path: macos-bins
+      - run: bash packaging/macos/package.sh macos-bins/macos-arm64-binaries macos-bins/macos-x64-binaries .dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          include-hidden-files: true
+          path: .dist/*.dmg
+          if-no-files-found: error

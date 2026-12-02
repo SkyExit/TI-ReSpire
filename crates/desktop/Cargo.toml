@@ -1,0 +1,23 @@
+[package]
+name = "ti-respire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+default-run = "ti-respire"
+description = "TI-Nspire CX II CAS document and TI-Basic editor"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+futures-lite.workspace = true
+iced.workspace = true
+rfd.workspace = true
+sha2.workspace = true
+ti-basic.workspace = true
+ti-tns.workspace = true
+ti-usb.workspace = true
+ti-library.workspace = true
+
+[lints]
+workspace = true

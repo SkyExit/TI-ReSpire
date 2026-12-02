@@ -1,0 +1,6 @@
+/target/
+/.research/
+/.dist/
+*.user
+._*
+.DS_Store

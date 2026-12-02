@@ -1,0 +1,664 @@
+use iced::keyboard::{Key, key::Named};
+use iced::widget::{
+    Column, Row, Space, button, column, container, row, scrollable, text, text_editor,
+};
+use iced::{Alignment, Border, Color, Element, Length, color};
+use text_editor::{Binding, KeyPress, Motion};
+
+use crate::app::{App, Message, Page};
+use crate::calculator::{Action as Calc, Calculator, INPUT_ID, Palette};
+use crate::icon::{self, Icon};
+use crate::math;
+use crate::ui::{
+    BORDER, CODE, DANGER, GREEN, MUTED, PANEL, SEMIBOLD, TEXT, TINT, Tone, action, button_style,
+    content, divider, heading, panel, quiet_action,
+};
+
+const CASE: Color = color!(0x242726);
+const TRIM: Color = color!(0x454947);
+const IVORY: Color = color!(0xf7f5eb);
+const RED: Color = color!(0xc73349);
+const LEGEND: Color = color!(0xffa0a9);
+const DIGIT: Color = color!(0x4c5153);
+const LCD: Color = color!(0xe1e9d8);
+const LCD_INK: Color = color!(0x263e2f);
+const LCD_MUTE: Color = color!(0x526653);
+
+pub fn view(app: &App) -> Element<'_, Message> {
+    let active = app.editor.as_ref().map_or_else(
+        || "Lokale Vorschau".to_owned(),
+        |editor| format!("{}.tns  /  Problem {}", editor.name, editor.problem + 1),
+    );
+    let title = row![heading("Rechneransicht", active)]
+        .extend(
+            app.editor
+                .as_ref()
+                .map(|_| action("Zum Editor", Message::Page(Page::Editor), false)),
+        )
+        .align_y(Alignment::Center);
+    let shell = scrollable(handheld(app)).width(431).height(Length::Fill);
+    content(column![
+        title,
+        row![shell, log(app)].spacing(20).height(Length::Fill)
+    ])
+}
+
+fn handheld(app: &App) -> Element<'_, Message> {
+    let calc = &app.calculator;
+    let mark = row![
+        text("TI-ReSpire").font(SEMIBOLD).size(18).color(IVORY),
+        Space::new().width(Length::Fill),
+        text("CX II-T CAS").font(SEMIBOLD).size(13).color(LEGEND),
+    ]
+    .align_y(Alignment::Center);
+    let fascia = column![
+        mark,
+        display(calc),
+        navigation(app),
+        modifiers(calc),
+        math_keys(calc),
+        divider(TRIM),
+        letters(),
+    ]
+    .spacing(9)
+    .padding([13, 17]);
+    container(fascia)
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(CASE.into()),
+            border: Border::default().color(TRIM).width(2).rounded(19),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn display(calc: &Calculator) -> Element<'_, Message> {
+    let expression = calc.expression();
+    let result = calc.results.first().and_then(|(source, values)| {
+        (source == &expression && calc.error.is_none() && calc.cancel.is_none())
+            .then(|| values.last())
+            .flatten()
+    });
+    let preview = if let Some(value) = result {
+        math::display(value, 20)
+    } else if expression.is_empty() {
+        text("0").font(CODE).size(21).color(LCD_MUTE).into()
+    } else {
+        math::display(&expression, 17)
+    };
+    let mode = if calc.cancel.is_some() {
+        "Rechnet …"
+    } else if calc.ctrl && calc.shift {
+        "ctrl  shift"
+    } else if calc.ctrl {
+        "ctrl"
+    } else if calc.shift {
+        "shift"
+    } else if calc.error.is_some() {
+        "Eingabe prüfen"
+    } else {
+        ""
+    };
+    let field = text_editor(&calc.input)
+        .id(INPUT_ID)
+        .font(CODE)
+        .size(14)
+        .height(32)
+        .padding([6, 8])
+        .placeholder("Ausdruck eingeben")
+        .wrapping(iced::widget::text::Wrapping::None)
+        .key_binding(calc_binding)
+        .on_action(|action| Message::Calculator(Calc::Input(action)))
+        .style(|_, status| text_editor::Style {
+            background: color!(0xeef2e7).into(),
+            border: Border::default().rounded(4).width(1).color(match status {
+                text_editor::Status::Focused { .. } => GREEN,
+                _ => color!(0xbac8b5),
+            }),
+            placeholder: LCD_MUTE,
+            value: LCD_INK,
+            selection: color!(0xbccfba),
+        });
+    let glass = column![
+        row![
+            container(preview).align_y(Alignment::Center).height(54),
+            Space::new().width(Length::Fill),
+            text(mode).font(SEMIBOLD).size(12).color(LCD_MUTE),
+        ]
+        .align_y(Alignment::Start),
+        field,
+    ]
+    .spacing(4)
+    .padding([6, 9]);
+    container(glass)
+        .width(Length::Fill)
+        .clip(true)
+        .style(|_| {
+            container::background(LCD).color(LCD_INK).border(
+                Border::default()
+                    .color(color!(0x87978a))
+                    .width(1)
+                    .rounded(8),
+            )
+        })
+        .into()
+}
+
+fn calc_binding(event: KeyPress) -> Option<Binding<Message>> {
+    if matches!(event.status, text_editor::Status::Focused { .. })
+        && !event.modifiers.command()
+        && !event.modifiers.shift()
+    {
+        let action = match event.key {
+            Key::Named(Named::Enter) => Some(Calc::Run),
+            Key::Named(Named::Escape) => Some(Calc::Escape),
+            Key::Named(Named::ArrowUp) => Some(Calc::History(true)),
+            Key::Named(Named::ArrowDown) => Some(Calc::History(false)),
+            _ => None,
+        };
+        if let Some(action) = action {
+            return Some(Binding::Custom(Message::Calculator(action)));
+        }
+    }
+    Binding::from_key_press(event)
+}
+
+fn navigation(app: &App) -> Element<'static, Message> {
+    let calc = &app.calculator;
+    let doc = if app.editor.is_some() {
+        Message::Page(Page::Editor)
+    } else {
+        Message::New
+    };
+    let left = column![
+        cap("esc", Message::Calculator(Calc::Escape), Cap::White, 29),
+        cap(
+            "ƒx",
+            Message::Calculator(if calc.ctrl && app.editor.is_some() {
+                Calc::Save
+            } else {
+                Calc::Palette(Palette::Commands)
+            }),
+            Cap::White,
+            29,
+        ),
+        cap("tab", Message::FocusNext(false), Cap::White, 29),
+    ]
+    .spacing(8)
+    .width(69);
+    let right = column![
+        cap("⌂ on", Message::Page(Page::Local), Cap::White, 29),
+        cap("doc ▾", doc, Cap::White, 29),
+        cap(
+            "menu",
+            Message::Calculator(Calc::Palette(Palette::Commands)),
+            Cap::White,
+            29
+        ),
+    ]
+    .spacing(8)
+    .width(69);
+    let pad = column![
+        cap("▴", Message::Calculator(Calc::History(true)), Cap::Pad, 26),
+        row![
+            cap(
+                "◂",
+                Message::Calculator(Calc::Move(Motion::Left)),
+                Cap::Pad,
+                40
+            ),
+            container(cap("●", Message::Calculator(Calc::Run), Cap::Select, 40)).width(42),
+            cap(
+                "▸",
+                Message::Calculator(Calc::Move(Motion::Right)),
+                Cap::Pad,
+                40
+            ),
+        ]
+        .align_y(Alignment::Center),
+        cap("▾", Message::Calculator(Calc::History(false)), Cap::Pad, 26),
+    ]
+    .width(Length::Fill)
+    .padding([6, 8]);
+    row![
+        left,
+        container(pad)
+            .width(Length::Fill)
+            .style(|_| container::background(IVORY).border(Border::default().rounded(20))),
+        right,
+    ]
+    .spacing(39)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn modifiers(calc: &Calculator) -> Element<'static, Message> {
+    row![
+        legend_cap(
+            calc,
+            "ctrl",
+            Calc::Ctrl,
+            None,
+            if calc.ctrl { Cap::Armed } else { Cap::Red },
+            30
+        ),
+        legend_cap(
+            calc,
+            "⇧ shift",
+            Calc::Shift,
+            None,
+            if calc.shift { Cap::Select } else { Cap::White },
+            30
+        ),
+        Space::new().width(Length::Fill),
+        legend_cap(
+            calc,
+            "var",
+            Calc::Palette(Palette::Definitions),
+            None,
+            Cap::White,
+            30
+        ),
+        legend_cap(
+            calc,
+            "del  ⌫",
+            Calc::Delete,
+            Some(("clear", Calc::Delete)),
+            Cap::White,
+            30
+        ),
+    ]
+    .spacing(7)
+    .into()
+}
+
+fn math_keys(calc: &Calculator) -> Element<'static, Message> {
+    use Calc::Key as K;
+    use Cap::{Digit, White};
+    let white = |label, key, alt| legend_cap(calc, label, key, alt, White, 32);
+    let digit = |label, key, alt| legend_cap(calc, label, key, alt, Digit, 32);
+    let group = |a, b| row![a, b].spacing(3).width(Length::Fill);
+    column![
+        row![
+            group(
+                white("=", K("="), Some(("≠", K("≠")))),
+                white("trig", Calc::Palette(Palette::Trig), None)
+            ),
+            digit("7", K("7"), None),
+            digit("8", K("8"), None),
+            digit("9", K("9"), None),
+            group(
+                white("▦", Calc::Palette(Palette::Structures), None),
+                white("ƒx", Calc::Palette(Palette::Commands), None),
+            ),
+        ]
+        .spacing(7),
+        row![
+            group(
+                white("^", K("^"), None),
+                white("x²", K("^2"), Some(("√", K("sqrt("))))
+            ),
+            digit("4", K("4"), None),
+            digit("5", K("5"), None),
+            digit("6", K("6"), None),
+            group(
+                white("×", K("*"), None),
+                white("÷", K("/"), Some(("Bruch", K("/"))))
+            ),
+        ]
+        .spacing(7),
+        row![
+            group(
+                white("eˣ", K("exp("), Some(("ln", K("ln(")))),
+                white("10ˣ", K("10^("), Some(("log", K("log("))))
+            ),
+            digit("1", K("1"), None),
+            digit("2", K("2"), None),
+            digit("3", K("3"), None),
+            group(white("+", K("+"), None), white("−", K("-"), None)),
+        ]
+        .spacing(7),
+        row![
+            group(
+                white("(", K("("), Some(("[", K("[")))),
+                white(")", K(")"), Some(("]", K("]"))))
+            ),
+            digit("0", K("0"), None),
+            digit("·", K("."), None),
+            digit("(−)", K("-"), Some(("ans", Calc::Answer))),
+            white("enter", Calc::Run, None),
+        ]
+        .spacing(7),
+    ]
+    .spacing(4)
+    .into()
+}
+
+fn letters() -> Element<'static, Message> {
+    let mut keys = Column::new().spacing(5);
+    for (first, letters, last) in [
+        (
+            ("EE", Calc::Key("E")),
+            "ABCDEFG",
+            ("?!", Calc::Palette(Palette::Symbols)),
+        ),
+        (
+            ("π", Calc::Key("π")),
+            "HIJKLMN",
+            ("⚑", Calc::Palette(Palette::Symbols)),
+        ),
+        ((",", Calc::Key(",")), "OPQRSTU", ("↵", Calc::Run)),
+    ] {
+        let line = row![cap(first.0, Message::Calculator(first.1), Cap::Small, 27)]
+            .extend(letters.chars().map(letter))
+            .push(cap(last.0, Message::Calculator(last.1), Cap::Small, 27))
+            .spacing(5);
+        keys = keys.push(line);
+    }
+    keys.push(
+        row![
+            Space::new().width(Length::Fill),
+            letter('V'),
+            letter('W'),
+            letter('X'),
+            letter('Y'),
+            letter('Z'),
+            container(cap_body(
+                icon::draw(Icon::Space, 18.0, CASE),
+                Message::Calculator(Calc::Key(" ")),
+                Cap::Small,
+                27
+            ))
+            .width(Length::FillPortion(2)),
+            Space::new().width(Length::Fill),
+        ]
+        .spacing(5),
+    )
+    .into()
+}
+
+fn letter(letter: char) -> Element<'static, Message> {
+    let style = if matches!(letter, 'X' | 'Y' | 'Z') {
+        Cap::SmallDigit
+    } else {
+        Cap::Small
+    };
+    cap(
+        letter.to_string(),
+        Message::Calculator(Calc::Letter(letter.to_ascii_lowercase())),
+        style,
+        27,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Cap {
+    White,
+    Small,
+    Digit,
+    SmallDigit,
+    Pad,
+    Select,
+    Red,
+    Armed,
+}
+
+fn cap(
+    label: impl Into<String>,
+    action: Message,
+    cap: Cap,
+    height: u32,
+) -> Element<'static, Message> {
+    let label = label.into();
+    let size = match cap {
+        Cap::Digit if label.chars().count() == 1 => 24,
+        Cap::Small | Cap::SmallDigit => 14,
+        _ => 16,
+    };
+    cap_body(text(label).font(SEMIBOLD).size(size), action, cap, height)
+}
+
+fn cap_body(
+    body: impl Into<Element<'static, Message>>,
+    action: Message,
+    cap: Cap,
+    height: u32,
+) -> Element<'static, Message> {
+    button(container(body).center_x(Length::Fill))
+        .width(Length::Fill)
+        .height(height)
+        .padding([0, 1])
+        .on_press(action)
+        .style(move |_, status| cap_style(cap, status))
+        .into()
+}
+
+fn legend_cap(
+    calc: &Calculator,
+    label: &'static str,
+    default: Calc,
+    second: Option<(&'static str, Calc)>,
+    appearance: Cap,
+    height: u32,
+) -> Element<'static, Message> {
+    let legend = second.as_ref().map_or("", |(label, _)| label);
+    let action = if calc.ctrl {
+        second.map_or(default, |(_, action)| action)
+    } else {
+        default
+    };
+    column![
+        text(legend)
+            .font(SEMIBOLD)
+            .size(11)
+            .color(if calc.ctrl { Color::WHITE } else { LEGEND })
+            .align_x(Alignment::Center)
+            .width(Length::Fill)
+            .height(13),
+        cap(label, Message::Calculator(action), appearance, height),
+    ]
+    .width(Length::Fill)
+    .into()
+}
+
+fn cap_style(cap: Cap, status: button::Status) -> button::Style {
+    let (base, ink, edge) = match cap {
+        Cap::Digit | Cap::SmallDigit => (DIGIT, IVORY, color!(0x828988)),
+        Cap::Red => (RED, Color::WHITE, color!(0xf27382)),
+        Cap::Armed => (color!(0xaf2136), Color::WHITE, color!(0xffb0b7)),
+        Cap::Pad => (IVORY, CASE, Color::TRANSPARENT),
+        Cap::Select => (color!(0xdce9da), CASE, color!(0x6a8474)),
+        Cap::White | Cap::Small => (IVORY, CASE, color!(0xd0cec2)),
+    };
+    let fill = if status == button::Status::Active {
+        base
+    } else {
+        Color {
+            r: (base.r * 0.86 + 0.07).clamp(0.0, 1.0),
+            g: base.g * 0.86 + 0.09,
+            b: base.b * 0.86 + 0.08,
+            a: 1.0,
+        }
+    };
+    button::Style {
+        background: Some(fill.into()),
+        text_color: ink,
+        border: Border::default()
+            .color(edge)
+            .width(if matches!(cap, Cap::Pad) { 0.0 } else { 1.0 })
+            .rounded(if matches!(cap, Cap::Select) { 10 } else { 5 }),
+        ..Default::default()
+    }
+}
+
+fn log(app: &App) -> Element<'_, Message> {
+    let calc = &app.calculator;
+    let mut history = column![].width(Length::Fill);
+    if let Some(palette) = calc.palette {
+        history = history.push(command_palette(app, palette));
+    }
+    if let Some(error) = &calc.error {
+        history = history.push(
+            container(text(error.to_string()).size(15).color(DANGER))
+                .width(Length::Fill)
+                .padding([12, 16]),
+        );
+    }
+    if calc.results.is_empty() && calc.palette.is_none() {
+        history = history.push(
+            column![
+                text("Noch keine Berechnung").font(SEMIBOLD).size(20),
+                text(
+                    "Gib einen Ausdruck ein oder ruf eine Funktion aus dem geöffneten Dokument auf."
+                )
+                .size(15)
+                .color(MUTED),
+                quiet_action(
+                    "Beispiel  1/2 + 1/4",
+                    Message::Calculator(Calc::Reuse("1/2 + 1/4".into()))
+                ),
+            ]
+            .spacing(8)
+            .padding(17),
+        );
+    }
+    for (index, (expression, values)) in calc.results.iter().enumerate() {
+        let mut result = column![
+            button(text(expression).font(CODE).size(13))
+                .on_press(Message::Calculator(Calc::Reuse(expression.clone())))
+                .padding([5, 0])
+                .style(|_, status| button_style(Tone::Quiet, status)),
+        ]
+        .spacing(7);
+        for value in values {
+            result = result.push(math::display(value, 21));
+        }
+        history = history
+            .push(
+                container(result.padding([13, 17]))
+                    .width(Length::Fill)
+                    .clip(true)
+                    .style(move |_| container::background(if index == 0 { TINT } else { PANEL })),
+            )
+            .push(divider(BORDER));
+    }
+    let title = row![text("Verlauf").font(SEMIBOLD).size(19).width(Length::Fill),]
+        .extend(
+            calc.cancel
+                .as_ref()
+                .map(|_| quiet_action("Abbrechen", Message::Calculator(Calc::Stop))),
+        )
+        .align_y(Alignment::Center)
+        .padding([10, 17]);
+    panel(
+        column![
+            title,
+            divider(BORDER),
+            scrollable(history).height(Length::Fill)
+        ],
+        PANEL,
+        8,
+    )
+    .height(Length::Fill)
+    .width(Length::Fill)
+    .clip(true)
+    .into()
+}
+
+fn command_palette(app: &App, palette: Palette) -> Element<'_, Message> {
+    let (title, items): (_, &[(&str, &str)]) = match palette {
+        Palette::Commands => (
+            "Befehle",
+            &[
+                ("√", "sqrt("),
+                ("Betrag", "abs("),
+                ("Summe", "sum("),
+                ("Dimension", "dim("),
+                ("simult", "simult("),
+                ("Transponieren", "transpose("),
+            ],
+        ),
+        Palette::Definitions => ("Definitionen im Problem", &[]),
+        Palette::Trig => (
+            "Trigonometrie im Bogenmaß",
+            &[("sin", "sin("), ("cos", "cos("), ("tan", "tan(")],
+        ),
+        Palette::Symbols => (
+            "Zeichen",
+            &[
+                ("π", "π"),
+                ("≤", "≤"),
+                ("≥", "≥"),
+                ("≠", "≠"),
+                ("<", "<"),
+                (">", ">"),
+                ("!", "!"),
+            ],
+        ),
+        Palette::Structures => (
+            "Listen und Matrizen",
+            &[
+                ("{", "{"),
+                ("}", "}"),
+                ("[", "["),
+                ("]", "]"),
+                (",", ","),
+                (";", ";"),
+            ],
+        ),
+    };
+    let title = row![
+        text(title)
+            .font(SEMIBOLD)
+            .size(17)
+            .color(TEXT)
+            .width(Length::Fill),
+        quiet_action("Schließen", Message::Calculator(Calc::Palette(palette))),
+    ]
+    .spacing(5)
+    .align_y(Alignment::Center);
+    let mut commands = column![title].spacing(9).padding([9, 14]);
+    if palette == Palette::Definitions {
+        let mut definitions = app
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.document.problems.get(editor.problem))
+            .into_iter()
+            .flat_map(|problem| &problem.definitions)
+            .peekable();
+        if definitions.peek().is_none() {
+            commands = commands.push(
+                text("Öffne eine TNS-Datei mit Funktionen, um sie hier einzufügen.")
+                    .size(14)
+                    .color(MUTED),
+            );
+        }
+        for definition in definitions {
+            let routine = &definition.routine;
+            commands = commands.push(quiet_action(
+                routine.signature(),
+                Message::Calculator(Calc::Insert(format!("{}(", routine.name))),
+            ));
+        }
+    } else {
+        for line in items.chunks(3) {
+            commands = commands.push(
+                Row::with_children(line.iter().map(|(label, value)| {
+                    action(
+                        *label,
+                        Message::Calculator(Calc::Insert((*value).to_owned())),
+                        false,
+                    )
+                }))
+                .spacing(5),
+            );
+        }
+    }
+    column![
+        container(commands)
+            .width(Length::Fill)
+            .style(|_| container::background(TINT)),
+        divider(BORDER),
+    ]
+    .into()
+}

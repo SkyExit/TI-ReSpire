@@ -1,0 +1,501 @@
+//! Native TI-Nspire documents, including stored TI-Basic symbols.
+
+mod container;
+mod program;
+mod tixc;
+mod xml;
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+use ti_basic::{Access, Diagnostic, Routine, compile, name_key, valid_library_name};
+
+use crate::container::Archive;
+use crate::program::Stored;
+use crate::xml::{DECLARATION, Edits, Node};
+
+pub const MAX_FILE: usize = 64 * 1024 * 1024;
+const MAX_ENTRY: usize = 24 * 1024 * 1024;
+const MAX_DOCUMENT_XML: usize = 48 * 1024 * 1024;
+const MAX_PROBLEMS: usize = 50;
+
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("Ungültige TNS: {0}")]
+    Format(&'static str),
+    #[error("Nicht unterstützte TNS-Variante: {0}")]
+    Unsupported(&'static str),
+    #[error("Beschädigter TNS-Eintrag {0}")]
+    Integrity(String),
+    #[error("Dokument überschreitet das Größenlimit")]
+    Limit,
+    #[error("Schreibgeschützte TNS: {0}")]
+    ReadOnly(String),
+    #[error("Problem {problem}, {routine}: {source}")]
+    Compile {
+        problem: usize,
+        routine: String,
+        #[source]
+        source: Diagnostic,
+    },
+    #[error("Problem {problem}: {message}")]
+    Problem { problem: usize, message: String },
+    #[error("'{0}' ist als Name einer TI-Bibliothek ungültig (1–16 Zeichen)")]
+    LibraryName(String),
+    #[error(transparent)]
+    Xml(#[from] quick_xml::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone)]
+pub struct Definition {
+    pub routine: Routine,
+    pub read_only: bool,
+    slot: Option<usize>,
+}
+
+#[derive(Debug)]
+struct ProblemSource {
+    xml: String,
+    root: Node,
+    stored: Vec<Stored>,
+    other_names: HashSet<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Problem {
+    pub number: usize,
+    pub title: String,
+    pub definitions: Vec<Definition>,
+    pub read_only: Option<String>,
+    pub foreign_pages: usize,
+    source: Option<Arc<ProblemSource>>,
+    entry: String,
+}
+
+impl Problem {
+    fn blank(number: usize) -> Self {
+        Self {
+            number,
+            title: String::new(),
+            definitions: Vec::new(),
+            read_only: None,
+            foreign_pages: 0,
+            source: None,
+            entry: format!("Problem{number}.xml"),
+        }
+    }
+
+    fn from_xml(number: usize, entry: &str, data: String) -> Result<Self> {
+        let root = xml::parse(&data)?;
+        if root.name != "prob"
+            || root
+                .attrs
+                .get("xmlns")
+                .is_none_or(|ns| ns != "urn:TI.Problem")
+            || root.attrs.get("ver").is_none_or(|version| version != "1.0")
+        {
+            return Err(Error::Unsupported("Problem-Schema"));
+        }
+
+        let mut stored = Vec::new();
+        let mut other_names = HashSet::new();
+        let mut definitions = Vec::new();
+        if let Some(symbols) = root.child("sym") {
+            for symbol in &symbols.children {
+                if symbol.name == "e"
+                    && let Ok(Some(value)) = program::read(symbol, &data)
+                {
+                    let editors = program::editor(&root, &data, &value.routine.name)?;
+                    let read_only = !value.editable
+                        || editors
+                            .iter()
+                            .any(|editor| !program::draft_matches(editor, &data, &value.routine));
+                    definitions.push(Definition {
+                        routine: value.routine.clone(),
+                        read_only,
+                        slot: Some(stored.len()),
+                    });
+                    stored.push(value);
+                } else if let Ok(Some(name)) = symbol.text(&data, "n") {
+                    other_names.insert(name_key(&name));
+                }
+            }
+        }
+        let mut widgets = Vec::new();
+        root.descendants("wdgt", &mut widgets);
+        let foreign_pages = widgets
+            .iter()
+            .filter(|widget| {
+                widget
+                    .attrs
+                    .get("type")
+                    .is_none_or(|name| name != "TI.ProgramEditor")
+            })
+            .count();
+        let title = root.attrs.get("pbname").cloned().unwrap_or_default();
+        Ok(Self {
+            number,
+            title,
+            definitions,
+            read_only: None,
+            foreign_pages,
+            source: Some(Arc::new(ProblemSource {
+                xml: data,
+                root,
+                stored,
+                other_names,
+            })),
+            entry: entry.to_owned(),
+        })
+    }
+
+    pub fn add_definition(&mut self, routine: Routine) -> Result<usize> {
+        if let Some(reason) = &self.read_only {
+            return Err(Error::ReadOnly(reason.to_owned()));
+        }
+        let index = self.definitions.len();
+        self.definitions.push(Definition {
+            routine,
+            read_only: false,
+            slot: None,
+        });
+        Ok(index)
+    }
+
+    fn metadata_valid(&self) -> Result<()> {
+        let mut names = self
+            .source
+            .as_ref()
+            .map_or_else(HashSet::new, |source| source.other_names.clone());
+        for def in &self.definitions {
+            if !names.insert(name_key(&def.routine.name)) {
+                return Err(Error::Problem {
+                    problem: self.number,
+                    message: format!("Der Name {} ist bereits vergeben", def.routine.name),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn changed(&self, definition: &Definition) -> bool {
+        definition
+            .slot
+            .and_then(|slot| self.source.as_ref()?.stored.get(slot))
+            .is_none_or(|stored| stored.routine != definition.routine)
+    }
+
+    fn updated_xml(&self) -> Result<Option<Vec<u8>>> {
+        if let Some(reason) = self.read_only.as_ref() {
+            if self
+                .definitions
+                .iter()
+                .any(|definition| self.changed(definition))
+            {
+                return Err(Error::ReadOnly(reason.clone()));
+            }
+            return Ok(None);
+        }
+        let edited = self
+            .definitions
+            .iter()
+            .any(|definition| self.changed(definition));
+        if !edited && self.source.is_some() {
+            return Ok(None);
+        }
+        self.metadata_valid()?;
+        let mut new_symbols = String::new();
+        let mut new_pages = String::new();
+        let mut edits = Edits::new();
+        for definition in self.definitions.iter().filter(|def| self.changed(def)) {
+            let routine = &definition.routine;
+            if definition.read_only {
+                return Err(Error::ReadOnly(routine.name.clone()));
+            }
+            if self.number != 1 && routine.access != Access::Local {
+                return Err(Error::Problem {
+                    problem: self.number,
+                    message: format!(
+                        "{} muss für LibPub oder LibPriv ins erste Problem",
+                        routine.name
+                    ),
+                });
+            }
+            compile(routine).map_err(|source| Error::Compile {
+                problem: self.number,
+                routine: routine.name.clone(),
+                source,
+            })?;
+            if let Some((source, stored)) = definition.slot.and_then(|slot| {
+                let source = self.source.as_ref()?;
+                Some((source, source.stored.get(slot)?))
+            }) {
+                edits.replace(
+                    stored.symbol.clone(),
+                    program::encode(routine, Some(stored))?,
+                );
+                for editor in program::editor(&source.root, &source.xml, &stored.routine.name)? {
+                    program::update_editor(&mut edits, editor, routine)?;
+                }
+            } else {
+                new_symbols.push_str(&program::encode(routine, None)?);
+                new_pages.push_str(&program::card(routine)?);
+            }
+        }
+        if let Some(source) = &self.source {
+            if !new_symbols.is_empty() {
+                if let Some(symbols) = source.root.child("sym") {
+                    if symbols.empty_tag() {
+                        edits.replace(symbols.outer.clone(), format!("<sym>{new_symbols}</sym>"));
+                    } else {
+                        edits.insert(symbols.inner.end, new_symbols);
+                    }
+                } else {
+                    edits.insert(source.root.inner.start, format!("<sym>{new_symbols}</sym>"));
+                }
+                edits.insert(source.root.inner.end, new_pages);
+            }
+            Ok(Some(edits.apply(&source.xml)?))
+        } else {
+            Ok(Some(format!(
+                "{DECLARATION}<prob xmlns=\"urn:TI.Problem\" ver=\"1.0\" pbname=\"{}\"><sym>{new_symbols}</sym>{new_pages}</prob>",
+                xml::text(&self.title)
+            ).into_bytes()))
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Document {
+    archive: Arc<Archive>,
+    pub problems: Vec<Problem>,
+    read_only: Option<String>,
+    doc_xml: Option<Arc<str>>,
+    doc_entry: String,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Document {
+    pub fn new() -> Self {
+        Self {
+            archive: Arc::new(Archive::empty()),
+            problems: vec![Problem::blank(1)],
+            read_only: None,
+            doc_xml: None,
+            doc_entry: "Document.xml".into(),
+        }
+    }
+
+    pub fn read(bytes: Vec<u8>) -> Result<Self> {
+        Self::read_shared(Arc::from(bytes))
+    }
+
+    pub fn open(bytes: Vec<u8>) -> Result<Self> {
+        let bytes: Arc<[u8]> = Arc::from(bytes);
+        match Self::read_shared(Arc::clone(&bytes)) {
+            Err(error) if bytes.starts_with(b"*TIMLP") && bytes.len() <= MAX_FILE => Ok(Self {
+                archive: Arc::new(Archive::opaque(bytes)),
+                problems: Vec::new(),
+                read_only: Some(error.to_string()),
+                doc_xml: None,
+                doc_entry: String::new(),
+            }),
+            result => result,
+        }
+    }
+
+    pub fn read_shared(bytes: Arc<[u8]>) -> Result<Self> {
+        let archive = Arc::new(Archive::read(bytes)?);
+        let document_index = archive
+            .path("Document.xml")
+            .ok_or(Error::Format("Document.xml fehlt"))?;
+        let doc_entry = archive.entries[document_index].name.clone();
+        let mut read_only = None;
+        let mut total_xml = 0;
+        let doc_xml = match read_xml(&archive, document_index, &mut total_xml) {
+            Ok(xml) => {
+                match xml::parse(&xml) {
+                    Ok(root)
+                        if root.name == "doc"
+                            && root
+                                .attrs
+                                .get("ver")
+                                .is_some_and(|version| version == "1.0") =>
+                    {
+                        let mode = root.child("settings").and_then(|settings| {
+                            settings.text(&xml, "readOnlyMode").ok().flatten()
+                        });
+                        if mode.as_deref().is_some_and(|value| value != "0") {
+                            read_only = Some("TI-Dokument ist schreibgeschützt".into());
+                        }
+                    }
+                    Ok(_) => read_only = Some("Unbekanntes Dokument-Schema".into()),
+                    Err(error) => read_only = Some(error.to_string()),
+                }
+                Some(Arc::from(xml))
+            }
+            Err(error) => {
+                read_only = Some(error.to_string());
+                None
+            }
+        };
+
+        let mut problems = Vec::new();
+        for (index, entry) in archive.entries.iter().enumerate() {
+            let Some(number) = problem_number(&entry.name) else {
+                continue;
+            };
+            if problems.len() >= MAX_PROBLEMS {
+                return Err(Error::Limit);
+            }
+            let problem = read_xml(&archive, index, &mut total_xml)
+                .and_then(|data| Problem::from_xml(number, &entry.name, data));
+            problems.push(match problem {
+                Ok(problem) => problem,
+                Err(error) => Problem {
+                    read_only: Some(error.to_string()),
+                    entry: entry.name.clone(),
+                    ..Problem::blank(number)
+                },
+            });
+        }
+        problems.sort_by_key(|problem| problem.number);
+        if problems.is_empty()
+            || problems
+                .iter()
+                .enumerate()
+                .any(|(i, problem)| problem.number != i + 1)
+        {
+            read_only = Some("Unbekannte Problemreihenfolge".into());
+        }
+        Ok(Self {
+            archive,
+            problems,
+            read_only,
+            doc_xml,
+            doc_entry,
+        })
+    }
+
+    pub fn read_only(&self) -> Option<&str> {
+        self.read_only.as_deref()
+    }
+
+    pub fn original(&self) -> &[u8] {
+        self.archive.bytes()
+    }
+
+    pub fn original_shared(&self) -> Arc<[u8]> {
+        self.archive.bytes_shared()
+    }
+
+    pub fn entry_names(&self) -> impl Iterator<Item = &str> {
+        self.archive.entries.iter().map(|entry| entry.name.as_str())
+    }
+
+    pub fn entry(&self, name: &str) -> Result<Vec<u8>> {
+        let index = self
+            .archive
+            .path(name)
+            .ok_or(Error::Format("Der Eintrag fehlt"))?;
+        self.archive.payload(index)
+    }
+
+    pub fn has_library(&self) -> bool {
+        self.problems.first().is_some_and(|problem| {
+            problem
+                .definitions
+                .iter()
+                .any(|definition| definition.routine.access != Access::Local)
+        })
+    }
+
+    pub fn add_problem(&mut self) -> Result<usize> {
+        if let Some(reason) = &self.read_only {
+            return Err(Error::ReadOnly(reason.clone()));
+        }
+        if self.problems.len() >= MAX_PROBLEMS {
+            return Err(Error::Limit);
+        }
+        let index = self.problems.len();
+        self.problems.push(Problem::blank(index + 1));
+        Ok(index)
+    }
+
+    pub fn encode(&self, document_name: &str) -> Result<Vec<u8>> {
+        if let Some(reason) = &self.read_only {
+            return Err(Error::ReadOnly(reason.clone()));
+        }
+        let mut entries = BTreeMap::new();
+        for problem in &self.problems {
+            if let Some(xml) = problem.updated_xml()? {
+                entries.insert(problem.entry.clone(), xml);
+            }
+        }
+        if self.has_library() && !valid_library_name(document_name) && !entries.is_empty() {
+            return Err(Error::LibraryName(document_name.into()));
+        }
+        if let Some(xml) = self.metadata()? {
+            entries.insert(self.doc_entry.clone(), xml);
+        }
+        self.archive.write(entries)
+    }
+
+    fn metadata(&self) -> Result<Option<Vec<u8>>> {
+        if let Some(xml) = &self.doc_xml {
+            if self
+                .problems
+                .iter()
+                .all(|problem| problem.source.is_some() || problem.read_only.is_some())
+            {
+                return Ok(None);
+            }
+            let root = xml::parse(xml)?;
+            let mut edits = Edits::new();
+            if let Some(count) = root.child("nps") {
+                edits.replace(count.inner.clone(), self.problems.len().to_string());
+            } else {
+                edits.insert(
+                    root.inner.end,
+                    format!("<nps>{}</nps>", self.problems.len()),
+                );
+            }
+            return Ok(Some(edits.apply(xml)?));
+        }
+        let count = self.problems.len();
+        Ok(Some(format!(
+            "{DECLARATION}<doc ver=\"1.0\"><properties><product>28</product><platform>1</platform><swver>6.2.0.333 CAS </swver></properties><settings><assessmentMode>0</assessmentMode><lastview>1</lastview><readOnlyMode>0</readOnlyMode><lang>en</lang><dfmt>0</dfmt><tfmt>0</tfmt><curr>0</curr><expf>1</expf><ddig>7</ddig><angf>1</angf><exapp>1</exapp><cplxf>1</cplxf><unit>1</unit><casAndExactMode>1</casAndExactMode><vectf>1</vectf><base>1</base></settings><cardIntendedData><cardIntendedWidth>320</cardIntendedWidth><cardIntendedHeight>217</cardIntendedHeight><cardIntendedDensity>125.000000</cardIntendedDensity></cardIntendedData><rights></rights><nps>{count}</nps><imgsize>0</imgsize></doc>"
+        ).into_bytes()))
+    }
+}
+
+fn read_xml(archive: &Archive, index: usize, total: &mut usize) -> Result<String> {
+    let xml = archive.payload(index)?;
+    *total += xml.len();
+    if *total > MAX_DOCUMENT_XML {
+        return Err(Error::Limit);
+    }
+    String::from_utf8(xml).map_err(|_| Error::Unsupported("XML außerhalb von UTF-8"))
+}
+
+fn problem_number(entry: &str) -> Option<usize> {
+    let lower = entry.to_ascii_lowercase();
+    let number = lower
+        .strip_prefix("problem")?
+        .strip_suffix(".xml")?
+        .parse()
+        .ok()?;
+    (number > 0).then_some(number)
+}
+
+#[cfg(test)]
+mod checks;
