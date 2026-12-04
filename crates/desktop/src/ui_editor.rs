@@ -4,24 +4,24 @@ use iced::advanced::text::{Paragraph as _, Renderer as _, Text as AdvText};
 use iced::advanced::widget::{Operation, Tree, Widget, tree};
 use iced::advanced::{Clipboard, Layout, Renderer as _, Shell, layout, mouse, overlay, renderer};
 use iced::widget::{
-    Column, Space, button, column, container, keyed_column, pane_grid, row, scrollable, text,
-    text_editor,
+    Column, Space, button, column, container, keyed_column, row, scrollable, text, text_editor,
 };
 use iced::{
     Alignment, Border, Color, Element, Event, Length, Pixels, Point, Rectangle, Renderer, Size,
-    Theme, Vector, alignment, color,
+    Theme, Vector, alignment,
 };
 use ti_basic::{Access, Kind};
 use ti_library::DraftOrigin;
 
-use crate::app::{App, CODE_ID, CODE_SCROLL_ID, EditorAction as Edit, EditorPane, Message};
+use crate::app::{App, CODE_ID, CODE_SCROLL_ID, EditorAction as Edit, Message};
 use crate::editor::{Editor, LINES_PER_PAGE, Mode, Template};
 use crate::files::FileAction as File;
+use crate::highlight::{TiBasicHighlightSettings, TiBasicHighlighter};
 use crate::icon::{self, Icon};
 use crate::math;
 use crate::ui::{
-    BORDER, CODE, DANGER, FIELD, FOCUS, GREEN, MUTED, PANEL, SEMIBOLD, TEXT, TINT, Tone, action,
-    action_if, button_style, content, divider, heading, input, panel,
+    CODE, Palette, SEMIBOLD, Tone, action, action_if, button_style, content, divider, heading,
+    input, panel, quiet_action,
 };
 
 const CODE_FONT_SIZE: f32 = 15.0;
@@ -31,11 +31,11 @@ const CODE_PAD_BOTTOM: f32 = 11.0;
 const CODE_PAD_LEFT: f32 = 10.0;
 const CODE_PAD_RIGHT: f32 = 12.0;
 
-pub fn document(app: &App) -> Element<'_, Message> {
+pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
     let Some(editor) = app.editor() else {
         return content(column![
-            heading("Programmeditor", ""),
-            action("Neues Dokument", Message::New, true)
+            heading("Programmeditor", "", p),
+            action("Neues Dokument", Message::New, true, p)
         ]);
     };
     let title = format!(
@@ -59,36 +59,38 @@ pub fn document(app: &App) -> Element<'_, Message> {
         .map(|activity| {
             container(
                 row![
-                    icon::draw(Icon::Check, 14.0, GREEN),
+                    icon::draw(Icon::Check, 14.0, p.green),
                     text(&activity.summary)
                         .font(SEMIBOLD)
                         .size(13)
-                        .color(GREEN)
+                        .color(p.green)
                         .width(Length::Fill),
                     action_if(
                         "Rückgängig",
                         (activity.can_undo && editor.writable() && !app.file_busy)
                             .then_some(Message::UndoAiActivity),
-                        false
+                        false,
+                        p,
                     ),
                     action_if(
                         "Speichern",
                         (editor.dirty && can_save).then_some(Message::Files(File::Save(false))),
-                        true
+                        true,
+                        p,
                     ),
-                    crate::ui::quiet_action("OK", Message::DismissAiActivity),
+                    quiet_action("OK", Message::DismissAiActivity, p),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
             )
             .padding([8, 12])
             .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(TINT.into()),
+            .style(move |_| container::Style {
+                background: Some(p.tint.into()),
                 border: Border::default()
                     .width(1)
                     .rounded(6)
-                    .color(color!(0xbdd0c2)),
+                    .color(p.tint_border),
                 ..Default::default()
             })
         });
@@ -99,12 +101,14 @@ pub fn document(app: &App) -> Element<'_, Message> {
                 .routine()
                 .is_some()
                 .then_some(Message::Editor(Edit::Check)),
-            false
+            false,
+            p,
         ),
         action_if(
             "Kopie …",
             (!app.file_busy).then_some(Message::Files(File::Save(true))),
-            false
+            false,
+            p,
         ),
         action_if(
             "Auf Gerät …",
@@ -113,43 +117,34 @@ pub fn document(app: &App) -> Element<'_, Message> {
                 && app.device().is_some()
                 && editor.document.read_only().is_none())
             .then_some(Message::Files(File::Transfer)),
-            false
+            false,
+            p,
         ),
         action_if(
             save_label,
             can_save.then_some(Message::Files(File::Save(false))),
-            true
+            true,
+            p,
         ),
     ]
     .spacing(7);
-    let panes = pane_grid(&app.editor_panes, |_, pane, _| {
-        let body = match pane {
-            EditorPane::Problems => tree(editor),
-            EditorPane::Code => code(app, editor),
-        };
-        pane_grid::Content::new(container(body).clip(true))
-    })
-    .spacing(1)
-    .min_size(148)
-    .on_resize(9, Message::ResizeEditor)
-    .style(|theme| {
-        let line = pane_grid::Line {
-            color: FOCUS,
-            width: 1.0,
-        };
-        pane_grid::Style {
-            hovered_split: line,
-            picked_split: line,
-            ..pane_grid::default(theme)
-        }
+
+    let split = Element::new(SplitPane {
+        left: container(tree(editor, p)).clip(true).into(),
+        right: container(code(app, editor, p)).clip(true).into(),
+        left_width: app.problems_width,
+        min_left: 160.0,
+        min_right: 280.0,
+        divider_color: p.border,
+        hover_color: p.focus,
     });
-    let dimensions = panel(panes, BORDER, 8)
+    let dimensions = panel(split, p.panel, p.border, 8)
         .width(Length::Fill)
         .height(Length::Fill)
         .clip(true);
     content(
         column![
-            row![heading(title, editor.origin_label()), tools]
+            row![heading(title, editor.origin_label(), p), tools]
                 .spacing(10)
                 .align_y(Alignment::Center),
         ]
@@ -158,7 +153,313 @@ pub fn document(app: &App) -> Element<'_, Message> {
     )
 }
 
-fn tree(editor: &Editor) -> Element<'_, Message> {
+struct SplitPane<'a> {
+    left: Element<'a, Message>,
+    right: Element<'a, Message>,
+    left_width: f32,
+    min_left: f32,
+    min_right: f32,
+    divider_color: Color,
+    hover_color: Color,
+}
+
+#[derive(Default)]
+struct SplitState {
+    dragging: bool,
+    grab_offset: f32,
+}
+
+impl SplitPane<'_> {
+    fn clamped_left(&self, total_width: f32) -> f32 {
+        let max_left = (total_width - self.min_right - 1.0).max(self.min_left);
+        self.left_width.clamp(self.min_left, max_left)
+    }
+}
+
+impl Widget<Message, Theme, Renderer> for SplitPane<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<SplitState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(SplitState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.left), Tree::new(&self.right)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&[&self.left, &self.right]);
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let total = limits.max();
+        let left_w = self.clamped_left(total.width);
+        let right_w = (total.width - left_w - 1.0).max(0.0);
+
+        let left_limits = layout::Limits::new(
+            Size::new(left_w, limits.min().height),
+            Size::new(left_w, total.height),
+        );
+        let right_limits = layout::Limits::new(
+            Size::new(right_w, limits.min().height),
+            Size::new(right_w, total.height),
+        );
+
+        let (left_tree, right_tree) = tree.children.split_at_mut(1);
+        let left_node = self
+            .left
+            .as_widget_mut()
+            .layout(&mut left_tree[0], renderer, &left_limits);
+        let right_node = self
+            .right
+            .as_widget_mut()
+            .layout(&mut right_tree[0], renderer, &right_limits)
+            .move_to(Point::new(left_w + 1.0, 0.0));
+
+        layout::Node::with_children(total, vec![left_node, right_node])
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        let mut children = layout.children();
+        if let (Some(left_layout), Some(right_layout)) = (children.next(), children.next()) {
+            let (left_tree, right_tree) = tree.children.split_at_mut(1);
+            self.left
+                .as_widget_mut()
+                .operate(&mut left_tree[0], left_layout, renderer, operation);
+            self.right
+                .as_widget_mut()
+                .operate(&mut right_tree[0], right_layout, renderer, operation);
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let left_w = self.clamped_left(bounds.width);
+        let split_x = bounds.x + left_w;
+        let grab_rect = Rectangle {
+            x: split_x - 4.0,
+            y: bounds.y,
+            width: 9.0,
+            height: bounds.height,
+        };
+        let state = tree.state.downcast_mut::<SplitState>();
+
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(pos) = cursor.position_over(grab_rect) {
+                    state.dragging = true;
+                    state.grab_offset = pos.x - split_x;
+                    shell.capture_event();
+                    return;
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
+                state.dragging = false;
+                shell.capture_event();
+                return;
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) if state.dragging => {
+                let max_left = (bounds.width - self.min_right - 1.0).max(self.min_left);
+                let next_width =
+                    (position.x - state.grab_offset - bounds.x).clamp(self.min_left, max_left);
+                shell.publish(Message::ResizeProblems(next_width));
+                shell.capture_event();
+                return;
+            }
+            _ => {}
+        }
+
+        let mut children = layout.children();
+        if let (Some(left_layout), Some(right_layout)) = (children.next(), children.next()) {
+            let (left_tree, right_tree) = tree.children.split_at_mut(1);
+            self.left.as_widget_mut().update(
+                &mut left_tree[0],
+                event,
+                left_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+            self.right.as_widget_mut().update(
+                &mut right_tree[0],
+                event,
+                right_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        let bounds = layout.bounds();
+        let left_w = self.clamped_left(bounds.width);
+        let split_x = bounds.x + left_w;
+        let grab_rect = Rectangle {
+            x: split_x - 4.0,
+            y: bounds.y,
+            width: 9.0,
+            height: bounds.height,
+        };
+        let state = tree.state.downcast_ref::<SplitState>();
+        if state.dragging || cursor.is_over(grab_rect) {
+            return mouse::Interaction::ResizingHorizontally;
+        }
+        let mut children = layout.children();
+        if let (Some(left_layout), Some(right_layout)) = (children.next(), children.next()) {
+            if cursor.is_over(left_layout.bounds()) {
+                return self.left.as_widget().mouse_interaction(
+                    &tree.children[0],
+                    left_layout,
+                    cursor,
+                    viewport,
+                    renderer,
+                );
+            }
+            if cursor.is_over(right_layout.bounds()) {
+                return self.right.as_widget().mouse_interaction(
+                    &tree.children[1],
+                    right_layout,
+                    cursor,
+                    viewport,
+                    renderer,
+                );
+            }
+        }
+        mouse::Interaction::default()
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let left_w = self.clamped_left(bounds.width);
+        let split_x = bounds.x + left_w;
+        let grab_rect = Rectangle {
+            x: split_x - 4.0,
+            y: bounds.y,
+            width: 9.0,
+            height: bounds.height,
+        };
+        let state = tree.state.downcast_ref::<SplitState>();
+
+        let mut children = layout.children();
+        if let (Some(left_layout), Some(right_layout)) = (children.next(), children.next()) {
+            self.left.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                left_layout,
+                cursor,
+                viewport,
+            );
+            self.right.as_widget().draw(
+                &tree.children[1],
+                renderer,
+                theme,
+                style,
+                right_layout,
+                cursor,
+                viewport,
+            );
+        }
+
+        let active = state.dragging || cursor.is_over(grab_rect);
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: Rectangle {
+                    x: split_x,
+                    y: bounds.y,
+                    width: if active { 2.0 } else { 1.0 },
+                    height: bounds.height,
+                },
+                ..Default::default()
+            },
+            if active {
+                self.hover_color
+            } else {
+                self.divider_color
+            },
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        let mut children = layout.children();
+        let left_layout = children.next()?;
+        let right_layout = children.next()?;
+        let (left_tree, right_tree) = tree.children.split_at_mut(1);
+        let left_overlay = self.left.as_widget_mut().overlay(
+            &mut left_tree[0],
+            left_layout,
+            renderer,
+            viewport,
+            translation,
+        );
+        let right_overlay = self.right.as_widget_mut().overlay(
+            &mut right_tree[0],
+            right_layout,
+            renderer,
+            viewport,
+            translation,
+        );
+        left_overlay.or(right_overlay)
+    }
+}
+
+fn tree(editor: &Editor, p: Palette) -> Element<'_, Message> {
     let mut list = Column::new().spacing(4).width(Length::Fill);
     for (number, problem) in editor.document.problems.iter().enumerate() {
         let expanded = editor.expanded_problems.contains(&number);
@@ -175,11 +476,11 @@ fn tree(editor: &Editor) -> Element<'_, Message> {
                 Icon::ChevronRight
             },
             13.0,
-            if problem_active { GREEN } else { MUTED },
+            if problem_active { p.green } else { p.muted },
         ))
         .padding([6, 4])
         .on_press(Message::Editor(Edit::ToggleProblem(number)))
-        .style(|_, status| button_style(Tone::Quiet, status));
+        .style(move |_, status| button_style(Tone::Quiet, status, p));
 
         let problem_btn = button(
             row![
@@ -193,7 +494,7 @@ fn tree(editor: &Editor) -> Element<'_, Message> {
                 .clip(true),
                 text(problem.definitions.len().to_string())
                     .size(11)
-                    .color(MUTED),
+                    .color(p.muted),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -207,7 +508,7 @@ fn tree(editor: &Editor) -> Element<'_, Message> {
             } else {
                 Tone::Quiet
             };
-            button_style(tone, status)
+            button_style(tone, status, p)
         });
 
         list = list.push(
@@ -218,9 +519,12 @@ fn tree(editor: &Editor) -> Element<'_, Message> {
 
         if expanded {
             let mut branch = Column::new().spacing(2).width(Length::Fill);
-            if problem.definitions.is_empty() && problem.foreign_pages == 0 && problem.read_only.is_none() {
+            if problem.definitions.is_empty()
+                && problem.foreign_pages == 0
+                && problem.read_only.is_none()
+            {
                 branch = branch.push(
-                    container(text("Keine Definitionen").size(12).color(MUTED)).padding([4, 8]),
+                    container(text("Keine Definitionen").size(12).color(p.muted)).padding([4, 8]),
                 );
             }
             for (index, definition) in problem.definitions.iter().enumerate() {
@@ -241,6 +545,7 @@ fn tree(editor: &Editor) -> Element<'_, Message> {
                     Message::Editor(Edit::Select(number, index)),
                     selected,
                     access,
+                    p,
                 ));
             }
             if problem.foreign_pages != 0 {
@@ -248,27 +553,26 @@ fn tree(editor: &Editor) -> Element<'_, Message> {
                     container(
                         text(format!("{} weitere Anwendungen", problem.foreign_pages))
                             .size(12)
-                            .color(MUTED),
+                            .color(p.muted),
                     )
                     .padding([4, 8]),
                 );
             }
             if let Some(reason) = &problem.read_only {
-                branch = branch.push(container(text(reason).size(12).color(DANGER)).padding([4, 8]));
+                branch = branch
+                    .push(container(text(reason).size(12).color(p.danger)).padding([4, 8]));
             }
-            let guide = container(Space::new().width(1).height(Length::Fill))
-                .style(|_| container::background(BORDER));
             list = list.push(
-                container(
-                    row![guide, branch]
-                        .spacing(6)
-                        .height(Length::Shrink),
-                )
+                container(Element::new(TreeBranch {
+                    left_indent: 14.0,
+                    line_color: p.tree_guide,
+                    child: branch.into(),
+                }))
                 .padding(iced::Padding {
                     top: 0.0,
                     right: 0.0,
                     bottom: 2.0,
-                    left: 11.0,
+                    left: 8.0,
                 }),
             );
         }
@@ -285,20 +589,22 @@ fn tree(editor: &Editor) -> Element<'_, Message> {
     .width(Length::Fill);
 
     let contents = column![
-        text("Probleme").font(SEMIBOLD).size(16),
-        divider(BORDER),
+        text("Probleme").font(SEMIBOLD).size(16).color(p.text),
+        divider(p.border),
         scrolled_tree,
-        divider(BORDER),
+        divider(p.border),
         row![
             action_if(
                 "+ Problem",
                 editable.then_some(Message::Editor(Edit::Problem)),
-                false
+                false,
+                p,
             ),
             action_if(
                 "+ Funktion",
                 editable.then_some(Message::Editor(Edit::Routine)),
-                false
+                false,
+                p,
             ),
         ]
         .spacing(6),
@@ -306,10 +612,193 @@ fn tree(editor: &Editor) -> Element<'_, Message> {
     .spacing(9)
     .padding([13, 10]);
     container(contents)
-        .style(|_| container::background(FIELD))
+        .style(move |_| container::background(p.field))
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+struct TreeBranch<'a> {
+    left_indent: f32,
+    line_color: Color,
+    child: Element<'a, Message>,
+}
+
+impl Widget<Message, Theme, Renderer> for TreeBranch<'_> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.child)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.child));
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Shrink)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let total_width = limits.max().width;
+        let child_width = (total_width - self.left_indent).max(20.0);
+        let child_limits = layout::Limits::new(
+            Size::new(child_width, 0.0),
+            Size::new(child_width, limits.max().height),
+        );
+        let child_node = self
+            .child
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, &child_limits)
+            .move_to(Point::new(self.left_indent, 0.0));
+        let height = child_node.size().height;
+        layout::Node::with_children(Size::new(total_width, height), vec![child_node])
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if let Some(child_layout) = layout.children().next() {
+            self.child
+                .as_widget_mut()
+                .operate(&mut tree.children[0], child_layout, renderer, operation);
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if let Some(child_layout) = layout.children().next() {
+            self.child.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        if let Some(child_layout) = layout.children().next() {
+            return self.child.as_widget().mouse_interaction(
+                &tree.children[0],
+                child_layout,
+                cursor,
+                viewport,
+                renderer,
+            );
+        }
+        mouse::Interaction::default()
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let trunk_x = bounds.x + 4.0;
+        if let Some(child_layout) = layout.children().next() {
+            let mut last_y = bounds.y;
+            let mut ticks = Vec::new();
+            for item_layout in child_layout.children() {
+                let mid_y = item_layout.bounds().center_y();
+                last_y = last_y.max(mid_y);
+                ticks.push(mid_y);
+            }
+            let trunk_height = if ticks.is_empty() {
+                bounds.height
+            } else {
+                (last_y - bounds.y + 1.0).clamp(0.0, bounds.height)
+            };
+            if trunk_height > 0.0 {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: trunk_x,
+                            y: bounds.y,
+                            width: 1.5,
+                            height: trunk_height,
+                        },
+                        ..Default::default()
+                    },
+                    self.line_color,
+                );
+            }
+            for mid_y in ticks {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: trunk_x,
+                            y: mid_y,
+                            width: (self.left_indent - 6.0).max(4.0),
+                            height: 1.5,
+                        },
+                        ..Default::default()
+                    },
+                    self.line_color,
+                );
+            }
+            self.child.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                child_layout,
+                cursor,
+                viewport,
+            );
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        let child_layout = layout.children().next()?;
+        self.child.as_widget_mut().overlay(
+            &mut tree.children[0],
+            child_layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
 }
 
 fn tree_child_item(
@@ -317,6 +806,7 @@ fn tree_child_item(
     message: Message,
     selected: bool,
     access: &'static str,
+    p: Palette,
 ) -> Element<'static, Message> {
     let tone = if selected {
         Tone::Selected
@@ -342,15 +832,15 @@ fn tree_child_item(
                 text(access)
                     .size(11)
                     .font(SEMIBOLD)
-                    .color(if selected { GREEN } else { MUTED }),
+                    .color(if selected { p.green } else { p.muted }),
             )
             .padding([1, 5])
             .style(move |_| container::Style {
-                background: Some(if selected { PANEL } else { TINT }.into()),
+                background: Some(if selected { p.panel } else { p.tint }.into()),
                 border: Border::default()
                     .width(1)
                     .rounded(4)
-                    .color(if selected { color!(0xbdd0c2) } else { BORDER }),
+                    .color(if selected { p.tint_border } else { p.border }),
                 ..Default::default()
             }),
         );
@@ -360,11 +850,11 @@ fn tree_child_item(
         .width(Length::Fill)
         .padding([6, 8])
         .on_press(message)
-        .style(move |_, status| button_style(tone, status))
+        .style(move |_, status| button_style(tone, status, p))
         .into()
 }
 
-fn code<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
+fn code<'a>(app: &'a App, editor: &'a Editor, p: Palette) -> Element<'a, Message> {
     let Some(routine) = editor.routine() else {
         let note = editor.document.read_only().or_else(|| {
             editor
@@ -383,12 +873,13 @@ fn code<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
         };
         return container(
             column![
-                text(title).font(SEMIBOLD).size(23),
-                text(body).color(MUTED).size(14),
+                text(title).font(SEMIBOLD).size(23).color(p.text),
+                text(body).color(p.muted).size(14),
                 action_if(
                     "+ Funktion",
                     note.is_none().then_some(Message::Editor(Edit::Routine)),
-                    true
+                    true,
+                    p,
                 ),
             ]
             .spacing(13)
@@ -396,61 +887,69 @@ fn code<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
         )
         .width(Length::Fill)
         .height(Length::Fill)
+        .style(move |_| container::background(p.panel))
         .into();
     };
     let can_edit = editor.writable() && !app.file_busy;
-    let mut name = input("Funktionsname", &routine.name).font(CODE).size(14);
-    let mut params = input("z. B. a, b", &editor.params).font(CODE).size(14);
+    let mut name = input("Funktionsname", &routine.name, p)
+        .font(CODE)
+        .size(14);
+    let mut params = input("z. B. a, b", &editor.params, p).font(CODE).size(14);
     if can_edit {
         name = name.on_input(|name| Message::Editor(Edit::Name(name)));
         params = params.on_input(|params| Message::Editor(Edit::Params(params)));
     }
     let metadata = row![
-        column![metadata_label("Name"), name]
+        column![metadata_label("Name", p), name]
             .spacing(4)
             .width(Length::FillPortion(2)),
-        column![metadata_label("Parameter"), params]
+        column![metadata_label("Parameter", p), params]
             .spacing(4)
             .width(Length::FillPortion(2)),
         column![
-            metadata_label("Typ"),
+            metadata_label("Typ", p),
             row![
                 segment(
                     "Func",
                     routine.kind == Kind::Function,
                     can_edit,
-                    Edit::Kind(Kind::Function)
+                    Edit::Kind(Kind::Function),
+                    p,
                 ),
                 segment(
                     "Prgm",
                     routine.kind == Kind::Program,
                     can_edit,
-                    Edit::Kind(Kind::Program)
+                    Edit::Kind(Kind::Program),
+                    p,
                 ),
             ]
             .spacing(4)
         ]
         .spacing(4),
         column![
-            metadata_label("Zugriff"),
+            metadata_label("Zugriff", p),
             row![
                 segment(
                     "Lokal",
                     routine.access == Access::Local,
                     can_edit,
-                    Edit::Access(Access::Local)
+                    Edit::Access(Access::Local),
+                    p,
                 ),
                 segment(
                     "LibPriv",
                     routine.access == Access::Private,
                     can_edit && editor.problem == 0,
-                    Edit::Access(Access::Private)
+                    Edit::Access(Access::Private),
+                    p,
                 ),
                 segment(
                     "LibPub",
                     routine.access == Access::Public,
                     can_edit && editor.problem == 0,
-                    Edit::Access(Access::Public)
+                    Edit::Access(Access::Public),
+                    p,
                 ),
             ]
             .spacing(4)
@@ -465,56 +964,81 @@ fn code<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
             "Quelltext",
             editor.mode == Mode::Source,
             true,
-            Edit::Mode(Mode::Source)
+            Edit::Mode(Mode::Source),
+            p,
         ),
         segment(
             "Formeln",
             editor.mode == Mode::Inline,
             true,
-            Edit::Mode(Mode::Inline)
+            Edit::Mode(Mode::Inline),
+            p,
         ),
         Space::new().width(8),
-        segment("Kopieren", false, true, Edit::Copy),
-        segment("Einfügen", false, can_edit, Edit::Paste),
+        segment("Kopieren", false, true, Edit::Copy, p),
+        segment("Einfügen", false, can_edit, Edit::Paste, p),
         Space::new().width(Length::Fill),
-        segment("Bruch", false, can_edit, Edit::Template(Template::Fraction)),
-        segment("√", false, can_edit, Edit::Template(Template::Root)),
-        segment("x^n", false, can_edit, Edit::Template(Template::Power)),
-        segment("Matrix", false, can_edit, Edit::Template(Template::Matrix)),
+        segment(
+            "Bruch",
+            false,
+            can_edit,
+            Edit::Template(Template::Fraction),
+            p,
+        ),
+        segment("√", false, can_edit, Edit::Template(Template::Root), p),
+        segment("x^n", false, can_edit, Edit::Template(Template::Power), p),
+        segment("Matrix", false, can_edit, Edit::Template(Template::Matrix), p),
     ]
     .spacing(5)
     .align_y(Alignment::Center);
 
     let text_area = if editor.mode == Mode::Inline {
-        inline(editor, &routine.body, can_edit)
+        inline(editor, &routine.body, can_edit, p)
     } else {
-        source_with_gutter(editor, &routine.body)
+        source_with_gutter(editor, &routine.body, app.dark_mode, p)
     };
 
     let compile_status = if editor.dirty {
         text("Nicht kompiliert (lokal gesichert)")
             .size(12)
-            .color(color!(0x905e22))
+            .color(p.warning)
     } else {
-        text("Kompiliert").size(12).color(MUTED)
+        text("Kompiliert").size(12).color(p.muted)
     };
 
-    let diagnostics = if let Some(issue) = &editor.diagnostic {
-        row![
-            text(issue.to_string())
-                .color(DANGER)
-                .size(13)
-                .width(Length::Fill),
-            action("Zur Stelle", Message::Editor(Edit::Diagnostic), false),
-            compile_status,
-        ]
-        .align_y(Alignment::Center)
-        .spacing(10)
+    let diagnostics: Element<'a, Message> = if let Some(issue) = &editor.diagnostic {
+        container(
+            row![
+                text(issue.to_string())
+                    .font(SEMIBOLD)
+                    .color(p.danger_accent)
+                    .size(13)
+                    .width(Length::Fill),
+                action("Zur Stelle", Message::Editor(Edit::Diagnostic), false, p),
+                compile_status,
+            ]
+            .align_y(Alignment::Center)
+            .spacing(10),
+        )
+        .padding([7, 10])
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(p.danger_line_bg.into()),
+            border: Border::default()
+                .width(1)
+                .rounded(6)
+                .color(p.danger_accent.scale_alpha(0.55)),
+            ..Default::default()
+        })
+        .into()
     } else if editor.checked {
         row![
             row![
-                icon::draw(Icon::Check, 14.0, GREEN),
-                text("Syntax gültig").font(SEMIBOLD).color(GREEN).size(14),
+                icon::draw(Icon::Check, 14.0, p.green),
+                text("Syntax gültig")
+                    .font(SEMIBOLD)
+                    .color(p.green)
+                    .size(14),
             ]
             .spacing(6)
             .align_y(Alignment::Center)
@@ -522,15 +1046,17 @@ fn code<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
             compile_status,
         ]
         .align_y(Alignment::Center)
+        .into()
     } else if !editor.writable() {
         row![
             text("Diese Definition ist schreibgeschützt (Kopieren möglich)")
-                .color(MUTED)
+                .color(p.muted)
                 .size(13)
                 .width(Length::Fill),
             compile_status,
         ]
         .align_y(Alignment::Center)
+        .into()
     } else {
         let line = match editor.mode {
             Mode::Inline => editor.selected_line,
@@ -539,19 +1065,21 @@ fn code<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
         row![
             text(format!("Zeile {}", line + 1))
                 .size(13)
-                .color(MUTED)
+                .color(p.muted)
                 .width(Length::Fill),
             compile_status,
         ]
         .align_y(Alignment::Center)
+        .into()
     };
     let title = row![
         text(routine.signature())
             .font(CODE)
             .size(18)
+            .color(p.text)
             .wrapping(iced::widget::text::Wrapping::None)
             .width(Length::Fill),
-        action("Lokal testen", Message::Editor(Edit::Try), false),
+        action("Lokal testen", Message::Editor(Edit::Try), false, p),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -559,7 +1087,7 @@ fn code<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
         column![
             title,
             metadata,
-            divider(BORDER),
+            divider(p.border),
             mode,
             text_area,
             diagnostics
@@ -569,15 +1097,21 @@ fn code<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
     )
     .width(Length::Fill)
     .height(Length::Fill)
-    .style(|_| container::background(PANEL))
+    .style(move |_| container::background(p.panel))
     .into()
 }
 
-fn metadata_label(label: &'static str) -> Element<'static, Message> {
-    text(label).font(SEMIBOLD).size(13).color(MUTED).into()
+fn metadata_label(label: &'static str, p: Palette) -> Element<'static, Message> {
+    text(label).font(SEMIBOLD).size(13).color(p.muted).into()
 }
 
-fn segment(label: &str, active: bool, enabled: bool, edit: Edit) -> Element<'static, Message> {
+fn segment(
+    label: &str,
+    active: bool,
+    enabled: bool,
+    edit: Edit,
+    p: Palette,
+) -> Element<'static, Message> {
     let tone = if active {
         Tone::Selected
     } else {
@@ -586,11 +1120,16 @@ fn segment(label: &str, active: bool, enabled: bool, edit: Edit) -> Element<'sta
     button(text(label.to_owned()).font(SEMIBOLD).size(13))
         .padding([7, 8])
         .on_press_maybe(enabled.then_some(Message::Editor(edit)))
-        .style(move |_, status| button_style(tone, status))
+        .style(move |_, status| button_style(tone, status, p))
         .into()
 }
 
-fn inline<'a>(editor: &'a Editor, source: &'a str, editable: bool) -> Element<'a, Message> {
+fn inline<'a>(
+    editor: &'a Editor,
+    source: &'a str,
+    editable: bool,
+    p: Palette,
+) -> Element<'a, Message> {
     let selected_page = editor.selected_line / LINES_PER_PAGE;
     let count = editor.line_count();
     let first = selected_page * LINES_PER_PAGE;
@@ -605,9 +1144,12 @@ fn inline<'a>(editor: &'a Editor, source: &'a str, editable: bool) -> Element<'a
             line,
             range.start,
             index,
-            editable,
-            selected,
-            bad_line == Some(index + 1),
+            LineFlags {
+                editable,
+                selected,
+                error: bad_line == Some(index + 1),
+            },
+            p,
         )
     }))
     .width(Length::Fill)
@@ -632,12 +1174,14 @@ fn inline<'a>(editor: &'a Editor, source: &'a str, editable: bool) -> Element<'a
         action_if(
             "+ Zeile",
             editable.then_some(Message::Editor(Edit::AddLine(editor.selected_line))),
-            false
+            false,
+            p,
         ),
         action_if(
             "Zeile entfernen",
             editable.then_some(Message::Editor(Edit::DeleteLine)),
-            false
+            false,
+            p,
         ),
         Space::new().width(Length::Fill),
     ]
@@ -649,6 +1193,7 @@ fn inline<'a>(editor: &'a Editor, source: &'a str, editable: bool) -> Element<'a
                 selected_page.saturating_sub(1) * LINES_PER_PAGE,
             ))),
             false,
+            p,
         ))
         .push(action_if(
             "Zeilen ›",
@@ -656,12 +1201,13 @@ fn inline<'a>(editor: &'a Editor, source: &'a str, editable: bool) -> Element<'a
                 (selected_page + 1) * LINES_PER_PAGE,
             ))),
             false,
+            p,
         ))
     } else {
         nav
     };
     column![
-        panel(scroller, FIELD, 7)
+        panel(scroller, p.field, p.border, 7)
             .width(Length::Fill)
             .height(Length::Fill),
         nav,
@@ -671,14 +1217,19 @@ fn inline<'a>(editor: &'a Editor, source: &'a str, editable: bool) -> Element<'a
     .into()
 }
 
+struct LineFlags {
+    editable: bool,
+    selected: bool,
+    error: bool,
+}
+
 fn inline_line(
     parts: &[math::Part],
     line: &str,
     offset: usize,
     index: usize,
-    editable: bool,
-    selected: bool,
-    highlight: bool,
+    flags: LineFlags,
+    p: Palette,
 ) -> Element<'static, Message> {
     let number = button(
         text((index + 1).to_string())
@@ -686,13 +1237,27 @@ fn inline_line(
             .size(13)
             .width(Length::Fill)
             .align_x(alignment::Horizontal::Right)
-            .color(if selected { GREEN } else { MUTED }),
+            .color(if flags.error {
+                p.danger_accent
+            } else if flags.selected {
+                p.green
+            } else {
+                p.muted
+            }),
     )
     .padding([3, 6])
     .width(42)
     .on_press(Message::Editor(Edit::Line(index)))
-    .style(|_, status| button_style(Tone::Quiet, status));
-    let formula = math::line(parts, line, offset, index, editable, selected, highlight);
+    .style(move |_, status| button_style(Tone::Quiet, status, p));
+    let formula = math::line(
+        parts,
+        line,
+        offset,
+        index,
+        flags.editable,
+        flags.selected,
+        flags.error,
+    );
     let row = row![number, formula]
         .align_y(Alignment::Center)
         .spacing(6)
@@ -700,16 +1265,30 @@ fn inline_line(
     container(row)
         .width(Length::Fill)
         .style(move |_| {
-            container::background(if selected {
-                TINT.scale_alpha(0.58)
+            if flags.error {
+                container::Style {
+                    background: Some(p.danger_line_bg.into()),
+                    border: Border::default()
+                        .width(1)
+                        .rounded(4)
+                        .color(p.danger_accent.scale_alpha(0.6)),
+                    ..Default::default()
+                }
+            } else if flags.selected {
+                container::background(p.tint.scale_alpha(0.58))
             } else {
-                FIELD
-            })
+                container::background(p.field)
+            }
         })
         .into()
 }
 
-fn source_with_gutter<'a>(editor: &'a Editor, source: &'a str) -> Element<'a, Message> {
+fn source_with_gutter<'a>(
+    editor: &'a Editor,
+    source: &'a str,
+    dark: bool,
+    p: Palette,
+) -> Element<'a, Message> {
     let line_count = source.split('\n').count().max(1);
     let digits = line_count.to_string().len().max(3);
     let gutter_width = (digits as f32 * 8.6 + 18.0).round();
@@ -736,13 +1315,20 @@ fn source_with_gutter<'a>(editor: &'a Editor, source: &'a str) -> Element<'a, Me
         })
         .height(Length::Shrink)
         .min_height(360.0)
+        .highlight_with::<TiBasicHighlighter>(
+            TiBasicHighlightSettings {
+                doc_key: (doc_hash, editor.problem, editor.definition),
+                dark,
+            },
+            crate::highlight::format,
+        )
         .on_action(|action| Message::Editor(Edit::Source(action)))
-        .style(|_, _| text_editor::Style {
+        .style(move |_, _| text_editor::Style {
             background: Color::TRANSPARENT.into(),
             border: Border::default(),
-            placeholder: MUTED,
-            value: TEXT,
-            selection: color!(0xbdd7c8),
+            placeholder: p.muted,
+            value: p.text,
+            selection: p.selection,
         });
 
     let code_with_gutter = Element::new(CodeWithGutter {
@@ -753,6 +1339,7 @@ fn source_with_gutter<'a>(editor: &'a Editor, source: &'a str) -> Element<'a, Me
         error_line,
         line_count,
         gutter_width,
+        palette: p,
     });
 
     let scroller = scrollable(code_with_gutter)
@@ -764,9 +1351,9 @@ fn source_with_gutter<'a>(editor: &'a Editor, source: &'a str) -> Element<'a, Me
         .width(Length::Fill)
         .height(Length::Fill)
         .clip(true)
-        .style(|_| container::Style {
-            background: Some(FIELD.into()),
-            border: Border::default().rounded(6).width(1).color(BORDER),
+        .style(move |_| container::Style {
+            background: Some(p.field.into()),
+            border: Border::default().rounded(6).width(1).color(p.border),
             ..Default::default()
         })
         .into()
@@ -780,6 +1367,7 @@ struct CodeWithGutter<'a> {
     error_line: Option<usize>,
     line_count: usize,
     gutter_width: f32,
+    palette: Palette,
 }
 
 #[derive(Default)]
@@ -998,7 +1586,7 @@ impl Widget<Message, Theme, Renderer> for CodeWithGutter<'_> {
     ) {
         let bounds = layout.bounds();
         let state = tree.state.downcast_ref::<GutterState>();
-        let gutter_bg = color!(0xf2f0e8);
+        let p = self.palette;
         let gutter_top = viewport.y.min(bounds.y);
         let gutter_bottom = (viewport.y + viewport.height).max(bounds.y + bounds.height);
         let gutter_rect = Rectangle {
@@ -1012,7 +1600,7 @@ impl Widget<Message, Theme, Renderer> for CodeWithGutter<'_> {
                 bounds: gutter_rect,
                 ..Default::default()
             },
-            gutter_bg,
+            p.gutter,
         );
         renderer.fill_quad(
             renderer::Quad {
@@ -1024,7 +1612,7 @@ impl Widget<Message, Theme, Renderer> for CodeWithGutter<'_> {
                 },
                 ..Default::default()
             },
-            BORDER,
+            p.border,
         );
 
         let visible_top = (viewport.y - bounds.y - CODE_PAD_TOP - CODE_LINE_HEIGHT).max(0.0);
@@ -1040,16 +1628,27 @@ impl Widget<Message, Theme, Renderer> for CodeWithGutter<'_> {
             let y = bounds.y + CODE_PAD_TOP + line_top;
             let is_cursor = line_idx == self.cursor_line;
             let is_error = self.error_line == Some(line_idx);
-            if is_error || is_cursor {
-                let row_h = state
-                    .line_y
-                    .get(line_idx + 1)
-                    .map_or(CODE_LINE_HEIGHT, |&next| (next - line_top).max(CODE_LINE_HEIGHT));
-                let highlight = if is_error {
-                    DANGER.scale_alpha(0.14)
-                } else {
-                    TINT.scale_alpha(0.7)
-                };
+            let row_h = state
+                .line_y
+                .get(line_idx + 1)
+                .map_or(CODE_LINE_HEIGHT, |&next| {
+                    (next - line_top).max(CODE_LINE_HEIGHT)
+                });
+            if is_error {
+                // Full-row red background across code area
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: bounds.x + self.gutter_width,
+                            y,
+                            width: (bounds.width - self.gutter_width).max(0.0),
+                            height: row_h,
+                        },
+                        ..Default::default()
+                    },
+                    p.danger_line_bg,
+                );
+                // Gutter error background + left accent bar + top/bottom borders
                 renderer.fill_quad(
                     renderer::Quad {
                         bounds: Rectangle {
@@ -1060,31 +1659,96 @@ impl Widget<Message, Theme, Renderer> for CodeWithGutter<'_> {
                         },
                         ..Default::default()
                     },
-                    highlight,
+                    p.danger_gutter_bg,
+                );
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: bounds.x,
+                            y,
+                            width: 3.0,
+                            height: row_h,
+                        },
+                        ..Default::default()
+                    },
+                    p.danger_accent,
+                );
+                let edge = p.danger_accent.scale_alpha(0.45);
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: bounds.x,
+                            y,
+                            width: bounds.width,
+                            height: 1.0,
+                        },
+                        ..Default::default()
+                    },
+                    edge,
+                );
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: bounds.x,
+                            y: y + row_h - 1.0,
+                            width: bounds.width,
+                            height: 1.0,
+                        },
+                        ..Default::default()
+                    },
+                    edge,
+                );
+            } else if is_cursor {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: bounds.x + self.gutter_width,
+                            y,
+                            width: (bounds.width - self.gutter_width).max(0.0),
+                            height: row_h,
+                        },
+                        ..Default::default()
+                    },
+                    p.cursor_line_bg,
+                );
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: bounds.x,
+                            y,
+                            width: self.gutter_width - 1.0,
+                            height: row_h,
+                        },
+                        ..Default::default()
+                    },
+                    p.tint.scale_alpha(0.7),
                 );
             }
+
             let label = (line_idx + 1).to_string();
-            let p = <Renderer as iced::advanced::text::Renderer>::Paragraph::with_text(AdvText {
-                content: label.as_str(),
-                bounds: Size::new(self.gutter_width - 12.0, CODE_LINE_HEIGHT),
-                size: Pixels(13.0),
-                line_height: text::LineHeight::Absolute(Pixels(CODE_LINE_HEIGHT)),
-                font: CODE,
-                align_x: text::Alignment::Default,
-                align_y: alignment::Vertical::Top,
-                shaping: text::Shaping::Basic,
-                wrapping: text::Wrapping::None,
-            });
-            let min = p.min_bounds();
-            let x = (bounds.x + self.gutter_width - 10.0 - min.width).max(bounds.x + 2.0);
             let num_color = if is_error {
-                DANGER
+                p.danger_accent
             } else if is_cursor {
-                GREEN
+                p.green
             } else {
-                MUTED
+                p.muted
             };
-            renderer.fill_paragraph(&p, Point::new(x, y), num_color, *viewport);
+            renderer.fill_text(
+                AdvText {
+                    content: label,
+                    bounds: Size::new(self.gutter_width - 12.0, CODE_LINE_HEIGHT),
+                    size: Pixels(13.0),
+                    line_height: text::LineHeight::Absolute(Pixels(CODE_LINE_HEIGHT)),
+                    font: CODE,
+                    align_x: text::Alignment::Right,
+                    align_y: alignment::Vertical::Top,
+                    shaping: text::Shaping::Basic,
+                    wrapping: text::Wrapping::None,
+                },
+                Point::new(bounds.x + self.gutter_width - 10.0, y),
+                num_color,
+                *viewport,
+            );
         }
 
         if let Some(child_layout) = layout.children().next() {

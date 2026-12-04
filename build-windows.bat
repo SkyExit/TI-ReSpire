@@ -41,6 +41,11 @@ if not exist "%WIX_EXE%" (
         set "WIX_EXE=wix.exe"
     )
 )
+"%WIX_EXE%" extension list -g 2>nul | findstr /i "WixToolset.UI.wixext" >nul 2>nul
+if errorlevel 1 (
+    "%WIX_EXE%" extension add -g WixToolset.UI.wixext/5.0.2
+    if errorlevel 1 goto :failed
+)
 
 set "RUSTFLAGS=%RUSTFLAGS% -C target-feature=+crt-static"
 cargo build --workspace --locked --release --target "%TARGET%"
@@ -49,7 +54,7 @@ if errorlevel 1 goto :failed
 if not exist ".dist\" mkdir ".dist"
 set "BINARIES=%CARGO_TARGET_DIR%\%TARGET%\release"
 set "OUTPUT=%CD%\.dist\TI-ReSpire-%VERSION%-windows-%ARCH%.msi"
-"%WIX_EXE%" build -arch "%ARCH%" -d "ProductVersion=%PRODUCT_VERSION%" -d "BinaryDir=%BINARIES%" -d "SourceDir=%CD%" -out "%OUTPUT%" "packaging\windows\package.wxs"
+"%WIX_EXE%" build -ext WixToolset.UI.wixext -culture de-DE -arch "%ARCH%" -d "ProductVersion=%PRODUCT_VERSION%" -d "BinaryDir=%BINARIES%" -d "SourceDir=%CD%" -out "%OUTPUT%" "packaging\windows\package.wxs"
 if errorlevel 1 goto :failed
 
 echo Fertig: "%OUTPUT%"

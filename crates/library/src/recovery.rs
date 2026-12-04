@@ -91,6 +91,8 @@ pub struct AppData {
 #[derive(Default, Serialize, Deserialize)]
 struct Preferences {
     library: Option<PathBuf>,
+    #[serde(default)]
+    dark_mode: bool,
 }
 
 impl AppData {
@@ -148,20 +150,38 @@ impl AppData {
         }
     }
 
-    pub fn library(&self) -> Result<Option<PathBuf>> {
+    fn preferences(&self) -> Result<Preferences> {
         let path = self.path.join("settings.json");
         match read(&path) {
-            Ok(bytes) => Ok(serde_json::from_slice::<Preferences>(&bytes)?.library),
-            Err(error) if error.is_missing() => Ok(None),
+            Ok(bytes) => Ok(serde_json::from_slice::<Preferences>(&bytes)?),
+            Err(error) if error.is_missing() => Ok(Preferences::default()),
             Err(error) => Err(error),
         }
     }
 
-    pub fn set_library(&self, library: &Path) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(&Preferences {
-            library: Some(library.into()),
-        })?;
+    fn save_preferences(&self, prefs: &Preferences) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(prefs)?;
         atomic_write(&self.path.join("settings.json"), &bytes, None)
+    }
+
+    pub fn library(&self) -> Result<Option<PathBuf>> {
+        Ok(self.preferences()?.library)
+    }
+
+    pub fn set_library(&self, library: &Path) -> Result<()> {
+        let mut prefs = self.preferences()?;
+        prefs.library = Some(library.into());
+        self.save_preferences(&prefs)
+    }
+
+    pub fn dark_mode(&self) -> Result<bool> {
+        Ok(self.preferences()?.dark_mode)
+    }
+
+    pub fn set_dark_mode(&self, dark_mode: bool) -> Result<()> {
+        let mut prefs = self.preferences()?;
+        prefs.dark_mode = dark_mode;
+        self.save_preferences(&prefs)
     }
 
     pub fn session(&self) -> Result<Session> {
@@ -482,5 +502,29 @@ mod tests {
         assert!(!recovered.draft.dirty);
         assert_eq!(recovered.draft.problem, 1);
         assert_eq!(recovered.draft.definition, 2);
+    }
+
+    #[test]
+    fn preferences_preserve_library_and_dark_mode_independently() {
+        let root = tempfile::tempdir().unwrap();
+        let data = AppData::open(root.path().to_path_buf()).unwrap();
+
+        // Legacy settings.json without dark_mode
+        fs::write(
+            root.path().join("settings.json"),
+            br#"{"library": "/tmp/lib"}"#,
+        )
+        .unwrap();
+        assert!(!data.dark_mode().unwrap());
+        assert_eq!(data.library().unwrap(), Some(PathBuf::from("/tmp/lib")));
+
+        data.set_dark_mode(true).unwrap();
+        assert!(data.dark_mode().unwrap());
+        assert_eq!(data.library().unwrap(), Some(PathBuf::from("/tmp/lib")));
+
+        let other = root.path().join("other-lib");
+        data.set_library(&other).unwrap();
+        assert!(data.dark_mode().unwrap());
+        assert_eq!(data.library().unwrap(), Some(other));
     }
 }

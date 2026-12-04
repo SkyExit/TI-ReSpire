@@ -476,14 +476,7 @@ impl App {
                             editor.save_as(saved.document, &saved.path);
                         }
                         self.persist_editor_state(&saved.id);
-                        self.success(format!(
-                            "{} kompiliert und gespeichert",
-                            saved
-                                .path
-                                .file_name()
-                                .unwrap_or(saved.path.as_os_str())
-                                .to_string_lossy()
-                        ));
+                        self.notice = None;
                         return self.refresh_local();
                     }
                     Ok(None) => {}
@@ -751,6 +744,8 @@ impl App {
                     }
                     editor.checked = true;
                     editor.diagnostic = Some(diagnostic);
+                    let focus_task = crate::app::focus_diagnostic_task(editor);
+                    return Task::batch([focus_task, self.mark_autosave_dirty()]);
                 }
             }
         }

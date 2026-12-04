@@ -200,10 +200,58 @@ pub fn install_and_restart(package: &Path) -> Result<()> {
         let script = dir.join("apply-update.ps1");
         let ps = r#"param([int]$OldPid, [string]$MsiPath, [string]$FallbackExe)
 Wait-Process -Id $OldPid -Timeout 15 -ErrorAction SilentlyContinue
-$proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $MsiPath, '/passive', '/norestart') -Verb RunAs -Wait -PassThru
-$installed = Join-Path $env:ProgramFiles 'TI-ReSpire\ti-respire.exe'
-$relaunch = if (Test-Path -LiteralPath $installed -PathType Leaf) { $installed } else { $FallbackExe }
-if ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010) {
+$InstallDir = (Split-Path -Parent $FallbackExe).TrimEnd('\')
+$needsAdmin = $false
+$pf = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
+foreach ($root in $pf) {
+    $trimmed = $root.TrimEnd('\')
+    if ($InstallDir.StartsWith($trimmed + '\', [System.StringComparison]::OrdinalIgnoreCase) -or
+        $InstallDir.Equals($trimmed, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $needsAdmin = $true
+    }
+}
+if (-not $needsAdmin -and (Test-Path 'HKLM:\Software\TI-ReSpire')) {
+    $needsAdmin = $true
+}
+if (-not $needsAdmin) {
+    $uninstallKeys = @(
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    if (Get-ItemProperty -Path $uninstallKeys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'TI-ReSpire' }) {
+        $needsAdmin = $true
+    }
+}
+if (-not $needsAdmin) {
+    try {
+        $probe = Join-Path $InstallDir ('.write-test-' + [Guid]::NewGuid().ToString('N'))
+        [IO.File]::WriteAllText($probe, '')
+        Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+    } catch {
+        $needsAdmin = $true
+    }
+}
+$proc = $null
+try {
+    if ($needsAdmin) {
+        $argStr = '/i "' + $MsiPath + '" /passive /norestart ALLUSERS=1 APPLICATIONFOLDER="' + $InstallDir + '" WixAppFolder=WixPerMachineFolder'
+        $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $argStr -Verb RunAs -Wait -PassThru
+    } else {
+        $argStr = '/i "' + $MsiPath + '" /passive /norestart ALLUSERS=2 MSIINSTALLPERUSER=1 APPLICATIONFOLDER="' + $InstallDir + '" WixAppFolder=WixPerUserFolder'
+        $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $argStr -Wait -PassThru
+    }
+} catch {
+    $proc = $null
+}
+$installed = Join-Path $InstallDir 'ti-respire.exe'
+$relaunch = if (Test-Path -LiteralPath $FallbackExe -PathType Leaf) {
+    $FallbackExe
+} elseif (Test-Path -LiteralPath $installed -PathType Leaf) {
+    $installed
+} else {
+    Join-Path $env:ProgramFiles 'TI-ReSpire\ti-respire.exe'
+}
+if ($null -ne $proc -and ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010)) {
     Start-Process -FilePath $relaunch
 }
 Remove-Item -LiteralPath $MsiPath -Force -ErrorAction SilentlyContinue

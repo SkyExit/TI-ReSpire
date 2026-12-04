@@ -1,34 +1,52 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Name="TI-ReSpire" Manufacturer="TI-ReSpire" Version="$(var.ProductVersion)"
-           UpgradeCode="F0C95C3E-F899-4344-82DC-F514922589B9" Scope="perMachine" Language="1033">
-    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of TI-ReSpire is already installed." />
+           UpgradeCode="F0C95C3E-F899-4344-82DC-F514922589B9" Scope="perUserOrMachine" Language="1031">
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="Eine neuere Version von TI-ReSpire ist bereits installiert." />
     <MediaTemplate EmbedCab="yes" />
-    <Icon Id="TiRespireIcon" SourceFile="$(var.SourceDir)\crates\desktop\assets\ti-respire.ico" />
-    <Property Id="ARPPRODUCTICON" Value="TiRespireIcon" />
+    <Icon Id="TiRespireIcon.ico" SourceFile="$(var.SourceDir)\crates\desktop\assets\ti-respire.ico" />
+    <Property Id="ARPPRODUCTICON" Value="TiRespireIcon.ico" />
+
+    <Property Id="ApplicationFolderName" Value="TI-ReSpire" />
+    <Property Id="WixAppFolder" Value="WixPerUserFolder" />
+    <Property Id="APPLICATIONFOLDER" Secure="yes" />
+    <SetProperty Id="WixPerMachineFolder" Value="[ProgramFiles6432Folder][ApplicationFolderName]"
+                 After="WixSetDefaultPerMachineFolder" Sequence="both" />
+
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.SourceDir)\packaging\windows\license.rtf" />
+    <ui:WixUI Id="WixUI_Advanced" />
 
     <StandardDirectory Id="ProgramFiles6432Folder">
-      <Directory Id="INSTALLFOLDER" Name="TI-ReSpire">
-        <Component Id="Desktop" Guid="*">
-          <File Id="TiRespireExe" Source="$(var.BinaryDir)\ti-respire.exe" KeyPath="yes">
-            <Shortcut Id="TiRespireStart" Directory="ProgramMenuFolder" Name="TI-ReSpire"
-                      Advertise="yes" WorkingDirectory="INSTALLFOLDER" Icon="TiRespireIcon" />
-          </File>
+      <Directory Id="APPLICATIONFOLDER" Name="TI-ReSpire">
+        <Component Id="Desktop" Guid="7A6C41B2-5E10-4D8E-A62D-1C3C9D001101">
+          <RegistryValue Root="HKMU" Key="Software\TI-ReSpire" Name="Desktop" Type="integer" Value="1" KeyPath="yes" />
+          <RegistryValue Root="HKMU" Key="Software\TI-ReSpire" Name="InstallDir" Type="string" Value="[APPLICATIONFOLDER]" />
+          <File Id="TiRespireExe" Source="$(var.BinaryDir)\ti-respire.exe" />
         </Component>
-        <Component Id="CommandLine" Guid="*">
-          <File Source="$(var.BinaryDir)\ti-respire-cli.exe" KeyPath="yes" />
+        <Component Id="StartMenuShortcut" Guid="7A6C41B2-5E10-4D8E-A62D-1C3C9D001102">
+          <RegistryValue Root="HKMU" Key="Software\TI-ReSpire" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+          <Shortcut Id="TiRespireStart" Directory="ProgramMenuFolder" Name="TI-ReSpire"
+                    Target="[#TiRespireExe]" WorkingDirectory="APPLICATIONFOLDER" Icon="TiRespireIcon.ico" />
         </Component>
-        <Component Id="Notices" Guid="*">
-          <File Id="License" Source="$(var.SourceDir)\LICENSE" KeyPath="yes" />
+        <Component Id="CommandLine" Guid="7A6C41B2-5E10-4D8E-A62D-1C3C9D001103">
+          <RegistryValue Root="HKMU" Key="Software\TI-ReSpire" Name="Cli" Type="integer" Value="1" KeyPath="yes" />
+          <File Source="$(var.BinaryDir)\ti-respire-cli.exe" />
         </Component>
-        <Component Id="FormatNotice" Guid="*">
-          <File Id="Notice" Source="$(var.SourceDir)\NOTICE.md" KeyPath="yes" />
+        <Component Id="Notices" Guid="7A6C41B2-5E10-4D8E-A62D-1C3C9D001104">
+          <RegistryValue Root="HKMU" Key="Software\TI-ReSpire" Name="License" Type="integer" Value="1" KeyPath="yes" />
+          <File Id="License" Source="$(var.SourceDir)\LICENSE" />
+        </Component>
+        <Component Id="FormatNotice" Guid="7A6C41B2-5E10-4D8E-A62D-1C3C9D001105">
+          <RegistryValue Root="HKMU" Key="Software\TI-ReSpire" Name="Notice" Type="integer" Value="1" KeyPath="yes" />
+          <File Id="Notice" Source="$(var.SourceDir)\NOTICE.md" />
         </Component>
       </Directory>
     </StandardDirectory>
 
     <Feature Id="App" Title="TI-ReSpire" Level="1">
       <ComponentRef Id="Desktop" />
+      <ComponentRef Id="StartMenuShortcut" />
       <ComponentRef Id="CommandLine" />
       <ComponentRef Id="Notices" />
       <ComponentRef Id="FormatNotice" />

@@ -4,7 +4,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use iced::futures::{SinkExt, StreamExt};
-use iced::widget::{pane_grid, text_editor};
+use iced::widget::text_editor;
 use iced::{Subscription, Task};
 use ti_basic::{Access, Diagnostic, Kind};
 use ti_library::{AppData, DraftOrigin, DraftWriter, Library, Session};
@@ -46,12 +46,6 @@ impl Page {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum EditorPane {
-    Problems,
-    Code,
-}
-
 #[derive(Debug, Clone)]
 pub enum EditorAction {
     Select(usize, usize),
@@ -86,7 +80,8 @@ pub enum Message {
     Page(Page),
     New,
     Editor(EditorAction),
-    ResizeEditor(pane_grid::ResizeEvent),
+    ResizeProblems(f32),
+    ToggleTheme,
     Calculator(calculator::Action),
     Search(String),
     Scroll(usize, usize),
@@ -155,7 +150,8 @@ pub struct App {
     pub scroll_generation: u64,
     pub editors: Vec<Editor>,
     pub active_editor: Option<usize>,
-    pub editor_panes: pane_grid::State<EditorPane>,
+    pub problems_width: f32,
+    pub dark_mode: bool,
     pub calculator: Calculator,
     pub notice: Option<Notice>,
     pub modal: Option<Modal>,
@@ -184,6 +180,10 @@ impl App {
             .and_then(|data| data.library().ok().flatten())
             .and_then(|root| Library::open(&root).ok());
         let folder = library.as_ref().map(|library| library.root().to_path_buf());
+        let dark_mode = data
+            .as_ref()
+            .and_then(|data| data.dark_mode().ok())
+            .unwrap_or(false);
         let (editors, active_editor, page) = data
             .as_ref()
             .map(restore_session)
@@ -212,12 +212,8 @@ impl App {
             scroll_generation: 0,
             editors,
             active_editor,
-            editor_panes: pane_grid::State::with_configuration(pane_grid::Configuration::Split {
-                axis: pane_grid::Axis::Vertical,
-                ratio: 0.22,
-                a: Box::new(pane_grid::Configuration::Pane(EditorPane::Problems)),
-                b: Box::new(pane_grid::Configuration::Pane(EditorPane::Code)),
-            }),
+            problems_width: 230.0,
+            dark_mode,
             calculator: Calculator::default(),
             notice,
             modal: None,
@@ -327,9 +323,17 @@ impl App {
                 Task::none()
             }
             Message::Editor(action) => self.edit(action),
-            Message::ResizeEditor(event) => {
-                self.editor_panes
-                    .resize(event.split, event.ratio.clamp(0.16, 0.38));
+            Message::ResizeProblems(width) => {
+                self.problems_width = width.clamp(160.0, 520.0);
+                Task::none()
+            }
+            Message::ToggleTheme => {
+                self.dark_mode = !self.dark_mode;
+                if let Some(data) = &self.data
+                    && let Err(error) = data.set_dark_mode(self.dark_mode)
+                {
+                    self.error(format!("Design-Einstellung: {error}"));
+                }
                 Task::none()
             }
             Message::Calculator(action) => self.calculate(action),
@@ -779,38 +783,13 @@ impl App {
             }
             EditorAction::Check => {
                 editor.check();
+                if editor.diagnostic.is_some() {
+                    task = focus_diagnostic_task(editor);
+                }
                 Ok(())
             }
             EditorAction::Diagnostic => {
-                editor.ensure_lines_indexed();
-                if let Some(diagnostic) = editor.diagnostic.clone()
-                    && let Some(routine) = editor.routine()
-                    && let Some(line) = editor.line_range(diagnostic.line.saturating_sub(1))
-                {
-                    let line_number = diagnostic.line.saturating_sub(1);
-                    let column = diagnostic
-                        .span
-                        .start
-                        .saturating_sub(line.start)
-                        .min(line.len());
-                    let field = math::diagnostic_field(&routine.body[line.clone()], column);
-                    editor.goto(line_number, column);
-                    task = if editor.mode == Mode::Source {
-                        let y = (line_number as f32 * 22.0 - 44.0).max(0.0);
-                        Task::batch([
-                            iced::widget::operation::focus(CODE_ID),
-                            iced::widget::operation::scroll_to(
-                                CODE_SCROLL_ID,
-                                iced::widget::scrollable::AbsoluteOffset {
-                                    x: None,
-                                    y: Some(y),
-                                },
-                            ),
-                        ])
-                    } else {
-                        iced::widget::operation::focus(format!("code-{line_number}-{field}"))
-                    };
-                }
+                task = focus_diagnostic_task(editor);
                 Ok(())
             }
             EditorAction::Try => {
@@ -842,6 +821,39 @@ impl App {
         }
         task
     }
+}
+
+pub fn focus_diagnostic_task(editor: &mut Editor) -> Task<Message> {
+    editor.ensure_lines_indexed();
+    if let Some(diagnostic) = editor.diagnostic.clone()
+        && let Some(routine) = editor.routine()
+        && let Some(line) = editor.line_range(diagnostic.line.saturating_sub(1))
+    {
+        let line_number = diagnostic.line.saturating_sub(1);
+        let column = diagnostic
+            .span
+            .start
+            .saturating_sub(line.start)
+            .min(line.len());
+        let field = math::diagnostic_field(&routine.body[line.clone()], column);
+        editor.goto(line_number, column);
+        return if editor.mode == Mode::Source {
+            let y = (line_number as f32 * 22.0 - 44.0).max(0.0);
+            Task::batch([
+                iced::widget::operation::focus(CODE_ID),
+                iced::widget::operation::scroll_to(
+                    CODE_SCROLL_ID,
+                    iced::widget::scrollable::AbsoluteOffset {
+                        x: None,
+                        y: Some(y),
+                    },
+                ),
+            ])
+        } else {
+            iced::widget::operation::focus(format!("code-{line_number}-{field}"))
+        };
+    }
+    Task::none()
 }
 
 fn restore_session(data: &AppData) -> (Vec<Editor>, Option<usize>, Page) {

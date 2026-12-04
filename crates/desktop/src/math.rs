@@ -6,7 +6,7 @@ use ti_basic::{Expr, ExprKind, expression_layout};
 
 use crate::app::{EditorAction, Message};
 use crate::editor::Field;
-use crate::ui::{CODE, FOCUS};
+use crate::ui::CODE;
 
 #[derive(Debug, Clone)]
 pub enum Part {
@@ -397,13 +397,19 @@ fn field_style(
     diagnostic: bool,
 ) -> text_input::Style {
     let mut style = text_input::default(theme, status);
-    let accent = FOCUS;
+    let pal = theme.palette();
+    let accent = pal.primary;
     let active = matches!(
         status,
         text_input::Status::Hovered | text_input::Status::Focused { .. }
     );
-    style.background = if operand || active {
-        accent.scale_alpha(0.07).into()
+    style.value = pal.text;
+    style.placeholder = pal.text.scale_alpha(0.45);
+    style.selection = accent.scale_alpha(0.3);
+    style.background = if diagnostic {
+        pal.danger.scale_alpha(0.14).into()
+    } else if operand || active {
+        accent.scale_alpha(0.09).into()
     } else {
         Color::TRANSPARENT.into()
     };
@@ -415,7 +421,7 @@ fn field_style(
             0.0
         },
         color: if diagnostic {
-            theme.palette().danger
+            pal.danger
         } else {
             accent.scale_alpha(if active { 0.87 } else { 0.40 })
         },

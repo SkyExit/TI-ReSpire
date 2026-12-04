@@ -10,8 +10,8 @@ use crate::calculator::{Action as Calc, Calculator, INPUT_ID, Palette};
 use crate::icon::{self, Icon};
 use crate::math;
 use crate::ui::{
-    BORDER, CODE, DANGER, GREEN, MUTED, PANEL, SEMIBOLD, TEXT, TINT, Tone, action, button_style,
-    content, divider, heading, panel, quiet_action,
+    CODE, Palette as UiPalette, SEMIBOLD, Tone, action, button_style, content, divider, heading,
+    panel, quiet_action,
 };
 
 const CASE: Color = color!(0x242726);
@@ -24,21 +24,21 @@ const LCD: Color = color!(0xe1e9d8);
 const LCD_INK: Color = color!(0x263e2f);
 const LCD_MUTE: Color = color!(0x526653);
 
-pub fn view(app: &App) -> Element<'_, Message> {
+pub fn view(app: &App, p: UiPalette) -> Element<'_, Message> {
     let active = app.editor().map_or_else(
         || "Lokale Vorschau".to_owned(),
         |editor| format!("{}.tns  /  Problem {}", editor.name, editor.problem + 1),
     );
-    let title = row![heading("Rechneransicht", active)]
+    let title = row![heading("Rechneransicht", active, p)]
         .extend(
             app.editor()
-                .map(|_| action("Zum Editor", Message::Page(Page::Editor), false)),
+                .map(|_| action("Zum Editor", Message::Page(Page::Editor), false, p)),
         )
         .align_y(Alignment::Center);
     let shell = scrollable(handheld(app)).width(431).height(Length::Fill);
     content(column![
         title,
-        row![shell, log(app)].spacing(20).height(Length::Fill)
+        row![shell, log(app, p)].spacing(20).height(Length::Fill)
     ])
 }
 
@@ -111,7 +111,7 @@ fn display(calc: &Calculator) -> Element<'_, Message> {
         .style(|_, status| text_editor::Style {
             background: color!(0xeef2e7).into(),
             border: Border::default().rounded(4).width(1).color(match status {
-                text_editor::Status::Focused { .. } => GREEN,
+                text_editor::Status::Focused { .. } => color!(0x245d4e),
                 _ => color!(0xbac8b5),
             }),
             placeholder: LCD_MUTE,
@@ -491,15 +491,15 @@ fn cap_style(cap: Cap, status: button::Status) -> button::Style {
     }
 }
 
-fn log(app: &App) -> Element<'_, Message> {
+fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
     let calc = &app.calculator;
     let mut history = column![].width(Length::Fill);
     if let Some(palette) = calc.palette {
-        history = history.push(command_palette(app, palette));
+        history = history.push(command_palette(app, palette, p));
     }
     if let Some(error) = &calc.error {
         history = history.push(
-            container(text(error.to_string()).size(15).color(DANGER))
+            container(text(error.to_string()).size(15).color(p.danger))
                 .width(Length::Fill)
                 .padding([12, 16]),
         );
@@ -507,15 +507,19 @@ fn log(app: &App) -> Element<'_, Message> {
     if calc.results.is_empty() && calc.palette.is_none() {
         history = history.push(
             column![
-                text("Noch keine Berechnung").font(SEMIBOLD).size(20),
+                text("Noch keine Berechnung")
+                    .font(SEMIBOLD)
+                    .size(20)
+                    .color(p.text),
                 text(
                     "Gib einen Ausdruck ein oder ruf eine Funktion aus dem geöffneten Dokument auf."
                 )
                 .size(15)
-                .color(MUTED),
+                .color(p.muted),
                 quiet_action(
                     "Beispiel  1/2 + 1/4",
-                    Message::Calculator(Calc::Reuse("1/2 + 1/4".into()))
+                    Message::Calculator(Calc::Reuse("1/2 + 1/4".into())),
+                    p,
                 ),
             ]
             .spacing(8)
@@ -527,7 +531,7 @@ fn log(app: &App) -> Element<'_, Message> {
             button(text(&entry.input).font(CODE).size(13))
                 .on_press(Message::Calculator(Calc::Reuse(entry.input.clone())))
                 .padding([5, 0])
-                .style(|_, status| button_style(Tone::Quiet, status)),
+                .style(move |_, status| button_style(Tone::Quiet, status, p)),
         ]
         .spacing(7);
         for value in &entry.values {
@@ -538,25 +542,34 @@ fn log(app: &App) -> Element<'_, Message> {
                 container(result.padding([13, 17]))
                     .width(Length::Fill)
                     .clip(true)
-                    .style(move |_| container::background(if index == 0 { TINT } else { PANEL })),
+                    .style(move |_| {
+                        container::background(if index == 0 { p.tint } else { p.panel })
+                    }),
             )
-            .push(divider(BORDER));
+            .push(divider(p.border));
     }
-    let title = row![text("Verlauf").font(SEMIBOLD).size(19).width(Length::Fill),]
-        .extend(
-            calc.cancel
-                .as_ref()
-                .map(|_| quiet_action("Abbrechen", Message::Calculator(Calc::Stop))),
-        )
-        .align_y(Alignment::Center)
-        .padding([10, 17]);
+    let title = row![
+        text("Verlauf")
+            .font(SEMIBOLD)
+            .size(19)
+            .color(p.text)
+            .width(Length::Fill),
+    ]
+    .extend(
+        calc.cancel
+            .as_ref()
+            .map(|_| quiet_action("Abbrechen", Message::Calculator(Calc::Stop), p)),
+    )
+    .align_y(Alignment::Center)
+    .padding([10, 17]);
     panel(
         column![
             title,
-            divider(BORDER),
+            divider(p.border),
             scrollable(history).height(Length::Fill)
         ],
-        PANEL,
+        p.panel,
+        p.border,
         8,
     )
     .height(Length::Fill)
@@ -565,7 +578,7 @@ fn log(app: &App) -> Element<'_, Message> {
     .into()
 }
 
-fn command_palette(app: &App, palette: Palette) -> Element<'_, Message> {
+fn command_palette(app: &App, palette: Palette, p: UiPalette) -> Element<'_, Message> {
     let (title, items): (_, &[(&str, &str)]) = match palette {
         Palette::Commands => (
             "Befehle",
@@ -611,9 +624,9 @@ fn command_palette(app: &App, palette: Palette) -> Element<'_, Message> {
         text(title)
             .font(SEMIBOLD)
             .size(17)
-            .color(TEXT)
+            .color(p.text)
             .width(Length::Fill),
-        quiet_action("Schließen", Message::Calculator(Calc::Palette(palette))),
+        quiet_action("Schließen", Message::Calculator(Calc::Palette(palette)), p),
     ]
     .spacing(5)
     .align_y(Alignment::Center);
@@ -629,7 +642,7 @@ fn command_palette(app: &App, palette: Palette) -> Element<'_, Message> {
             commands = commands.push(
                 text("Öffne eine TNS-Datei mit Funktionen, um sie hier einzufügen.")
                     .size(14)
-                    .color(MUTED),
+                    .color(p.muted),
             );
         }
         for definition in definitions {
@@ -637,6 +650,7 @@ fn command_palette(app: &App, palette: Palette) -> Element<'_, Message> {
             commands = commands.push(quiet_action(
                 routine.signature(),
                 Message::Calculator(Calc::Insert(format!("{}(", routine.name))),
+                p,
             ));
         }
     } else {
@@ -647,6 +661,7 @@ fn command_palette(app: &App, palette: Palette) -> Element<'_, Message> {
                         *label,
                         Message::Calculator(Calc::Insert((*value).to_owned())),
                         false,
+                        p,
                     )
                 }))
                 .spacing(5),
@@ -656,8 +671,8 @@ fn command_palette(app: &App, palette: Palette) -> Element<'_, Message> {
     column![
         container(commands)
             .width(Length::Fill)
-            .style(|_| container::background(TINT)),
-        divider(BORDER),
+            .style(move |_| container::background(p.tint)),
+        divider(p.border),
     ]
     .into()
 }

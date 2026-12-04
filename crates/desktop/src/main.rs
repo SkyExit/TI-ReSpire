@@ -5,6 +5,7 @@ mod calculator;
 mod device;
 mod editor;
 mod files;
+mod highlight;
 mod icon;
 mod listing;
 mod math;
