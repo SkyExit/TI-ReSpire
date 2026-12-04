@@ -111,3 +111,74 @@ fn unfamiliar_archive_remains_available_as_an_exact_read_only_copy() {
     assert_eq!(document.original(), bytes);
     assert!(document.encode("neu").is_err());
 }
+
+#[test]
+fn ti_2d_editor_parentheses_and_empty_visibility_remain_editable() {
+    let p1 = format!(
+        concat!(
+            "{}<prob xmlns=\"urn:TI.Problem\" ver=\"1.0\" pbname=\"\">",
+            "<sym><e t=\"7\" f=\"65536\" c=\"0\"><n>tropo</n><p></p>",
+            "<v>Prgm&#13;:Disp p/p0,√(2*mg/(roh*s)),sin\u{f005}(1),\u{f03f}^(−x)&#13;:EndPrgm</v></e></sym>",
+            "<card clay=\"0\"><isDummyCard>0</isDummyCard><flag>0</flag>",
+            "<wdgt xmlns:pe=\"urn:TI.ProgramEditor\" type=\"TI.ProgramEditor\" ver=\"1.0\">",
+            "<pe:data><pe:dirty>0</pe:dirty><pe:visibility/><pe:name>tropo</pe:name><pe:type>Prgm</pe:type>",
+            "<pe:laststoredexpr>Define LibPub tropo()=\n Prgm&#13;:Disp ((p)/(p0)),√(((2*mg)/(roh*s))),sin\u{f005}(1),\u{f03f}^(−x)&#13;:EndPrgm</pe:laststoredexpr>",
+            "<pe:editor>old</pe:editor></pe:data><pe:mFlags>1024</pe:mFlags><pe:value>6</pe:value></wdgt></card>",
+            "</prob>"
+        ),
+        DECLARATION
+    );
+    let archive_bytes = Archive::empty()
+        .write(BTreeMap::from([
+            (
+                "Document.xml".into(),
+                format!("{DECLARATION}<doc ver=\"1.0\"><nps>1</nps></doc>").into_bytes(),
+            ),
+            ("Problem1.xml".into(), p1.into_bytes()),
+        ]))
+        .unwrap();
+    let mut doc = Document::read(archive_bytes).unwrap();
+    assert!(!doc.problems[0].definitions[0].read_only);
+    doc.problems[0].definitions[0].routine.body = "Disp 42".into();
+    let saved = Document::read(doc.encode("luft").unwrap()).unwrap();
+    assert_eq!(saved.problems[0].definitions[0].routine.body, "Disp 42");
+    assert!(!saved.problems[0].definitions[0].read_only);
+}
+
+#[test]
+fn divergent_or_dirty_program_editor_draft_remains_read_only() {
+    let sym = "<e t=\"7\" f=\"65536\"><n>diff</n><p></p><v>Prgm&#13;:Disp a/b*c&#13;:EndPrgm</v></e>";
+    let p_sem = format!(
+        "{DECLARATION}<prob xmlns=\"urn:TI.Problem\" ver=\"1.0\" pbname=\"\"><sym>{sym}</sym>\
+        <card><wdgt type=\"TI.ProgramEditor\"><pe:data><pe:dirty>0</pe:dirty><pe:name>diff</pe:name>\
+        <pe:laststoredexpr>Define LibPub diff()=\n Prgm&#13;:Disp a/(b*c)&#13;:EndPrgm</pe:laststoredexpr>\
+        </pe:data></wdgt></card></prob>"
+    );
+    let bytes_sem = Archive::empty()
+        .write(BTreeMap::from([
+            (
+                "Document.xml".into(),
+                format!("{DECLARATION}<doc ver=\"1.0\"><nps>1</nps></doc>").into_bytes(),
+            ),
+            ("Problem1.xml".into(), p_sem.into_bytes()),
+        ]))
+        .unwrap();
+    assert!(Document::read(bytes_sem).unwrap().problems[0].definitions[0].read_only);
+
+    let p_dirty = format!(
+        "{DECLARATION}<prob xmlns=\"urn:TI.Problem\" ver=\"1.0\" pbname=\"\"><sym>{sym}</sym>\
+        <card><wdgt type=\"TI.ProgramEditor\"><pe:data><pe:dirty>1</pe:dirty><pe:name>diff</pe:name>\
+        <pe:laststoredexpr>Define LibPub diff()=\n Prgm&#13;:Disp a/b*c&#13;:EndPrgm</pe:laststoredexpr>\
+        </pe:data></wdgt></card></prob>"
+    );
+    let bytes_dirty = Archive::empty()
+        .write(BTreeMap::from([
+            (
+                "Document.xml".into(),
+                format!("{DECLARATION}<doc ver=\"1.0\"><nps>1</nps></doc>").into_bytes(),
+            ),
+            ("Problem1.xml".into(), p_dirty.into_bytes()),
+        ]))
+        .unwrap();
+    assert!(Document::read(bytes_dirty).unwrap().problems[0].definitions[0].read_only);
+}

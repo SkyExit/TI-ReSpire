@@ -144,14 +144,21 @@ impl Edits {
         self.replace(offset..offset, text);
     }
 
-    pub fn field(&mut self, node: &Node, name: &str, value: &str) -> Result<()> {
+    pub fn field(&mut self, xml: &str, node: &Node, name: &str, value: &str) -> Result<()> {
         let child = node
             .child(name)
             .ok_or(Error::Unsupported("Programmeditorfeld fehlt"))?;
         if child.empty_tag() {
-            return Err(Error::Unsupported("Leeres Programmeditorfeld"));
+            let tag = xml[child.outer.clone()]
+                .trim_start_matches('<')
+                .split(|c: char| c.is_whitespace() || matches!(c, '/' | '>'))
+                .next()
+                .filter(|tag| !tag.is_empty())
+                .ok_or(Error::Format("Ungültiger XML-Tag"))?;
+            self.replace(child.outer.clone(), format!("<{tag}>{}</{tag}>", text(value)));
+        } else {
+            self.replace(child.inner.clone(), text(value));
         }
-        self.replace(child.inner.clone(), text(value));
         Ok(())
     }
 

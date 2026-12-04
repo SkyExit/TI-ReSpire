@@ -1,6 +1,11 @@
 pkgname=ti-respire
-pkgver=0.3.0beta
+pkgver=0
 pkgrel=1
+
+pkgver() {
+  local repo="${TI_RESPIRE_REPO:-$startdir/../..}"
+  awk -F '"' '/^version = "/ {gsub(/-/, "", $2); print tolower($2); exit}' "$repo/Cargo.toml"
+}
 pkgdesc='TI-Nspire CX II TI-Basic and TNS editor'
 arch=('x86_64')
 license=('MIT')

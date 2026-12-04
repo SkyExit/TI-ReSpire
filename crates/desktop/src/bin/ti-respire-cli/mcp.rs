@@ -1,0 +1,1079 @@
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use ti_basic::{Access, Kind, Limits, Routine, compile, name_key, run};
+use ti_library::bridge::{self, BridgeRequest, BridgeResponse, RoutineSpec};
+use ti_library::{AppData, Expected, Library, fingerprint};
+use ti_tns::Document;
+
+pub fn run_stdio() -> Result<()> {
+    let data = AppData::discover().context("AppData-Verzeichnis konnte nicht geöffnet werden")?;
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = io::BufReader::new(stdin.lock());
+    let mut writer = io::BufWriter::new(stdout.lock());
+
+    while let Some((msg, lsp_framed)) = read_message(&mut reader)? {
+        if let Some(reply) = handle_jsonrpc(&data, msg) {
+            write_message(&mut writer, &reply, lsp_framed)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_message<R: BufRead>(reader: &mut R) -> Result<Option<(Value, bool)>> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let bytes = reader.read_line(&mut line)?;
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            let value: Value = serde_json::from_str(trimmed)?;
+            return Ok(Some((value, false)));
+        }
+        // Optional LSP-style Content-Length framing support
+        let mut content_length: Option<usize> = parse_content_length(trimmed);
+        loop {
+            line.clear();
+            let header_bytes = reader.read_line(&mut line)?;
+            if header_bytes == 0 {
+                return Ok(None);
+            }
+            let h = line.trim();
+            if h.is_empty() {
+                break;
+            }
+            if content_length.is_none() {
+                content_length = parse_content_length(h);
+            }
+        }
+        let len = content_length.context("Ungültiger MCP-Header ohne Content-Length")?;
+        if len > bridge::MAX_BRIDGE_LINE_BYTES {
+            bail!("MCP-Nachricht überschreitet das Größenlimit");
+        }
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf)?;
+        let value: Value = serde_json::from_slice(&buf)?;
+        return Ok(Some((value, true)));
+    }
+}
+
+fn parse_content_length(header: &str) -> Option<usize> {
+    let (key, val) = header.split_once(':')?;
+    key.trim()
+        .eq_ignore_ascii_case("content-length")
+        .then(|| val.trim().parse::<usize>().ok())
+        .flatten()
+}
+
+fn write_message<W: Write>(writer: &mut W, value: &Value, lsp_framed: bool) -> Result<()> {
+    let payload = serde_json::to_vec(value)?;
+    if lsp_framed {
+        write!(writer, "Content-Length: {}\r\n\r\n", payload.len())?;
+        writer.write_all(&payload)?;
+    } else {
+        writer.write_all(&payload)?;
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+fn handle_jsonrpc(data: &AppData, msg: Value) -> Option<Value> {
+    let id = msg.get("id").cloned();
+    let method = msg.get("method").and_then(Value::as_str);
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+    // Notifications (no id) must not receive a JSON-RPC response.
+    let id = id?;
+    let Some(method) = method else {
+        return Some(rpc_error(id, -32600, "Ungültige JSON-RPC-Anfrage"));
+    };
+
+    let result = match method {
+        "initialize" => {
+            let protocol = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("2024-11-05");
+            Ok(json!({
+                "protocolVersion": protocol,
+                "capabilities": {
+                    "tools": { "listChanged": false }
+                },
+                "serverInfo": {
+                    "name": "ti-respire",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "instructions": "Lokaler TI-ReSpire MCP-Connector zum Erstellen, Lesen, Prüfen, Testen und Bearbeiten von TI-Nspire (.tns) TI-Basic-Dokumenten. Wenn TI-ReSpire geöffnet ist, erscheinen alle Änderungen live im Editor."
+            }))
+        }
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            Ok(call_tool(data, name, args))
+        }
+        other => Err((-32601, format!("Unbekannte Methode: {other}"))),
+    };
+
+    Some(match result {
+        Ok(res) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": res,
+        }),
+        Err((code, message)) => rpc_error(id, code, &message),
+    })
+}
+
+fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    })
+}
+
+fn call_tool(data: &AppData, name: &str, args: Value) -> Value {
+    let request = match tool_to_request(name, &args) {
+        Ok(req) => req,
+        Err(err) => return mcp_tool_error(&err),
+    };
+
+    if let Some(live_result) = bridge::send(data, request.clone()) {
+        return match live_result {
+            Ok(resp) => response_to_mcp(resp, "live"),
+            Err(err) => mcp_tool_error(&format!("Live-Bridge-Fehler: {err}")),
+        };
+    }
+
+    match execute_offline(data, request) {
+        Ok(val) => response_to_mcp(BridgeResponse::ok(val), "offline"),
+        Err(err) => mcp_tool_error(&err),
+    }
+}
+
+fn response_to_mcp(resp: BridgeResponse, mode: &str) -> Value {
+    if !resp.ok {
+        return mcp_tool_error(resp.error.as_deref().unwrap_or("Unbekannter Fehler"));
+    }
+    let payload = match resp.data {
+        Value::Object(mut map) => {
+            map.entry("mode").or_insert_with(|| Value::String(mode.into()));
+            Value::Object(map)
+        }
+        other => json!({ "mode": mode, "result": other }),
+    };
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": false
+    })
+}
+
+fn mcp_tool_error(message: &str) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": message }],
+        "isError": true
+    })
+}
+
+fn tool_to_request(name: &str, args: &Value) -> Result<BridgeRequest, String> {
+    let str_opt = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_owned);
+    let str_req = |key: &str| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("Pflichtfeld '{key}' fehlt"))
+    };
+    let usize_opt = |key: &str| {
+        args.get(key)
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+    };
+    let bool_opt = |key: &str| args.get(key).and_then(Value::as_bool);
+    let kind_opt = |key: &str| -> Result<Option<Kind>, String> {
+        match args.get(key).and_then(Value::as_str) {
+            None => Ok(None),
+            Some(s) if s.eq_ignore_ascii_case("function") || s.eq_ignore_ascii_case("func") => {
+                Ok(Some(Kind::Function))
+            }
+            Some(s) if s.eq_ignore_ascii_case("program") || s.eq_ignore_ascii_case("prgm") => {
+                Ok(Some(Kind::Program))
+            }
+            Some(other) => Err(format!("Ungültiger Typ '{other}' (erwartet function oder program)")),
+        }
+    };
+    let access_opt = |key: &str| -> Result<Option<Access>, String> {
+        match args.get(key).and_then(Value::as_str) {
+            None => Ok(None),
+            Some(s) if s.eq_ignore_ascii_case("local") => Ok(Some(Access::Local)),
+            Some(s) if s.eq_ignore_ascii_case("private") || s.eq_ignore_ascii_case("libpriv") => {
+                Ok(Some(Access::Private))
+            }
+            Some(s) if s.eq_ignore_ascii_case("public") || s.eq_ignore_ascii_case("libpub") => {
+                Ok(Some(Access::Public))
+            }
+            Some(other) => Err(format!(
+                "Ungültiger Zugriff '{other}' (erwartet local, private oder public)"
+            )),
+        }
+    };
+    let params_opt = |key: &str| -> Result<Option<Vec<String>>, String> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .map(str::to_owned)
+                        .ok_or_else(|| "Parameter müssen Zeichenketten sein".to_owned())
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Some),
+            Some(_) => Err("'params' muss ein Array von Zeichenketten sein".to_owned()),
+        }
+    };
+
+    match name {
+        "get_workspace_status" => Ok(BridgeRequest::WorkspaceStatus),
+        "list_library_files" => Ok(BridgeRequest::ListLibrary {
+            subfolder: str_opt("subfolder"),
+        }),
+        "open_document" => Ok(BridgeRequest::OpenDocument {
+            path: str_req("path")?,
+        }),
+        "create_document" => {
+            let mut definitions = Vec::new();
+            if let Some(items) = args.get("definitions").and_then(Value::as_array) {
+                for item in items {
+                    let def_name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "Definition benötigt 'name'".to_owned())?
+                        .to_owned();
+                    let body = item
+                        .get("body")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("Definition '{def_name}' benötigt 'body'"))?
+                        .to_owned();
+                    let params = match item.get("params") {
+                        Some(Value::Array(arr)) => arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let kind = match item.get("kind").and_then(Value::as_str) {
+                        Some(s) if s.eq_ignore_ascii_case("function") || s.eq_ignore_ascii_case("func") => Kind::Function,
+                        _ => Kind::Program,
+                    };
+                    let access = match item.get("access").and_then(Value::as_str) {
+                        Some(s) if s.eq_ignore_ascii_case("local") => Access::Local,
+                        Some(s) if s.eq_ignore_ascii_case("private") || s.eq_ignore_ascii_case("libpriv") => Access::Private,
+                        _ => Access::Public,
+                    };
+                    definitions.push(RoutineSpec {
+                        name: def_name,
+                        params,
+                        kind,
+                        access,
+                        body,
+                    });
+                }
+            }
+            Ok(BridgeRequest::CreateDocument {
+                name: str_req("name")?,
+                subfolder: str_opt("subfolder"),
+                save: bool_opt("save").unwrap_or(true),
+                definitions,
+            })
+        }
+        "read_document" => Ok(BridgeRequest::ReadDocument {
+            document: str_opt("document"),
+        }),
+        "get_definition" => Ok(BridgeRequest::GetDefinition {
+            document: str_opt("document"),
+            problem: usize_opt("problem"),
+            name: str_req("name")?,
+        }),
+        "upsert_definition" => Ok(BridgeRequest::UpsertDefinition {
+            document: str_opt("document"),
+            problem: usize_opt("problem"),
+            name: str_req("name")?,
+            new_name: str_opt("new_name"),
+            kind: kind_opt("kind")?,
+            access: access_opt("access")?,
+            params: params_opt("params")?,
+            body: str_req("body")?,
+            save: bool_opt("save"),
+        }),
+        "patch_definition" => Ok(BridgeRequest::PatchDefinition {
+            document: str_opt("document"),
+            problem: usize_opt("problem"),
+            name: str_req("name")?,
+            old_text: str_req("old_text")?,
+            new_text: str_req("new_text")?,
+            save: bool_opt("save"),
+        }),
+        "check_syntax" => Ok(BridgeRequest::CheckSyntax {
+            document: str_opt("document"),
+            problem: usize_opt("problem"),
+            name: str_opt("name"),
+            code: str_opt("code"),
+            kind: kind_opt("kind")?,
+        }),
+        "run_expression" => Ok(BridgeRequest::RunExpression {
+            document: str_opt("document"),
+            expression: str_req("expression")?,
+        }),
+        "save_document" => Ok(BridgeRequest::SaveDocument {
+            document: str_opt("document"),
+            path: str_opt("path"),
+        }),
+        _ => Err(format!("Unbekanntes Tool: {name}")),
+    }
+}
+
+fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, String> {
+    let library = data
+        .library()
+        .map_err(|e| e.to_string())?
+        .and_then(|root| Library::open(&root).ok());
+
+    match request {
+        BridgeRequest::Ping => Ok(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") })),
+        BridgeRequest::WorkspaceStatus => Ok(json!({
+            "mode": "offline",
+            "version": env!("CARGO_PKG_VERSION"),
+            "library_root": library.as_ref().map(|l| l.root().display().to_string()),
+            "hint": "TI-ReSpire Desktop-App läuft nicht – Dateioperationen werden direkt auf der Festplatte ausgeführt."
+        })),
+        BridgeRequest::ListLibrary { subfolder } => {
+            let lib = library.ok_or_else(|| "Keine lokale Bibliothek konfiguriert".to_owned())?;
+            let dir = match subfolder.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(sub) => lib
+                    .directory(&lib.root().join(sub))
+                    .map_err(|e| e.to_string())?,
+                None => lib.root().to_path_buf(),
+            };
+            let entries: Vec<_> = lib
+                .list(&dir)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|e| {
+                    json!({
+                        "name": e.name,
+                        "path": e.path.display().to_string(),
+                        "folder": e.folder,
+                        "size": e.size,
+                    })
+                })
+                .collect();
+            Ok(json!({ "folder": dir.display().to_string(), "entries": entries }))
+        }
+        BridgeRequest::OpenDocument { path } | BridgeRequest::ReadDocument { document: Some(path) } => {
+            let resolved = resolve_offline_path(library.as_ref(), &path, None)?;
+            let doc = open_doc(&resolved)?;
+            Ok(offline_doc_json(&resolved, &doc))
+        }
+        BridgeRequest::ReadDocument { document: None } => {
+            Err("Im Offline-Modus muss 'document' (Pfad oder Name) angegeben werden".into())
+        }
+        BridgeRequest::CreateDocument {
+            name,
+            subfolder,
+            save,
+            definitions,
+        } => {
+            if !save {
+                return Err("Ohne laufende TI-ReSpire-App muss 'save' true sein".into());
+            }
+            let target = resolve_offline_path(library.as_ref(), &name, subfolder.as_deref())?;
+            if target.exists() {
+                return Err(format!("Datei existiert bereits: {}", target.display()));
+            }
+            let mut doc = Document::new();
+            for spec in definitions {
+                let routine = Routine {
+                    name: spec.name,
+                    params: spec.params,
+                    kind: spec.kind,
+                    access: spec.access,
+                    body: normalize_newlines(&spec.body),
+                };
+                compile(&routine).map_err(|e| format!("Syntaxfehler in {}: {e}", routine.name))?;
+                doc.problems[0]
+                    .add_definition(routine)
+                    .map_err(|e| e.to_string())?;
+            }
+            let stem = doc_stem(&target)?;
+            let bytes = doc.encode(&stem).map_err(|e| e.to_string())?;
+            ti_library::save(&target, &bytes, Expected::Missing).map_err(|e| e.to_string())?;
+            let saved = Document::read(bytes).map_err(|e| e.to_string())?;
+            Ok(json!({
+                "created": true,
+                "saved": true,
+                "path": target.display().to_string(),
+                "document": offline_doc_json(&target, &saved),
+            }))
+        }
+        BridgeRequest::GetDefinition {
+            document,
+            problem,
+            name,
+        } => {
+            let doc_ref = document
+                .as_deref()
+                .ok_or_else(|| "Im Offline-Modus muss 'document' angegeben werden".to_owned())?;
+            let path = resolve_offline_path(library.as_ref(), doc_ref, None)?;
+            let doc = open_doc(&path)?;
+            let (p_idx, d_idx) = find_def(&doc, problem, &name)?;
+            Ok(offline_def_json(p_idx + 1, &doc.problems[p_idx].definitions[d_idx]))
+        }
+        BridgeRequest::UpsertDefinition {
+            document,
+            problem,
+            name,
+            new_name,
+            kind,
+            access,
+            params,
+            body,
+            save: _,
+        } => {
+            let doc_ref = document
+                .as_deref()
+                .ok_or_else(|| "Im Offline-Modus muss 'document' angegeben werden".to_owned())?;
+            let path = resolve_offline_path(library.as_ref(), doc_ref, None)?;
+            let mut doc = open_doc(&path)?;
+            if let Some(reason) = doc.read_only() {
+                return Err(reason.to_owned());
+            }
+            let base_fp = fingerprint(doc.original());
+            let p_idx = problem.unwrap_or(1).saturating_sub(1);
+            while doc.problems.len() <= p_idx {
+                doc.add_problem().map_err(|e| e.to_string())?;
+            }
+            let clean_body = normalize_newlines(&body);
+            let existing = doc.problems[p_idx]
+                .definitions
+                .iter()
+                .position(|d| name_key(&d.routine.name) == name_key(&name));
+            let d_idx = if let Some(d_idx) = existing {
+                if let Some(reason) = &doc.problems[p_idx].read_only {
+                    return Err(reason.clone());
+                }
+                if doc.problems[p_idx].definitions[d_idx].read_only {
+                    return Err(format!("Definition '{name}' ist schreibgeschützt"));
+                }
+                let r = &mut doc.problems[p_idx].definitions[d_idx].routine;
+                if let Some(n) = new_name {
+                    r.name = n;
+                }
+                if let Some(k) = kind {
+                    r.kind = k;
+                }
+                if let Some(a) = access {
+                    r.access = a;
+                }
+                if let Some(p) = params {
+                    r.params = p;
+                }
+                r.body = clean_body;
+                compile(r).map_err(|e| format!("Syntaxfehler: {e}"))?;
+                d_idx
+            } else {
+                let routine = Routine {
+                    name: new_name.unwrap_or(name),
+                    params: params.unwrap_or_default(),
+                    kind: kind.unwrap_or(Kind::Program),
+                    access: access.unwrap_or(if p_idx == 0 {
+                        Access::Public
+                    } else {
+                        Access::Local
+                    }),
+                    body: clean_body,
+                };
+                compile(&routine).map_err(|e| format!("Syntaxfehler: {e}"))?;
+                doc.problems[p_idx]
+                    .add_definition(routine)
+                    .map_err(|e| e.to_string())?
+            };
+            let stem = doc_stem(&path)?;
+            let bytes = doc.encode(&stem).map_err(|e| e.to_string())?;
+            ti_library::save(&path, &bytes, Expected::Content(base_fp))
+                .map_err(|e| e.to_string())?;
+            let saved = Document::read(bytes).map_err(|e| e.to_string())?;
+            Ok(json!({
+                "updated": true,
+                "saved": true,
+                "saved_path": path.display().to_string(),
+                "definition": offline_def_json(p_idx + 1, &saved.problems[p_idx].definitions[d_idx]),
+            }))
+        }
+        BridgeRequest::PatchDefinition {
+            document,
+            problem,
+            name,
+            old_text,
+            new_text,
+            save: _,
+        } => {
+            let doc_ref = document
+                .as_deref()
+                .ok_or_else(|| "Im Offline-Modus muss 'document' angegeben werden".to_owned())?;
+            let path = resolve_offline_path(library.as_ref(), doc_ref, None)?;
+            let mut doc = open_doc(&path)?;
+            if let Some(reason) = doc.read_only() {
+                return Err(reason.to_owned());
+            }
+            let base_fp = fingerprint(doc.original());
+            let (p_idx, d_idx) = find_def(&doc, problem, &name)?;
+            if let Some(reason) = &doc.problems[p_idx].read_only {
+                return Err(reason.clone());
+            }
+            if doc.problems[p_idx].definitions[d_idx].read_only {
+                return Err(format!("Definition '{name}' ist schreibgeschützt"));
+            }
+            let old_norm = normalize_newlines(&old_text);
+            let new_norm = normalize_newlines(&new_text);
+            let r = &mut doc.problems[p_idx].definitions[d_idx].routine;
+            let count = r.body.matches(&old_norm).count();
+            if count == 0 {
+                return Err(format!("Textabschnitt wurde in '{name}' nicht gefunden"));
+            }
+            if count > 1 {
+                return Err(format!("Textabschnitt kommt {count}x in '{name}' vor"));
+            }
+            r.body = r.body.replacen(&old_norm, &new_norm, 1);
+            compile(r).map_err(|e| format!("Syntaxfehler nach Patch: {e}"))?;
+            let stem = doc_stem(&path)?;
+            let bytes = doc.encode(&stem).map_err(|e| e.to_string())?;
+            ti_library::save(&path, &bytes, Expected::Content(base_fp))
+                .map_err(|e| e.to_string())?;
+            let saved = Document::read(bytes).map_err(|e| e.to_string())?;
+            Ok(json!({
+                "updated": true,
+                "saved": true,
+                "saved_path": path.display().to_string(),
+                "definition": offline_def_json(p_idx + 1, &saved.problems[p_idx].definitions[d_idx]),
+            }))
+        }
+        BridgeRequest::CheckSyntax {
+            document,
+            problem,
+            name,
+            code,
+            kind,
+        } => {
+            if let Some(code) = code {
+                let routine = Routine {
+                    name: name.unwrap_or_else(|| "check".into()),
+                    params: Vec::new(),
+                    kind: kind.unwrap_or(Kind::Program),
+                    access: Access::Local,
+                    body: normalize_newlines(&code),
+                };
+                return Ok(match compile(&routine) {
+                    Ok(_) => json!({ "valid": true }),
+                    Err(diag) => json!({
+                        "valid": false,
+                        "line": diag.line,
+                        "column": diag.column,
+                        "message": diag.message,
+                    }),
+                });
+            }
+            let doc_ref = document
+                .as_deref()
+                .ok_or_else(|| "Im Offline-Modus muss 'document' oder 'code' angegeben werden".to_owned())?;
+            let path = resolve_offline_path(library.as_ref(), doc_ref, None)?;
+            let doc = open_doc(&path)?;
+            let name = name.ok_or_else(|| "'name' oder 'code' muss angegeben werden".to_owned())?;
+            let (p_idx, d_idx) = find_def(&doc, problem, &name)?;
+            Ok(match compile(&doc.problems[p_idx].definitions[d_idx].routine) {
+                Ok(_) => json!({ "valid": true, "routine": name }),
+                Err(diag) => json!({
+                    "valid": false,
+                    "routine": name,
+                    "line": diag.line,
+                    "column": diag.column,
+                    "message": diag.message,
+                }),
+            })
+        }
+        BridgeRequest::RunExpression {
+            document,
+            expression,
+        } => {
+            let (routines, lib_name) = if let Some(doc_ref) = document.as_deref() {
+                let path = resolve_offline_path(library.as_ref(), doc_ref, None)?;
+                let doc = open_doc(&path)?;
+                let stem = doc_stem(&path)?;
+                let compiled = doc
+                    .problems
+                    .first()
+                    .map(|p| {
+                        p.definitions
+                            .iter()
+                            .map(|d| compile(&d.routine))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .transpose()
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or_default();
+                (compiled, Some(stem))
+            } else {
+                (Vec::new(), None)
+            };
+            let exec = run(
+                &expression,
+                &routines,
+                lib_name.as_deref(),
+                &AtomicBool::new(false),
+                Limits::default(),
+            )
+            .map_err(|e| e.to_string())?;
+            let display: Vec<Vec<String>> = exec
+                .display
+                .into_iter()
+                .map(|row| row.into_iter().map(|v| v.to_string()).collect())
+                .collect();
+            Ok(json!({
+                "expression": expression,
+                "display": display,
+                "result": exec.result.map(|v| v.to_string()),
+            }))
+        }
+        BridgeRequest::SaveDocument { .. } => {
+            Err("Im Offline-Modus werden Änderungen bereits direkt gespeichert".into())
+        }
+    }
+}
+
+fn resolve_offline_path(
+    library: Option<&Library>,
+    raw: &str,
+    subfolder: Option<&str>,
+) -> Result<PathBuf, String> {
+    let candidate = Path::new(raw.trim());
+    let with_ext = if candidate.extension().is_none() {
+        candidate.with_extension("tns")
+    } else {
+        candidate.to_path_buf()
+    };
+    if with_ext.is_absolute() {
+        return Ok(with_ext);
+    }
+    let lib = library.ok_or_else(|| {
+        "Keine lokale Bibliothek konfiguriert – bitte absoluten Pfad angeben".to_owned()
+    })?;
+    let base = match subfolder.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sub) => lib
+            .directory(&lib.root().join(sub))
+            .map_err(|e| e.to_string())?,
+        None => lib.root().to_path_buf(),
+    };
+    if with_ext.components().count() == 1 {
+        let file_name = with_ext
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "Ungültiger Dateiname".to_owned())?;
+        ti_library::component(file_name).map_err(|e| e.to_string())?;
+        Ok(base.join(file_name))
+    } else {
+        Ok(base.join(with_ext))
+    }
+}
+
+fn open_doc(path: &Path) -> Result<Document, String> {
+    let bytes = ti_library::read(path).map_err(|e| e.to_string())?;
+    Document::open(bytes).map_err(|e| e.to_string())
+}
+
+fn doc_stem(path: &Path) -> Result<String, String> {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_owned)
+        .ok_or_else(|| "Ungültiger Dateiname".to_owned())
+}
+
+fn find_def(
+    doc: &Document,
+    problem: Option<usize>,
+    name: &str,
+) -> Result<(usize, usize), String> {
+    if let Some(p) = problem {
+        let p_idx = p.saturating_sub(1);
+        let prob = doc
+            .problems
+            .get(p_idx)
+            .ok_or_else(|| format!("Problem {p} existiert nicht"))?;
+        let d_idx = prob
+            .definitions
+            .iter()
+            .position(|d| name_key(&d.routine.name) == name_key(name))
+            .ok_or_else(|| format!("Definition '{name}' in Problem {p} nicht gefunden"))?;
+        return Ok((p_idx, d_idx));
+    }
+    for (p_idx, prob) in doc.problems.iter().enumerate() {
+        if let Some(d_idx) = prob
+            .definitions
+            .iter()
+            .position(|d| name_key(&d.routine.name) == name_key(name))
+        {
+            return Ok((p_idx, d_idx));
+        }
+    }
+    Err(format!("Definition '{name}' nicht gefunden"))
+}
+
+fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn offline_def_json(problem: usize, def: &ti_tns::Definition) -> Value {
+    let r = &def.routine;
+    json!({
+        "problem": problem,
+        "name": r.name,
+        "params": r.params,
+        "kind": match r.kind { Kind::Function => "function", Kind::Program => "program" },
+        "access": match r.access { Access::Local => "local", Access::Private => "private", Access::Public => "public" },
+        "signature": r.signature(),
+        "read_only": def.read_only,
+        "body": r.body,
+    })
+}
+
+fn offline_doc_json(path: &Path, doc: &Document) -> Value {
+    let problems: Vec<_> = doc
+        .problems
+        .iter()
+        .map(|prob| {
+            let defs: Vec<_> = prob
+                .definitions
+                .iter()
+                .map(|def| offline_def_json(prob.number, def))
+                .collect();
+            json!({
+                "number": prob.number,
+                "title": prob.title,
+                "read_only": prob.read_only,
+                "definitions": defs,
+            })
+        })
+        .collect();
+    json!({
+        "path": path.display().to_string(),
+        "read_only": doc.read_only(),
+        "problems": problems,
+    })
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "get_workspace_status",
+            "description": "Zeigt an, ob TI-ReSpire live läuft, welcher Bibliotheksordner aktiv ist und welche Dokumente geöffnet sind.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "list_library_files",
+            "description": "Listet Ordner und .tns-Dokumente in der lokalen TI-ReSpire-Bibliothek auf.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "subfolder": { "type": "string", "description": "Optionaler Unterordner relativ zur Bibliothek." }
+                }
+            }
+        },
+        {
+            "name": "open_document",
+            "description": "Öffnet eine lokale .tns-Datei live im TI-ReSpire-Editor und gibt ihre Probleme und Definitionen zurück.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Dateiname relativ zur Bibliothek oder absoluter Pfad zur .tns-Datei." }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "create_document",
+            "description": "Erstellt ein neues .tns-Dokument (optional direkt mit Funktionen/Programmen) und öffnet es live im Editor.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Name der Datei (z. B. 'physik' oder 'physik.tns')." },
+                    "subfolder": { "type": "string", "description": "Optionaler Unterordner in der Bibliothek." },
+                    "save": { "type": "boolean", "description": "Direkt als .tns auf Festplatte speichern (Standard: true)." },
+                    "definitions": {
+                        "type": "array",
+                        "description": "Optionale Liste anfänglicher Funktionen/Programme.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "params": { "type": "array", "items": { "type": "string" } },
+                                "kind": { "type": "string", "enum": ["function", "program"] },
+                                "access": { "type": "string", "enum": ["local", "private", "public"] },
+                                "body": { "type": "string" }
+                            },
+                            "required": ["name", "body"]
+                        }
+                    }
+                },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "read_document",
+            "description": "Liest alle Probleme und TI-Basic-Definitionen eines geöffneten oder angegebenen .tns-Dokuments.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "document": { "type": "string", "description": "Dokumentname oder -pfad (optional im Live-Modus: aktives Dokument)." }
+                }
+            }
+        },
+        {
+            "name": "get_definition",
+            "description": "Liest Quelltext und Metadaten einer einzelnen Funktion oder eines Programms.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "document": { "type": "string", "description": "Dokumentname oder -pfad (optional im Live-Modus)." },
+                    "problem": { "type": "integer", "minimum": 1, "description": "1-basierte Problemnummer (Standard: sucht in allen Problemen)." },
+                    "name": { "type": "string", "description": "Name der Funktion oder des Programms." }
+                },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "upsert_definition",
+            "description": "Legt eine TI-Basic-Funktion/ein Programm an oder ersetzt den Quelltext live im Editor (inkl. Undo-Unterstützung).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "document": { "type": "string", "description": "Dokumentname oder -pfad (optional im Live-Modus: aktives Dokument)." },
+                    "problem": { "type": "integer", "minimum": 1, "description": "1-basierte Problemnummer (Standard: 1)." },
+                    "name": { "type": "string", "description": "Name der bestehenden oder neuen Definition." },
+                    "new_name": { "type": "string", "description": "Optionaler neuer Name zum Umbenennen." },
+                    "kind": { "type": "string", "enum": ["function", "program"] },
+                    "access": { "type": "string", "enum": ["local", "private", "public"] },
+                    "params": { "type": "array", "items": { "type": "string" } },
+                    "body": { "type": "string", "description": "Vollständiger TI-Basic-Rumpf (ohne Define/Func/EndFunc)." },
+                    "save": { "type": "boolean", "description": "Im Live-Modus optional sofort auf Festplatte speichern (Standard: false, damit der Nutzer im Editor prüfen kann)." }
+                },
+                "required": ["name", "body"]
+            }
+        },
+        {
+            "name": "patch_definition",
+            "description": "Ändert gezielt einen eindeutigen Textabschnitt innerhalb einer bestehenden TI-Basic-Definition live im Editor.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "document": { "type": "string", "description": "Dokumentname oder -pfad (optional im Live-Modus)." },
+                    "problem": { "type": "integer", "minimum": 1 },
+                    "name": { "type": "string", "description": "Name der Definition." },
+                    "old_text": { "type": "string", "description": "Exakter vorhandener Textabschnitt (muss eindeutig vorkommen)." },
+                    "new_text": { "type": "string", "description": "Neuer Textabschnitt." },
+                    "save": { "type": "boolean", "description": "Optional direkt speichern." }
+                },
+                "required": ["name", "old_text", "new_text"]
+            }
+        },
+        {
+            "name": "check_syntax",
+            "description": "Prüft die TI-Basic-Syntax entweder eines freien Code-Snippets oder einer Definition im Dokument.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "document": { "type": "string" },
+                    "problem": { "type": "integer", "minimum": 1 },
+                    "name": { "type": "string" },
+                    "code": { "type": "string", "description": "Optionaler direkter TI-Basic-Rumpf zur Syntaxprüfung." },
+                    "kind": { "type": "string", "enum": ["function", "program"] }
+                }
+            }
+        },
+        {
+            "name": "run_expression",
+            "description": "Führt einen TI-Basic-Ausdruck lokal gegen die Funktionen des Dokuments aus und gibt Ausgaben sowie Ergebnis zurück.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "document": { "type": "string", "description": "Dokumentname oder -pfad (optional im Live-Modus)." },
+                    "expression": { "type": "string", "description": "Aufruf oder Ausdruck, z. B. 'mittel(2, 6)'." }
+                },
+                "required": ["expression"]
+            }
+        },
+        {
+            "name": "save_document",
+            "description": "Kompiliert und speichert das Dokument als .tns auf die Festplatte.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "document": { "type": "string", "description": "Dokumentname oder -pfad (optional im Live-Modus)." },
+                    "path": { "type": "string", "description": "Optionaler Zielpfad (z. B. für neue ungespeicherte Dokumente)." }
+                }
+            }
+        }
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::BufReader;
+    use std::net::TcpListener;
+    use std::thread;
+
+    use ti_library::BridgeInfo;
+    use ti_library::bridge::{BridgeEnvelope, read_bounded_line};
+
+    use super::*;
+
+    #[test]
+    fn mcp_initialize_tools_list_and_offline_crud_roundtrip() {
+        let home = tempfile::tempdir().unwrap();
+        let lib = tempfile::tempdir().unwrap();
+        let data = AppData::open(home.path().to_path_buf()).unwrap();
+        data.set_library(lib.path()).unwrap();
+
+        let init = handle_jsonrpc(
+            &data,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "ti-respire");
+        assert_eq!(
+            init["result"]["serverInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
+
+        // Notifications without id must not emit a response.
+        assert!(
+            handle_jsonrpc(
+                &data,
+                json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+            )
+            .is_none()
+        );
+
+        let listed = handle_jsonrpc(
+            &data,
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        )
+        .unwrap();
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 11);
+
+        let created = call_tool(
+            &data,
+            "create_document",
+            json!({
+                "name": "mathe",
+                "save": true,
+                "definitions": [{
+                    "name": "doppelt",
+                    "params": ["x"],
+                    "kind": "function",
+                    "access": "public",
+                    "body": "Return 2*x"
+                }]
+            }),
+        );
+        assert_eq!(created["isError"], false);
+        assert!(lib.path().join("mathe.tns").is_file());
+
+        let patched = call_tool(
+            &data,
+            "patch_definition",
+            json!({
+                "document": "mathe.tns",
+                "name": "doppelt",
+                "old_text": "2*x",
+                "new_text": "3*x"
+            }),
+        );
+        assert_eq!(patched["isError"], false);
+
+        let run_res = call_tool(
+            &data,
+            "run_expression",
+            json!({
+                "document": "mathe",
+                "expression": "doppelt(7)"
+            }),
+        );
+        assert_eq!(run_res["isError"], false);
+        let text = run_res["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["mode"], "offline");
+        assert_eq!(parsed["result"], "21");
+    }
+
+    #[test]
+    fn mcp_live_bridge_prefers_running_gui() {
+        let home = tempfile::tempdir().unwrap();
+        let data = AppData::open(home.path().to_path_buf()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        data.write_bridge(&BridgeInfo {
+            port,
+            token: "tok-live".into(),
+            pid: std::process::id(),
+        })
+        .unwrap();
+
+        let handle = thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let line = read_bounded_line(&mut reader).unwrap().unwrap();
+            let env: BridgeEnvelope = serde_json::from_str(&line).unwrap();
+            assert_eq!(env.token, "tok-live");
+            assert!(matches!(env.request, BridgeRequest::WorkspaceStatus));
+            let resp = BridgeResponse::ok(json!({ "open_documents": [] }));
+            let mut out = serde_json::to_vec(&resp).unwrap();
+            out.push(b'\n');
+            stream.write_all(&out).unwrap();
+        });
+
+        let res = call_tool(&data, "get_workspace_status", json!({}));
+        assert_eq!(res["isError"], false);
+        let payload: Value =
+            serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["mode"], "live");
+        handle.join().unwrap();
+    }
+}

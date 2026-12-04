@@ -70,6 +70,13 @@ pub struct Session {
     pub active_page: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeInfo {
+    pub port: u16,
+    pub token: String,
+    pub pid: u32,
+}
+
 #[derive(Debug)]
 pub struct Recovery {
     pub draft: Draft,
@@ -103,6 +110,42 @@ impl AppData {
         fs::create_dir_all(path.join("backups"))?;
         fs::create_dir_all(path.join("device-copies"))?;
         Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn bridge_path(&self) -> PathBuf {
+        self.path.join("live-bridge.json")
+    }
+
+    pub fn write_bridge(&self, info: &BridgeInfo) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(info)?;
+        let path = self.bridge_path();
+        atomic_write(&path, &bytes, None)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    pub fn read_bridge(&self) -> Result<Option<BridgeInfo>> {
+        match read(&self.bridge_path()) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.is_missing() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn remove_bridge_if_pid(&self, pid: u32) {
+        if let Ok(Some(info)) = self.read_bridge()
+            && info.pid == pid
+        {
+            let _ = fs::remove_file(self.bridge_path());
+        }
     }
 
     pub fn library(&self) -> Result<Option<PathBuf>> {

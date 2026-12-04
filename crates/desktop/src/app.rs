@@ -15,6 +15,7 @@ use crate::calculator::{self, CalcEntry, CalcValue, Calculator};
 use crate::editor::{Editor, Field, Mode, Template, stem};
 use crate::files::{FileAction, FileResult, Modal};
 use crate::listing::{DeviceEntry, Listing, LocalEntry};
+use crate::mcp_bridge::{self, BridgeEvent};
 use crate::{math, perf, updates};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +69,8 @@ pub enum EditorAction {
     PasteText(Option<String>),
     Field(Field, String),
     Line(usize),
+    GotoLine(usize),
+    ScrollCodeTo(f32),
     FocusField(Field),
     AddLine(usize),
     DeleteLine,
@@ -97,8 +100,16 @@ pub enum Message {
     Output(u64, String, Vec<CalcValue>, Option<String>, Option<Diagnostic>),
     Dismiss,
     FocusNext(bool),
-    ReleaseChecked(Option<String>),
+    ReleaseChecked(Option<updates::Release>),
+    OpenUpdateModal,
+    InstallUpdate,
+    UpdateDownloaded(Result<PathBuf, String>),
     OpenReleases,
+    BridgeEvent(BridgeEvent),
+    OpenMcpModal,
+    CopyMcpConfig,
+    UndoAiActivity,
+    DismissAiActivity,
     AutosaveTick,
     CloseRequested(iced::window::Id),
     PerfFrame(Instant),
@@ -110,8 +121,16 @@ pub struct Notice {
     pub error: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct AiActivity {
+    pub summary: String,
+    pub can_undo: bool,
+    pub editor_id: String,
+}
+
 pub const LIST_ID: &str = "library-list";
 pub const CODE_ID: &str = "code-editor";
+pub const CODE_SCROLL_ID: &str = "code-editor-scroll";
 
 pub struct App {
     pub page: Page,
@@ -140,7 +159,9 @@ pub struct App {
     pub calculator: Calculator,
     pub notice: Option<Notice>,
     pub modal: Option<Modal>,
-    pub new_release: Option<String>,
+    pub new_release: Option<updates::Release>,
+    pub bridge_active: bool,
+    pub ai_activity: Option<AiActivity>,
     pub perf: perf::Tracker,
     autosave_dirty_ids: HashSet<String>,
     autosave_scheduled: bool,
@@ -201,6 +222,8 @@ impl App {
             notice,
             modal: None,
             new_release: None,
+            bridge_active: false,
+            ai_activity: None,
             perf: perf::Tracker::default(),
             autosave_dirty_ids: HashSet::new(),
             autosave_scheduled: false,
@@ -250,6 +273,9 @@ impl App {
             }
             Message::CloseRequested(window_id) => {
                 self.save_all_sync();
+                if let Some(data) = &self.data {
+                    data.remove_bridge_if_pid(std::process::id());
+                }
                 iced::window::close(window_id)
             }
             Message::AutosaveTick => {
@@ -319,11 +345,12 @@ impl App {
             Message::Files(action) => self.file_action(action),
             Message::FileResult(result) => self.file_result(result),
             Message::FolderChanged(folder) => {
+                let mut tasks = Vec::new();
                 if self.folder.as_ref() == Some(&folder) {
-                    self.refresh_local()
-                } else {
-                    Task::none()
+                    tasks.push(self.refresh_local());
                 }
+                self.reload_clean_editors_in(&folder);
+                Task::batch(tasks)
             }
             Message::DevicesChanged => {
                 match ti_usb::devices() {
@@ -406,8 +433,101 @@ impl App {
                 self.new_release = release;
                 Task::none()
             }
+            Message::OpenUpdateModal => {
+                if let Some(release) = self.new_release.clone() {
+                    self.modal = Some(Modal::Update {
+                        release,
+                        busy: false,
+                        error: None,
+                    });
+                }
+                Task::none()
+            }
+            Message::InstallUpdate => {
+                let Some(Modal::Update {
+                    release,
+                    busy: false,
+                    ..
+                }) = self.modal.as_ref()
+                else {
+                    return Task::none();
+                };
+                let release = release.clone();
+                self.modal = Some(Modal::Update {
+                    release: release.clone(),
+                    busy: true,
+                    error: None,
+                });
+                Task::perform(
+                    blocking::unblock(move || {
+                        updates::download(&release).map_err(|error| error.to_string())
+                    }),
+                    Message::UpdateDownloaded,
+                )
+            }
+            Message::UpdateDownloaded(result) => {
+                let release = match self.modal.take() {
+                    Some(Modal::Update { release, .. }) => release,
+                    other => {
+                        self.modal = other;
+                        return Task::none();
+                    }
+                };
+                match result {
+                    Ok(package) => {
+                        self.save_all_sync();
+                        match updates::install_and_restart(&package) {
+                            Ok(()) => iced::exit(),
+                            Err(error) => {
+                                self.modal = Some(Modal::Update {
+                                    release,
+                                    busy: false,
+                                    error: Some(error.to_string()),
+                                });
+                                Task::none()
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.modal = Some(Modal::Update {
+                            release,
+                            busy: false,
+                            error: Some(error),
+                        });
+                        Task::none()
+                    }
+                }
+            }
             Message::OpenReleases => {
                 Task::future(blocking::unblock(updates::open_releases)).discard()
+            }
+            Message::BridgeEvent(BridgeEvent::Listening(active)) => {
+                self.bridge_active = active;
+                Task::none()
+            }
+            Message::BridgeEvent(BridgeEvent::Request(live)) => {
+                let request = live.request.clone();
+                let (response, task) = self.handle_live_request(request);
+                live.respond(response);
+                task
+            }
+            Message::OpenMcpModal => {
+                self.modal = Some(Modal::McpInfo { copied: false });
+                Task::none()
+            }
+            Message::CopyMcpConfig => {
+                if let Some(Modal::McpInfo { copied }) = &mut self.modal {
+                    *copied = true;
+                }
+                iced::clipboard::write(mcp_bridge::mcp_config_json())
+            }
+            Message::UndoAiActivity => {
+                self.ai_activity = None;
+                self.edit(EditorAction::Undo(false))
+            }
+            Message::DismissAiActivity => {
+                self.ai_activity = None;
+                Task::none()
             }
         }
     }
@@ -425,6 +545,9 @@ impl App {
             subscriptions.push(Subscription::run_with(folder.clone(), |folder| {
                 watch_folder(folder)
             }));
+        }
+        if let Some(data) = &self.data {
+            subscriptions.push(mcp_bridge::subscription(data).map(Message::BridgeEvent));
         }
         Subscription::batch(subscriptions)
     }
@@ -607,6 +730,21 @@ impl App {
                 task = iced::widget::operation::focus(format!("code-{line}-0"));
                 Ok(())
             }
+            EditorAction::GotoLine(line) => {
+                editor.goto(line, 0);
+                task = iced::widget::operation::focus(CODE_ID);
+                Ok(())
+            }
+            EditorAction::ScrollCodeTo(y) => {
+                task = iced::widget::operation::scroll_to(
+                    CODE_SCROLL_ID,
+                    iced::widget::scrollable::AbsoluteOffset {
+                        x: None,
+                        y: Some(y.max(0.0)),
+                    },
+                );
+                Ok(())
+            }
             EditorAction::FocusField(field) => {
                 editor.selected_line = field.line;
                 task = iced::widget::operation::focus(field.id());
@@ -658,7 +796,17 @@ impl App {
                     let field = math::diagnostic_field(&routine.body[line.clone()], column);
                     editor.goto(line_number, column);
                     task = if editor.mode == Mode::Source {
-                        iced::widget::operation::focus(CODE_ID)
+                        let y = (line_number as f32 * 22.0 - 44.0).max(0.0);
+                        Task::batch([
+                            iced::widget::operation::focus(CODE_ID),
+                            iced::widget::operation::scroll_to(
+                                CODE_SCROLL_ID,
+                                iced::widget::scrollable::AbsoluteOffset {
+                                    x: None,
+                                    y: Some(y),
+                                },
+                            ),
+                        ])
                     } else {
                         iced::widget::operation::focus(format!("code-{line_number}-{field}"))
                     };

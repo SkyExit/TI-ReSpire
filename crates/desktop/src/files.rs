@@ -54,6 +54,14 @@ pub enum Modal {
         folder: String,
         replace: bool,
     },
+    Update {
+        release: crate::updates::Release,
+        busy: bool,
+        error: Option<String>,
+    },
+    McpInfo {
+        copied: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -359,7 +367,7 @@ impl App {
                         | Modal::Move { name, .. }
                         | Modal::Transfer { name, .. },
                     ) => *name = value,
-                    None => {}
+                    Some(Modal::Update { .. } | Modal::McpInfo { .. }) | None => {}
                 }
                 Task::none()
             }
@@ -391,7 +399,9 @@ impl App {
             }
             FileAction::Confirm => self.confirm_modal(),
             FileAction::CloseModal => {
-                self.modal = None;
+                if !matches!(self.modal, Some(Modal::Update { busy: true, .. })) {
+                    self.modal = None;
+                }
                 Task::none()
             }
         }
@@ -797,6 +807,10 @@ impl App {
                 folder,
                 replace,
             } => return self.transfer(name, folder, *replace),
+            Modal::Update { .. } | Modal::McpInfo { .. } => {
+                self.modal = Some(modal);
+                return Task::none();
+            }
         };
         match result {
             Ok(_) => self.refresh_local(),
@@ -828,7 +842,7 @@ pub fn open_local(path: PathBuf) -> Result<Opened, String> {
     })
 }
 
-fn save_document(
+pub(crate) fn save_document(
     document: Document,
     path: PathBuf,
     expected: Expected,

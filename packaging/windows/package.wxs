@@ -2,7 +2,7 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="TI-ReSpire" Manufacturer="TI-ReSpire" Version="$(var.ProductVersion)"
            UpgradeCode="F0C95C3E-F899-4344-82DC-F514922589B9" Scope="perMachine" Language="1033">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of TI-ReSpire is already installed." />
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of TI-ReSpire is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="TiRespireIcon" SourceFile="$(var.SourceDir)\crates\desktop\assets\ti-respire.ico" />
     <Property Id="ARPPRODUCTICON" Value="TiRespireIcon" />

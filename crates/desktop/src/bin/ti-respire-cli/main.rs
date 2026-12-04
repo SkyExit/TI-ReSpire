@@ -1,3 +1,5 @@
+mod mcp;
+
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -12,6 +14,10 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
+        ["--version"] | ["-V"] | ["version"] => {
+            println!("{}", env!("CARGO_PKG_VERSION"));
+        }
+        ["mcp"] => mcp::run_stdio()?,
         ["check", file] => {
             let text = std::fs::read_to_string(file)?;
             compile(&parse_definition(&text)?)?;
@@ -148,14 +154,17 @@ fn main() -> Result<()> {
         }
         _ => {
             println!(
-                "TI-ReSpire\n\
+                "TI-ReSpire {}\n\
+                --version\n\
+                mcp\n\
                 check QUELLE\n\
                 build DOKUMENT.tns QUELLE [QUELLE …]\n\
                 inspect DOKUMENT.tns\n\
                 entry DOKUMENT.tns Document.xml\n\
                 run DOKUMENT.tns AUSDRUCK\n\
                 devices | device-info | device-list PFAD | device-stat PFAD\n\
-                pull GERÄTEPFAD DOKUMENT.tns | push DOKUMENT.tns GERÄTEPFAD"
+                pull GERÄTEPFAD DOKUMENT.tns | push DOKUMENT.tns GERÄTEPFAD",
+                env!("CARGO_PKG_VERSION")
             );
         }
     }

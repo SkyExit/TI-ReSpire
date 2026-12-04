@@ -20,7 +20,6 @@ jobs:
       CARGO_INCREMENTAL: 0
       DOTNET_CLI_TELEMETRY_OPTOUT: 1
       DOTNET_GENERATE_ASPNET_CERTIFICATE: false
-      RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -29,9 +28,10 @@ jobs:
       - run: rustup default stable
       - run: rustup target add ${{ matrix.target }}
       - run: cargo test --workspace --locked --target ${{ matrix.target }}
-      - run: cargo build --workspace --locked --release --target ${{ matrix.target }}
-      - run: dotnet tool install wix --version 5.0.2 --tool-path .wix
-      - run: ./packaging/windows/build.ps1 -Architecture ${{ matrix.arch }} -Wix (Resolve-Path .wix/wix.exe).Path
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+      - run: call build-windows.bat ${{ matrix.arch }}
+        shell: cmd
       - uses: actions/upload-artifact@v4
         with:
           name: windows-${{ matrix.arch }}
@@ -45,8 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --workspace --locked
-      - run: cargo build --workspace --locked --release
-      - run: bash packaging/linux/package.sh deb target/release .dist
+      - run: ./build-linux.sh
       - run: dpkg-deb --info .dist/*.deb
       - uses: actions/upload-artifact@v4
         with:
@@ -63,8 +62,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: dnf install --assumeyes cargo gcc rpm-build systemd-rpm-macros
       - run: cargo test --workspace --locked
-      - run: cargo build --workspace --locked --release
-      - run: bash packaging/linux/package.sh rpm target/release .dist
+      - run: ./build-linux.sh
       - run: rpm -qp .dist/*.rpm
       - uses: actions/upload-artifact@v4
         with:
@@ -85,14 +83,13 @@ jobs:
           pacman -Syu --noconfirm --needed rust pkgconf glibc libxkbcommon libxkbcommon-x11 libx11 libxcb wayland fontconfig xdg-desktop-portal xdg-utils curl systemd
           useradd --create-home builder
           mkdir -p /tmp/ti-respire
-          cp -a Cargo.toml Cargo.lock crates packaging LICENSE NOTICE.md /tmp/ti-respire/
+          cp -a build-linux.sh Cargo.toml Cargo.lock crates packaging LICENSE NOTICE.md /tmp/ti-respire/
           chown -R builder:builder /tmp/ti-respire
           cd /tmp/ti-respire
           runuser -u builder -- cargo test --workspace --locked
-          cd packaging/linux
-          runuser -u builder -- makepkg --noconfirm
+          runuser -u builder -- ./build-linux.sh
           mkdir -p "$GITHUB_WORKSPACE/.dist"
-          cp ./*.pkg.tar.zst "$GITHUB_WORKSPACE/.dist/"
+          cp .dist/*.pkg.tar.zst "$GITHUB_WORKSPACE/.dist/"
       - uses: actions/upload-artifact@v4
         with:
           name: arch-x86_64

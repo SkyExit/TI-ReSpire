@@ -137,7 +137,8 @@ pub fn draft_matches(data: &Node, xml: &str, stored: &Routine) -> bool {
                 .iter()
                 .map(|name| name_key(name))
                 .eq(stored.params.iter().map(|name| name_key(name)))
-            && routine.body.trim() == stored.body.trim()
+            && (routine.body.trim() == stored.body.trim()
+                || ti_basic::equivalent_body(&routine, stored))
     })
 }
 
@@ -235,7 +236,7 @@ fn stored_expression(routine: &Routine) -> Result<String> {
     ))
 }
 
-pub fn update_editor(edits: &mut Edits, data: &Node, routine: &Routine) -> Result<()> {
+pub fn update_editor(edits: &mut Edits, xml: &str, data: &Node, routine: &Routine) -> Result<()> {
     for (name, value) in [
         ("dirty", "0".into()),
         ("visibility", visibility(routine.access).into()),
@@ -244,7 +245,7 @@ pub fn update_editor(edits: &mut Edits, data: &Node, routine: &Routine) -> Resul
         ("laststoredexpr", stored_expression(routine)?),
         ("editor", editor_tree(routine)?),
     ] {
-        edits.field(data, name, &value)?;
+        edits.field(xml, data, name, &value)?;
     }
     Ok(())
 }

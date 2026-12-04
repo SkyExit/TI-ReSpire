@@ -388,6 +388,71 @@ impl Editor {
         Ok(())
     }
 
+    pub fn add_custom_routine(
+        &mut self,
+        problem: usize,
+        routine: Routine,
+    ) -> Result<usize, ti_tns::Error> {
+        if let Some(reason) = self.document.read_only() {
+            return Err(ti_tns::Error::ReadOnly(reason.into()));
+        }
+        while self.document.problems.len() <= problem {
+            let idx = self.document.add_problem()?;
+            self.expanded_problems.insert(idx);
+        }
+        let definition = self.document.problems[problem].add_definition(routine)?;
+        self.select(problem, definition);
+        self.changed();
+        Ok(definition)
+    }
+
+    pub fn set_body_live(&mut self, body: String) {
+        self.replace_body(body, true, false);
+    }
+
+    pub fn apply_metadata_live(
+        &mut self,
+        new_name: Option<String>,
+        kind: Option<Kind>,
+        access: Option<Access>,
+        params: Option<Vec<String>>,
+    ) {
+        let problem = self.problem;
+        let Some(routine) = self.selected_mut() else {
+            return;
+        };
+        let mut updated = false;
+        if let Some(name) = new_name
+            && routine.name != name
+        {
+            routine.name = name;
+            updated = true;
+        }
+        if let Some(kind) = kind
+            && routine.kind != kind
+        {
+            routine.kind = kind;
+            updated = true;
+        }
+        if let Some(access) = access
+            && (problem == 0 || access == Access::Local)
+            && routine.access != access
+        {
+            routine.access = access;
+            updated = true;
+        }
+        if let Some(params) = params {
+            if routine.params != params {
+                routine.params = params.clone();
+                updated = true;
+            }
+            self.params = params.join(", ");
+        }
+        if updated {
+            self.changed();
+        }
+    }
+
     fn replace_body(&mut self, body: String, update_source: bool, coalesce_typing: bool) {
         if !self.writable() {
             return;

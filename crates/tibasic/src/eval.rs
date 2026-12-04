@@ -122,6 +122,7 @@ impl Runtime<'_> {
                     "true" => Ok(Value::Boolean(true)),
                     "false" => Ok(Value::Boolean(false)),
                     "π" => approx(std::f64::consts::PI).map(Value::Number),
+                    "\u{f03f}" => approx(std::f64::consts::E).map(Value::Number),
                     _ => frame
                         .variables
                         .get(&key)
@@ -138,6 +139,7 @@ impl Runtime<'_> {
                     "-" => binary("*", Value::Number(integer(-1)), value),
                     "+" => Ok(value),
                     "!" => scalar(value).and_then(factorial).map(Value::Number),
+                    "^-1" => binary("^", value, Value::Number(integer(-1))),
                     _ => Err(format!("Unbekannter Operator {op}")),
                 }
             }
@@ -415,7 +417,8 @@ fn assign(frame: &mut Frame, name: &str, value: Value) -> Result<(), String> {
 fn builtin(name: &str, args: Vec<Value>) -> Result<Value, String> {
     match (name, args.as_slice()) {
         (
-            "sqrt" | "abs" | "int" | "sin" | "cos" | "tan" | "exp" | "ln" | "log",
+            "sqrt" | "abs" | "int" | "sin" | "cos" | "tan" | "sin\u{f005}" | "arcsin"
+            | "cos\u{f005}" | "arccos" | "tan\u{f005}" | "arctan" | "exp" | "ln" | "log",
             [Value::Number(n)],
         ) => {
             let number = match name {
@@ -425,6 +428,21 @@ fn builtin(name: &str, args: Vec<Value>) -> Result<Value, String> {
                 "sin" => approx(real(n)?.sin())?,
                 "cos" => approx(real(n)?.cos())?,
                 "tan" => approx(real(n)?.tan())?,
+                "sin\u{f005}" | "arcsin" => {
+                    let x = real(n)?;
+                    if !(-1.0..=1.0).contains(&x) {
+                        return Err("Argument außerhalb von [-1, 1]".into());
+                    }
+                    approx(x.asin())?
+                }
+                "cos\u{f005}" | "arccos" => {
+                    let x = real(n)?;
+                    if !(-1.0..=1.0).contains(&x) {
+                        return Err("Argument außerhalb von [-1, 1]".into());
+                    }
+                    approx(x.acos())?
+                }
+                "tan\u{f005}" | "arctan" => approx(real(n)?.atan())?,
                 "exp" => approx(real(n)?.exp())?,
                 "ln" => approx(real(n)?.ln())?,
                 "log" => approx(real(n)?.log10())?,
@@ -465,7 +483,8 @@ fn builtin(name: &str, args: Vec<Value>) -> Result<Value, String> {
                 .collect(),
         )),
         (
-            "sqrt" | "abs" | "int" | "sin" | "cos" | "tan" | "exp" | "ln" | "log" | "dim"
+            "sqrt" | "abs" | "int" | "sin" | "cos" | "tan" | "sin\u{f005}" | "arcsin"
+            | "cos\u{f005}" | "arccos" | "tan\u{f005}" | "arctan" | "exp" | "ln" | "log" | "dim"
             | "simult" | "sum" | "augment" | "transpose",
             _,
         ) => Err(format!("Argumente für {name} passen nicht")),

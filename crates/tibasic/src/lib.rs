@@ -145,6 +145,15 @@ pub fn compile(routine: &Routine) -> Result<CompiledRoutine, Diagnostic> {
     parser::compile(routine)
 }
 
+/// Returns true when both routines compile to structurally equivalent ASTs,
+/// ignoring formatting differences such as 2D-editor grouping parentheses.
+pub fn equivalent_body(a: &Routine, b: &Routine) -> bool {
+    let (Ok(ca), Ok(cb)) = (compile(a), compile(b)) else {
+        return false;
+    };
+    parser::equivalent_blocks(&ca.code, &cb.code)
+}
+
 /// Reads a full TI-Basic declaration. A colon and a line break are both TI
 /// statement separators. The body keeps its original spelling and comments.
 pub fn parse_definition(source: &str) -> Result<Routine, Diagnostic> {

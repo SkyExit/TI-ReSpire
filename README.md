@@ -34,4 +34,11 @@ cargo run --release --locked
 
 `ti-respire-cli` eignet sich für Prüfungen ohne Oberfläche. `inspect` listet gespeicherte Definitionen, `build` erzeugt eine TNS aus einer oder mehreren TI‑Basic-Definitionen, und `device-info`, `device-list`, `push` und `pull` prüfen den Datenaustausch. `push` reserviert einen neuen Namen und verifiziert den Inhalt durch Rücklesen. `TI_RESPIRE_HOME` kann die Einstellungen, Entwürfe und Sicherungen für einen Testlauf in ein separates lokales Verzeichnis legen.
 
-Die Paketrezepte liegen unter `packaging`. Den Arch-Paketbau startest du mit `makepkg` im Ordner `packaging/linux`. GitHub Actions baut und testet Windows x64 und ARM64 sowie Ubuntu, Fedora und Arch auf x86-64. Bei einem Push auf den Standardbranch lädt der Workflow die erfolgreichen Pakete in den Release-Entwurf der Cargo-Version hoch. Geräteabnahmen erfordern einen angeschlossenen CX II.
+## Release lokal bauen
+
+Beide Skripte im Projektordner kompilieren die Anwendung und die CLI im Release-Modus und legen das Installationspaket unter `.dist/` ab.
+
+- **Windows** per Doppelklick auf `build-windows.bat` oder per Aufruf in `cmd.exe`. Das Skript wählt x64 oder ARM64 automatisch. Mit `build-windows.bat x64` oder `build-windows.bat arm64` lässt sich das Ziel explizit wählen. Benötigt werden Rust mit dem passenden MSVC-Ziel und die MSVC Build Tools für diese Architektur. Falls WiX fehlt, installiert das Skript WiX 5.0.2 mit dem .NET SDK.
+- **Linux x86-64** mit `./build-linux.sh`. Das Skript erstellt auf Debian und Ubuntu ein `.deb`, auf Fedora ein `.rpm` und auf Arch und CachyOS ein `.pkg.tar.zst`. Mit `./build-linux.sh deb`, `rpm` oder `arch` lässt sich das Format explizit wählen. Benötigt werden Rust, ein nativer Linker und je nach Format `dpkg-deb` und `objdump`, `rpmbuild` und die systemd-RPM-Makros oder `makepkg` samt den Abhängigkeiten aus `packaging/linux/PKGBUILD`.
+
+GitHub Actions baut und testet dieselben Plattformen. Bei einem Push auf den Standardbranch lädt der Workflow die erfolgreichen Pakete in den Release-Entwurf der Cargo-Version hoch. Geräteabnahmen erfordern einen angeschlossenen CX II.

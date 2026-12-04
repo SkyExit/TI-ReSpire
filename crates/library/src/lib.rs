@@ -1,5 +1,6 @@
 //! Local folders, atomic file operations and draft recovery.
 
+pub mod bridge;
 mod recovery;
 
 use std::fs::{self, File, Metadata};
@@ -11,7 +12,7 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-pub use recovery::{AppData, Draft, DraftOrigin, DraftWriter, Recovery, Session};
+pub use recovery::{AppData, BridgeInfo, Draft, DraftOrigin, DraftWriter, Recovery, Session};
 
 pub const MAX_DOCUMENT: usize = 64 * 1024 * 1024;
 

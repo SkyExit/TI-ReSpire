@@ -87,12 +87,16 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Token>, Diagnostic> {
             }
             c if c.is_alphabetic() || c == '_' => {
                 while chars
-                    .next_if(|&(_, c)| c.is_alphanumeric() || matches!(c, '_' | '\\' | '.'))
+                    .next_if(|&(_, c)| {
+                        c.is_alphanumeric() || matches!(c, '_' | '\\' | '.' | '\u{f005}')
+                    })
                     .is_some()
                 {}
                 let end = chars.peek().map_or(source.len(), |&(offset, _)| offset);
                 Name(source[start..end].to_owned())
             }
+            '\u{f03e}' | '\u{f03f}' => Name(ch.to_string()),
+            '\u{f005}' => Symbol("^-1"),
             ':' if chars.next_if(|&(_, c)| c == '=').is_some() => Symbol(":="),
             ':' => Separator,
             '<' if chars.next_if(|&(_, c)| c == '=').is_some() => Symbol("<="),

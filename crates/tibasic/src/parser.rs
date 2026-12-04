@@ -311,6 +311,14 @@ impl<'a> Parser<'a> {
                 };
                 continue;
             }
+            if min <= 13 && self.at_symbol("^-1") {
+                self.bump();
+                left = Expr {
+                    span: left.span.start..self.end(),
+                    kind: Unary("^-1", Box::new(left)),
+                };
+                continue;
+            }
             let implicit = matches!(left.kind, Number(_) | Group(_))
                 && matches!(
                     self.current().kind,
@@ -690,4 +698,102 @@ pub(crate) fn layout(line: &str) -> Vec<Expr> {
         }
     }
     values
+}
+
+pub(crate) fn equivalent_blocks(a: &Block, b: &Block) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(left, right)| equivalent_statement(left, right))
+}
+
+fn equivalent_statement(a: &Statement, b: &Statement) -> bool {
+    use StatementKind::*;
+    match (&a.kind, &b.kind) {
+        (Local(a), Local(b)) => names_eq(a, b),
+        (Store(na, ea), Store(nb, eb)) => {
+            crate::name_key(na) == crate::name_key(nb) && equivalent_expr(ea, eb)
+        }
+        (Return(a), Return(b)) => match (a, b) {
+            (Some(a), Some(b)) => equivalent_expr(a, b),
+            (None, None) => true,
+            _ => false,
+        },
+        (Disp(a), Disp(b)) => exprs_eq(a, b),
+        (
+            If {
+                branches: ba,
+                otherwise: oa,
+            },
+            If {
+                branches: bb,
+                otherwise: ob,
+            },
+        ) => {
+            ba.len() == bb.len()
+                && ba.iter().zip(bb).all(|((ta, xa), (tb, xb))| {
+                    equivalent_expr(ta, tb) && equivalent_blocks(xa, xb)
+                })
+                && equivalent_blocks(oa, ob)
+        }
+        (For(na, fa, la, sa, ba), For(nb, fb, lb, sb, bb)) => {
+            crate::name_key(na) == crate::name_key(nb)
+                && equivalent_expr(fa, fb)
+                && equivalent_expr(la, lb)
+                && match (sa, sb) {
+                    (Some(a), Some(b)) => equivalent_expr(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+                && equivalent_blocks(ba, bb)
+        }
+        (While(ca, ba), While(cb, bb)) => equivalent_expr(ca, cb) && equivalent_blocks(ba, bb),
+        (Loop(ba), Loop(bb)) => equivalent_blocks(ba, bb),
+        (Exit, Exit) | (Cycle, Cycle) | (Stop, Stop) => true,
+        (Expression(a), Expression(b)) => equivalent_expr(a, b),
+        (Command(na, aa), Command(nb, ab)) => {
+            crate::name_key(na) == crate::name_key(nb) && exprs_eq(aa, ab)
+        }
+        _ => false,
+    }
+}
+
+fn names_eq(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| crate::name_key(x) == crate::name_key(y))
+}
+
+fn exprs_eq(a: &[Expr], b: &[Expr]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| equivalent_expr(x, y))
+}
+
+fn unwrap_group(mut expr: &Expr) -> &Expr {
+    while let ExprKind::Group(inner) = &expr.kind {
+        expr = inner;
+    }
+    expr
+}
+
+fn equivalent_expr(a: &Expr, b: &Expr) -> bool {
+    use ExprKind::*;
+    match (&unwrap_group(a).kind, &unwrap_group(b).kind) {
+        (Number(a), Number(b)) => a == b,
+        (Name(a), Name(b)) => crate::name_key(a) == crate::name_key(b),
+        (Text(a), Text(b)) => a == b,
+        (Hole, Hole) => true,
+        (Unary(oa, va), Unary(ob, vb)) => oa == ob && equivalent_expr(va, vb),
+        (Binary(oa, la, ra), Binary(ob, lb, rb)) => {
+            oa == ob && equivalent_expr(la, lb) && equivalent_expr(ra, rb)
+        }
+        (Apply(fa, aa), Apply(fb, ab)) | (Index(fa, aa), Index(fb, ab)) => {
+            equivalent_expr(fa, fb) && exprs_eq(aa, ab)
+        }
+        (List(a), List(b)) => exprs_eq(a, b),
+        (Matrix(a), Matrix(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(ra, rb)| exprs_eq(ra, rb))
+        }
+        _ => false,
+    }
 }

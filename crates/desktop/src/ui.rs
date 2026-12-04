@@ -217,21 +217,61 @@ fn rail(app: &App) -> Element<'_, Message> {
     let version = text(format!("v{}", updates::VERSION))
         .size(12)
         .color(RAIL_MUTED);
-    let mut footer = column![version].spacing(3);
+    let mut footer = column![version].spacing(4);
+    let mcp_dot = if app.bridge_active {
+        color!(0x9ed4b2)
+    } else {
+        color!(0x879a90)
+    };
+    footer = footer.push(
+        button(
+            row![
+                container(Space::new().width(6).height(6)).style(move |_| {
+                    container::background(mcp_dot).border(Border::default().rounded(3))
+                }),
+                text("MCP-Connector").size(12).color(RAIL_MUTED),
+            ]
+            .align_y(Alignment::Center)
+            .spacing(6),
+        )
+        .padding([2, 0])
+        .on_press(Message::OpenMcpModal)
+        .style(|_, status| button::Style {
+            text_color: if status == button::Status::Hovered {
+                RAIL_TEXT
+            } else {
+                RAIL_MUTED
+            },
+            ..Default::default()
+        }),
+    );
     if let Some(release) = &app.new_release {
         footer = footer.push(tooltip(
-            button(text("Neue Version verfügbar").font(SEMIBOLD).size(13))
-                .padding(0)
-                .on_press(Message::OpenReleases)
-                .style(|_, status| button::Style {
-                    text_color: if status == button::Status::Hovered {
-                        RAIL_TEXT
+            button(
+                text(format!("Update · {}", release.tag))
+                    .font(SEMIBOLD)
+                    .size(13),
+            )
+            .padding([3, 6])
+            .on_press(Message::OpenUpdateModal)
+            .style(|_, status| button::Style {
+                background: Some(
+                    if status == button::Status::Hovered {
+                        color!(0x304c41)
                     } else {
-                        color!(0x9ed4b2)
-                    },
-                    ..Default::default()
-                }),
-            container(text(release).size(13))
+                        color!(0x294138)
+                    }
+                    .into(),
+                ),
+                text_color: if status == button::Status::Hovered {
+                    RAIL_TEXT
+                } else {
+                    color!(0x9ed4b2)
+                },
+                border: Border::default().rounded(5),
+                ..Default::default()
+            }),
+            container(text(format!("Installieren: {}", release.asset_name)).size(13))
                 .padding(6)
                 .style(|_| container::background(PANEL)),
             tooltip::Position::Top,
@@ -887,6 +927,117 @@ fn empty(
 }
 
 fn dialog(modal: &Modal) -> Element<'_, Message> {
+    if let Modal::Update {
+        release,
+        busy,
+        error,
+    } = modal
+    {
+        let mut body = column![
+            text(format!("Update auf {} verfügbar", release.tag))
+                .font(SEMIBOLD)
+                .size(23),
+            text(format!(
+                "Paket: {} ({})",
+                release.asset_name,
+                crate::listing::format_size(release.size)
+            ))
+            .size(13)
+            .color(MUTED),
+        ]
+        .spacing(10);
+        if !release.notes.is_empty() {
+            body = body.push(
+                container(text(&release.notes).size(13).color(TEXT))
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(|_| container::Style {
+                        background: Some(FIELD.into()),
+                        border: Border::default().width(1).rounded(6).color(BORDER),
+                        ..Default::default()
+                    }),
+            );
+        }
+        if *busy {
+            body = body.push(
+                text("Update wird heruntergeladen … Danach wird es installiert und TI-ReSpire startet automatisch neu.")
+                    .size(13)
+                    .color(GREEN),
+            );
+        }
+        if let Some(err) = error {
+            body = body.push(text(err).size(13).color(DANGER));
+        }
+        body = body.push(
+            row![
+                action("Auf GitHub öffnen", Message::OpenReleases, false),
+                Space::new().width(Length::Fill),
+                action_if(
+                    "Später",
+                    (!*busy).then_some(Message::Files(File::CloseModal)),
+                    false
+                ),
+                action_if(
+                    if *busy {
+                        "Lädt herunter …"
+                    } else {
+                        "Herunterladen & installieren"
+                    },
+                    (!*busy).then_some(Message::InstallUpdate),
+                    true
+                ),
+            ]
+            .spacing(8)
+            .padding([8, 0]),
+        );
+        let dialog = panel(body.padding(21), PANEL, 12).width(470);
+        return container(dialog)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(|_| container::background(RAIL.scale_alpha(0.46)))
+            .into();
+    }
+    if let Modal::McpInfo { copied } = modal {
+        let config = crate::mcp_bridge::mcp_config_json();
+        let status_label = "Aktiv (Live-Vorschau im Editor und Dateisystem)";
+        let body = column![
+            text("Lokaler MCP-Connector").font(SEMIBOLD).size(23),
+            text(status_label).size(13).color(GREEN),
+            text("Trage diese Konfiguration in Claude Desktop, Gemini CLI / Antigravity oder ChatGPT Desktop ein. Alle Änderungen erscheinen sofort live im Editor.")
+                .size(13)
+                .color(MUTED),
+            container(text(config).font(CODE).size(12).color(TEXT))
+                .padding(10)
+                .width(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(FIELD.into()),
+                    border: Border::default().width(1).rounded(6).color(BORDER),
+                    ..Default::default()
+                }),
+            row![
+                Space::new().width(Length::Fill),
+                action("Schließen", Message::Files(File::CloseModal), false),
+                action(
+                    if *copied {
+                        "Kopiert!"
+                    } else {
+                        "Konfiguration kopieren"
+                    },
+                    Message::CopyMcpConfig,
+                    true
+                ),
+            ]
+            .spacing(8)
+            .padding([8, 0]),
+        ]
+        .spacing(10);
+        let dialog = panel(body.padding(21), PANEL, 12).width(540);
+        return container(dialog)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(|_| container::background(RAIL.scale_alpha(0.46)))
+            .into();
+    }
     let (heading, label, name, submit) = match modal {
         Modal::Folder { name } | Modal::DeviceFolder { name } => {
             ("Ordner anlegen", "Ordnername", name, "Anlegen")
@@ -909,6 +1060,7 @@ fn dialog(modal: &Modal) -> Element<'_, Message> {
             name,
             "Übertragen",
         ),
+        Modal::Update { .. } | Modal::McpInfo { .. } => unreachable!(),
     };
     let mut fields = column![
         text(heading).font(SEMIBOLD).size(25),

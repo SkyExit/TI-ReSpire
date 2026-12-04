@@ -239,7 +239,7 @@ impl Problem {
                     program::encode(routine, Some(stored))?,
                 );
                 for editor in program::editor(&source.root, &source.xml, &stored.routine.name)? {
-                    program::update_editor(&mut edits, editor, routine)?;
+                    program::update_editor(&mut edits, &source.xml, editor, routine)?;
                 }
             } else {
                 new_symbols.push_str(&program::encode(routine, None)?);

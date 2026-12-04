@@ -8,6 +8,7 @@ mod files;
 mod icon;
 mod listing;
 mod math;
+mod mcp_bridge;
 mod perf;
 mod ui;
 mod ui_calculator;
@@ -15,6 +16,13 @@ mod ui_editor;
 mod updates;
 
 fn main() -> iced::Result {
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("--version" | "-V")
+    ) {
+        println!("{}", updates::VERSION);
+        return Ok(());
+    }
     iced::application(app::App::boot, app::App::update, ui::view)
         .title("TI-ReSpire")
         .theme(ui::theme)

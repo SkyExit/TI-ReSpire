@@ -1,4 +1,5 @@
 *.sh text eol=lf
+*.bat text eol=crlf
 PKGBUILD text eol=lf
 *.spec text eol=lf
 *.rules text eol=lf

@@ -146,3 +146,17 @@ fn loop_can_be_stopped_and_limited() {
         );
     });
 }
+
+#[test]
+fn handles_ti_pua_euler_and_inverse_trig_and_structural_equivalence() {
+    let a = parse_definition("Define LibPub f()=Func\nReturn p/p0+sin\u{f005}(1)+\u{f03f}^0\nEndFunc").unwrap();
+    let b = parse_definition("Define LibPub f()=Func\nReturn ((p)/(p0))+sin\u{f005}(1)+(\u{f03f}^(0))\nEndFunc").unwrap();
+    assert!(ti_basic::equivalent_body(&a, &b));
+
+    let c = parse_definition("Define LibPub f()=Func\nReturn a/(b*c)\nEndFunc").unwrap();
+    let d = parse_definition("Define LibPub f()=Func\nReturn a/b*c\nEndFunc").unwrap();
+    assert!(!ti_basic::equivalent_body(&c, &d));
+
+    let val = evaluate("\u{f03f}^0 + sin\u{f005}(0)").unwrap();
+    assert_eq!(val.to_string(), "1");
+}

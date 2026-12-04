@@ -1,14 +1,20 @@
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
+use iced::advanced::text::{Paragraph as _, Renderer as _, Text as AdvText};
+use iced::advanced::widget::{Operation, Tree, Widget, tree};
+use iced::advanced::{Clipboard, Layout, Renderer as _, Shell, layout, mouse, overlay, renderer};
 use iced::widget::{
     Column, Space, button, column, container, keyed_column, pane_grid, row, scrollable, text,
     text_editor,
 };
-use iced::{Alignment, Border, Element, Length, color};
+use iced::{
+    Alignment, Border, Color, Element, Event, Length, Pixels, Point, Rectangle, Renderer, Size,
+    Theme, Vector, alignment, color,
+};
 use ti_basic::{Access, Kind};
 use ti_library::DraftOrigin;
 
-use crate::app::{App, CODE_ID, EditorAction as Edit, EditorPane, Message};
+use crate::app::{App, CODE_ID, CODE_SCROLL_ID, EditorAction as Edit, EditorPane, Message};
 use crate::editor::{Editor, LINES_PER_PAGE, Mode, Template};
 use crate::files::FileAction as File;
 use crate::icon::{self, Icon};
@@ -17,6 +23,13 @@ use crate::ui::{
     BORDER, CODE, DANGER, FIELD, FOCUS, GREEN, MUTED, PANEL, SEMIBOLD, TEXT, TINT, Tone, action,
     action_if, button_style, content, divider, heading, input, panel,
 };
+
+const CODE_FONT_SIZE: f32 = 15.0;
+const CODE_LINE_HEIGHT: f32 = 22.0;
+const CODE_PAD_TOP: f32 = 11.0;
+const CODE_PAD_BOTTOM: f32 = 11.0;
+const CODE_PAD_LEFT: f32 = 10.0;
+const CODE_PAD_RIGHT: f32 = 12.0;
 
 pub fn document(app: &App) -> Element<'_, Message> {
     let Some(editor) = app.editor() else {
@@ -39,6 +52,46 @@ pub fn document(app: &App) -> Element<'_, Message> {
     let can_save = !app.file_busy
         && editor.document.read_only().is_none()
         && (!is_device || !app.usb_busy);
+    let ai_banner = app
+        .ai_activity
+        .as_ref()
+        .filter(|activity| activity.editor_id == editor.id)
+        .map(|activity| {
+            container(
+                row![
+                    icon::draw(Icon::Check, 14.0, GREEN),
+                    text(&activity.summary)
+                        .font(SEMIBOLD)
+                        .size(13)
+                        .color(GREEN)
+                        .width(Length::Fill),
+                    action_if(
+                        "Rückgängig",
+                        (activity.can_undo && editor.writable() && !app.file_busy)
+                            .then_some(Message::UndoAiActivity),
+                        false
+                    ),
+                    action_if(
+                        "Speichern",
+                        (editor.dirty && can_save).then_some(Message::Files(File::Save(false))),
+                        true
+                    ),
+                    crate::ui::quiet_action("OK", Message::DismissAiActivity),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(TINT.into()),
+                border: Border::default()
+                    .width(1)
+                    .rounded(6)
+                    .color(color!(0xbdd0c2)),
+                ..Default::default()
+            })
+        });
     let tools = row![
         action_if(
             "Syntax prüfen",
@@ -94,12 +147,15 @@ pub fn document(app: &App) -> Element<'_, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .clip(true);
-    content(column![
-        row![heading(title, editor.origin_label()), tools]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        dimensions,
-    ])
+    content(
+        column![
+            row![heading(title, editor.origin_label()), tools]
+                .spacing(10)
+                .align_y(Alignment::Center),
+        ]
+        .extend(ai_banner.map(Element::from))
+        .push(dimensions),
+    )
 }
 
 fn tree(editor: &Editor) -> Element<'_, Message> {
@@ -432,26 +488,7 @@ fn code<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
     let text_area = if editor.mode == Mode::Inline {
         inline(editor, &routine.body, can_edit)
     } else {
-        text_editor(&editor.source)
-            .id(CODE_ID)
-            .placeholder("TI-Basic")
-            .font(CODE)
-            .size(15)
-            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-            .padding(11)
-            .height(Length::Fill)
-            .on_action(|action| Message::Editor(Edit::Source(action)))
-            .style(|_, status| text_editor::Style {
-                background: FIELD.into(),
-                border: Border::default().rounded(6).width(1).color(match status {
-                    text_editor::Status::Focused { .. } => FOCUS,
-                    _ => BORDER,
-                }),
-                placeholder: MUTED,
-                value: TEXT,
-                selection: color!(0xbdd7c8),
-            })
-            .into()
+        source_with_gutter(editor, &routine.body)
     };
 
     let compile_status = if editor.dirty {
@@ -646,18 +683,20 @@ fn inline_line(
     let number = button(
         text((index + 1).to_string())
             .font(CODE)
-            .size(12)
+            .size(13)
+            .width(Length::Fill)
+            .align_x(alignment::Horizontal::Right)
             .color(if selected { GREEN } else { MUTED }),
     )
-    .padding([3, 5])
-    .width(38)
+    .padding([3, 6])
+    .width(42)
     .on_press(Message::Editor(Edit::Line(index)))
     .style(|_, status| button_style(Tone::Quiet, status));
     let formula = math::line(parts, line, offset, index, editable, selected, highlight);
     let row = row![number, formula]
         .align_y(Alignment::Center)
-        .spacing(5)
-        .padding([2, 4]);
+        .spacing(6)
+        .padding([3, 4]);
     container(row)
         .width(Length::Fill)
         .style(move |_| {
@@ -668,4 +707,414 @@ fn inline_line(
             })
         })
         .into()
+}
+
+fn source_with_gutter<'a>(editor: &'a Editor, source: &'a str) -> Element<'a, Message> {
+    let line_count = source.split('\n').count().max(1);
+    let digits = line_count.to_string().len().max(3);
+    let gutter_width = (digits as f32 * 8.6 + 18.0).round();
+    let doc_hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(&editor.id);
+    let doc_key = (doc_hash, editor.problem, editor.definition, editor.revision);
+    let cursor_line = editor.source.cursor().position.line;
+    let error_line = editor
+        .diagnostic
+        .as_ref()
+        .and_then(|d| d.line.checked_sub(1));
+
+    let editor_widget = text_editor(&editor.source)
+        .id(CODE_ID)
+        .placeholder("TI-Basic")
+        .font(CODE)
+        .size(CODE_FONT_SIZE)
+        .line_height(text::LineHeight::Absolute(Pixels(CODE_LINE_HEIGHT)))
+        .wrapping(text::Wrapping::WordOrGlyph)
+        .padding(iced::Padding {
+            top: CODE_PAD_TOP,
+            right: CODE_PAD_RIGHT,
+            bottom: CODE_PAD_BOTTOM,
+            left: CODE_PAD_LEFT,
+        })
+        .height(Length::Shrink)
+        .min_height(360.0)
+        .on_action(|action| Message::Editor(Edit::Source(action)))
+        .style(|_, _| text_editor::Style {
+            background: Color::TRANSPARENT.into(),
+            border: Border::default(),
+            placeholder: MUTED,
+            value: TEXT,
+            selection: color!(0xbdd7c8),
+        });
+
+    let code_with_gutter = Element::new(CodeWithGutter {
+        child: editor_widget.into(),
+        source,
+        doc_key,
+        cursor_line,
+        error_line,
+        line_count,
+        gutter_width,
+    });
+
+    let scroller = scrollable(code_with_gutter)
+        .id(CODE_SCROLL_ID)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    container(scroller)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .style(|_| container::Style {
+            background: Some(FIELD.into()),
+            border: Border::default().rounded(6).width(1).color(BORDER),
+            ..Default::default()
+        })
+        .into()
+}
+
+struct CodeWithGutter<'a> {
+    child: Element<'a, Message>,
+    source: &'a str,
+    doc_key: (u64, usize, usize, u64),
+    cursor_line: usize,
+    error_line: Option<usize>,
+    line_count: usize,
+    gutter_width: f32,
+}
+
+#[derive(Default)]
+struct GutterState {
+    cache_key: Option<((u64, usize, usize, u64), u32)>,
+    line_y: Vec<f32>,
+    last_cursor_line: usize,
+}
+
+impl GutterState {
+    fn ensure_lines(
+        &mut self,
+        source: &str,
+        doc_key: (u64, usize, usize, u64),
+        text_area_width: f32,
+    ) {
+        let width_key = text_area_width.round().max(1.0) as u32;
+        if self.cache_key == Some((doc_key, width_key)) {
+            return;
+        }
+        self.cache_key = Some((doc_key, width_key));
+        self.line_y.clear();
+        let mut y = 0.0f32;
+        for line in source.split('\n') {
+            self.line_y.push(y);
+            let height = if line.is_empty() {
+                CODE_LINE_HEIGHT
+            } else {
+                let p = <Renderer as iced::advanced::text::Renderer>::Paragraph::with_text(
+                    AdvText {
+                        content: line,
+                        bounds: Size::new(text_area_width, f32::INFINITY),
+                        size: Pixels(CODE_FONT_SIZE),
+                        line_height: text::LineHeight::Absolute(Pixels(CODE_LINE_HEIGHT)),
+                        font: CODE,
+                        align_x: text::Alignment::Default,
+                        align_y: alignment::Vertical::Top,
+                        shaping: text::Shaping::Advanced,
+                        wrapping: text::Wrapping::WordOrGlyph,
+                    },
+                );
+                let visual_lines = (p.min_bounds().height / CODE_LINE_HEIGHT)
+                    .round()
+                    .max(1.0);
+                visual_lines * CODE_LINE_HEIGHT
+            };
+            y += height;
+        }
+    }
+}
+
+impl Widget<Message, Theme, Renderer> for CodeWithGutter<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<GutterState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(GutterState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.child)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.child));
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Shrink)
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.child.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let total_width = limits.max().width;
+        let editor_width = (total_width - self.gutter_width).max(40.0);
+        let child_limits = layout::Limits::new(
+            Size::new(editor_width, limits.min().height),
+            Size::new(editor_width, limits.max().height),
+        );
+        let child_node =
+            self.child
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &child_limits);
+        let text_area_width = (child_node.size().width - CODE_PAD_LEFT - CODE_PAD_RIGHT).max(20.0);
+        let state = tree.state.downcast_mut::<GutterState>();
+        state.ensure_lines(self.source, self.doc_key, text_area_width);
+        let height = child_node.size().height;
+        layout::Node::with_children(
+            Size::new(total_width, height),
+            vec![child_node.move_to(Point::new(self.gutter_width, 0.0))],
+        )
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if let Some(child_layout) = layout.children().next() {
+            self.child
+                .as_widget_mut()
+                .operate(&mut tree.children[0], child_layout, renderer, operation);
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let state = tree.state.downcast_mut::<GutterState>();
+        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event
+            && let Some(pos) = cursor.position_over(Rectangle {
+                x: bounds.x,
+                y: bounds.y,
+                width: self.gutter_width,
+                height: bounds.height,
+            })
+        {
+            let rel_y = (pos.y - bounds.y - CODE_PAD_TOP).max(0.0);
+            let line = state
+                .line_y
+                .partition_point(|&top| top <= rel_y)
+                .saturating_sub(1)
+                .min(self.line_count.saturating_sub(1));
+            shell.publish(Message::Editor(Edit::GotoLine(line)));
+            shell.capture_event();
+            return;
+        }
+        if let Some(child_layout) = layout.children().next() {
+            self.child.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+        if self.cursor_line != state.last_cursor_line {
+            state.last_cursor_line = self.cursor_line;
+            if let Some(&line_top) = state.line_y.get(self.cursor_line) {
+                let abs_top = bounds.y + CODE_PAD_TOP + line_top;
+                let abs_bottom = abs_top + CODE_LINE_HEIGHT;
+                if abs_top < viewport.y {
+                    let target = (CODE_PAD_TOP + line_top - CODE_LINE_HEIGHT * 0.5).max(0.0);
+                    shell.publish(Message::Editor(Edit::ScrollCodeTo(target)));
+                } else if abs_bottom > viewport.y + viewport.height {
+                    let target = (CODE_PAD_TOP + line_top + CODE_LINE_HEIGHT + CODE_PAD_BOTTOM
+                        - viewport.height)
+                        .max(0.0);
+                    shell.publish(Message::Editor(Edit::ScrollCodeTo(target)));
+                }
+            }
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        let bounds = layout.bounds();
+        if cursor.is_over(Rectangle {
+            x: bounds.x,
+            y: bounds.y,
+            width: self.gutter_width,
+            height: bounds.height,
+        }) {
+            return mouse::Interaction::Pointer;
+        }
+        if let Some(child_layout) = layout.children().next() {
+            return self.child.as_widget().mouse_interaction(
+                &tree.children[0],
+                child_layout,
+                cursor,
+                viewport,
+                renderer,
+            );
+        }
+        mouse::Interaction::default()
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let state = tree.state.downcast_ref::<GutterState>();
+        let gutter_bg = color!(0xf2f0e8);
+        let gutter_top = viewport.y.min(bounds.y);
+        let gutter_bottom = (viewport.y + viewport.height).max(bounds.y + bounds.height);
+        let gutter_rect = Rectangle {
+            x: bounds.x,
+            y: gutter_top,
+            width: self.gutter_width,
+            height: (gutter_bottom - gutter_top).max(0.0),
+        };
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: gutter_rect,
+                ..Default::default()
+            },
+            gutter_bg,
+        );
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: Rectangle {
+                    x: bounds.x + self.gutter_width - 1.0,
+                    y: gutter_rect.y,
+                    width: 1.0,
+                    height: gutter_rect.height,
+                },
+                ..Default::default()
+            },
+            BORDER,
+        );
+
+        let visible_top = (viewport.y - bounds.y - CODE_PAD_TOP - CODE_LINE_HEIGHT).max(0.0);
+        let visible_bottom = (viewport.y + viewport.height - bounds.y - CODE_PAD_TOP).max(0.0);
+        let first_line = state
+            .line_y
+            .partition_point(|&top| top < visible_top)
+            .saturating_sub(1);
+        for (line_idx, &line_top) in state.line_y.iter().enumerate().skip(first_line) {
+            if line_top > visible_bottom {
+                break;
+            }
+            let y = bounds.y + CODE_PAD_TOP + line_top;
+            let is_cursor = line_idx == self.cursor_line;
+            let is_error = self.error_line == Some(line_idx);
+            if is_error || is_cursor {
+                let row_h = state
+                    .line_y
+                    .get(line_idx + 1)
+                    .map_or(CODE_LINE_HEIGHT, |&next| (next - line_top).max(CODE_LINE_HEIGHT));
+                let highlight = if is_error {
+                    DANGER.scale_alpha(0.14)
+                } else {
+                    TINT.scale_alpha(0.7)
+                };
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: bounds.x,
+                            y,
+                            width: self.gutter_width - 1.0,
+                            height: row_h,
+                        },
+                        ..Default::default()
+                    },
+                    highlight,
+                );
+            }
+            let label = (line_idx + 1).to_string();
+            let p = <Renderer as iced::advanced::text::Renderer>::Paragraph::with_text(AdvText {
+                content: label.as_str(),
+                bounds: Size::new(self.gutter_width - 12.0, CODE_LINE_HEIGHT),
+                size: Pixels(13.0),
+                line_height: text::LineHeight::Absolute(Pixels(CODE_LINE_HEIGHT)),
+                font: CODE,
+                align_x: text::Alignment::Default,
+                align_y: alignment::Vertical::Top,
+                shaping: text::Shaping::Basic,
+                wrapping: text::Wrapping::None,
+            });
+            let min = p.min_bounds();
+            let x = (bounds.x + self.gutter_width - 10.0 - min.width).max(bounds.x + 2.0);
+            let num_color = if is_error {
+                DANGER
+            } else if is_cursor {
+                GREEN
+            } else {
+                MUTED
+            };
+            renderer.fill_paragraph(&p, Point::new(x, y), num_color, *viewport);
+        }
+
+        if let Some(child_layout) = layout.children().next() {
+            self.child.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                child_layout,
+                cursor,
+                viewport,
+            );
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        let child_layout = layout.children().next()?;
+        self.child.as_widget_mut().overlay(
+            &mut tree.children[0],
+            child_layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
 }
