@@ -28,10 +28,22 @@ impl Default for Limits {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum OutputEvent {
+    Request {
+        prompt: String,
+        variable: String,
+        input: String,
+        value: Value,
+    },
+    Disp(Vec<Value>),
+}
+
 #[derive(Debug, Default)]
 pub struct Execution {
     pub result: Option<Value>,
     pub display: Vec<Vec<Value>>,
+    pub events: Vec<OutputEvent>,
 }
 
 #[derive(Default)]
@@ -52,10 +64,13 @@ enum Flow {
 struct Runtime<'a> {
     routines: HashMap<String, &'a CompiledRoutine>,
     library: Option<&'a str>,
+    inputs: &'a [String],
+    input_cursor: usize,
     cancel: &'a AtomicBool,
     limits: Limits,
     depth: usize,
     display: Vec<Vec<Value>>,
+    events: Vec<OutputEvent>,
 }
 
 pub fn evaluate(source: &str) -> Result<Value, Diagnostic> {
@@ -72,6 +87,17 @@ pub fn run(
     cancel: &AtomicBool,
     limits: Limits,
 ) -> Result<Execution, Diagnostic> {
+    run_with_inputs(source, routines, library, &[], cancel, limits)
+}
+
+pub fn run_with_inputs(
+    source: &str,
+    routines: &[CompiledRoutine],
+    library: Option<&str>,
+    inputs: &[String],
+    cancel: &AtomicBool,
+    limits: Limits,
+) -> Result<Execution, Diagnostic> {
     let expression = parse_expression(source)?;
     let mut runtime = Runtime {
         routines: routines
@@ -79,15 +105,19 @@ pub fn run(
             .map(|routine| (name_key(&routine.routine.name), routine))
             .collect(),
         library,
+        inputs,
+        input_cursor: 0,
         cancel,
         limits,
         depth: 0,
         display: Vec::new(),
+        events: Vec::new(),
     };
     let value = runtime.expr(source, &expression, &mut Frame::default())?;
     Ok(Execution {
         result: (value != Value::Empty).then_some(value),
         display: runtime.display,
+        events: runtime.events,
     })
 }
 
@@ -318,7 +348,7 @@ impl Runtime<'_> {
                 ));
             }
             Disp(args) => {
-                if self.display.len() >= 128 {
+                if self.display.len() >= 128 || self.events.len() >= 256 {
                     return Err(error("Maximale Anzahl an Ausgaben erreicht".into()));
                 }
                 let values = self.args(source, args, frame)?;
@@ -330,7 +360,8 @@ impl Runtime<'_> {
                 {
                     return Err(error("Eine Ausgabezeile ist zu groß".into()));
                 }
-                self.display.push(values);
+                self.display.push(values.clone());
+                self.events.push(OutputEvent::Disp(values));
             }
             If {
                 branches,
@@ -393,6 +424,75 @@ impl Runtime<'_> {
             Exit => return Ok(Flow::Exit),
             Cycle => return Ok(Flow::Cycle),
             Stop => return Ok(Flow::Stop),
+            Command(name, args) if name.eq_ignore_ascii_case("Request") => {
+                if frame.function {
+                    return Err(error("Request ist nur in Programmen (Prgm) erlaubt".into()));
+                }
+                if !(2..=3).contains(&args.len()) {
+                    return Err(error(
+                        "Request erwartet Eingabetext und Variablenname".into(),
+                    ));
+                }
+                let prompt = match self.expr(source, &args[0], frame)? {
+                    Value::Text(prompt) => prompt,
+                    _ => {
+                        return Err(error(
+                            "Request erwartet eine Zeichenkette als Eingabeaufforderung".into(),
+                        ));
+                    }
+                };
+                let ExprKind::Name(var_name) = &args[1].kind else {
+                    return Err(error(
+                        "Request erwartet einen Variablennamen als zweites Argument".into(),
+                    ));
+                };
+                if let Some(flag_expr) = args.get(2) {
+                    let flag = self.expr(source, flag_expr, frame)?;
+                    truth(flag).map_err(error)?;
+                }
+                let Some(raw_input) = self.inputs.get(self.input_cursor) else {
+                    let diag = Diagnostic::at(source, statement.span.clone(), "");
+                    return Err(Diagnostic::at(
+                        source,
+                        statement.span.clone(),
+                        format!(
+                            "Fehlende Eingabe für Request \"{prompt}\" (Zeile {})",
+                            diag.line
+                        ),
+                    ));
+                };
+                self.input_cursor += 1;
+
+                let parsed = parse_expression(raw_input).map_err(|diag| {
+                    error(format!(
+                        "Ungültige Eingabe '{raw_input}' für Request \"{prompt}\": {}",
+                        diag.message
+                    ))
+                })?;
+                let value = self
+                    .expr(raw_input, &parsed, &mut Frame::default())
+                    .map_err(|diag| {
+                        error(format!(
+                            "Ungültige Eingabe '{raw_input}' für Request \"{prompt}\": {}",
+                            diag.message
+                        ))
+                    })?;
+                if value == Value::Empty {
+                    return Err(error(format!(
+                        "Ungültige Eingabe '{raw_input}' für Request \"{prompt}\""
+                    )));
+                }
+                assign(frame, var_name, value.clone()).map_err(error)?;
+                if self.events.len() >= 256 {
+                    return Err(error("Maximale Anzahl an Ausgaben erreicht".into()));
+                }
+                self.events.push(OutputEvent::Request {
+                    prompt,
+                    variable: var_name.clone(),
+                    input: raw_input.clone(),
+                    value,
+                });
+            }
             Command(name, _) => {
                 return Err(error(format!(
                     "{name} ist in der lokalen Vorschau nicht verfügbar"

@@ -1040,6 +1040,50 @@ fn shortcuts(
 }
 
 #[cfg(test)]
+impl App {
+    pub(crate) fn test_app(library_root: &Path) -> Self {
+        let library = Library::open(library_root).unwrap();
+        let folder = library.root().to_path_buf();
+        Self {
+            page: Page::Local,
+            data: None,
+            drafts: None,
+            library: Some(library),
+            folder: Some(folder),
+            local_files: Listing::default(),
+            local_scanning: false,
+            local_refresh_pending: false,
+            devices: Vec::new(),
+            selected_device: None,
+            device_info: None,
+            device_folder: DevicePath::root(),
+            device_files: Listing::default(),
+            transferred: HashMap::new(),
+            usb_busy: false,
+            file_busy: false,
+            search: String::new(),
+            list_offset: 0,
+            list_count: 32,
+            scroll_generation: 0,
+            editors: Vec::new(),
+            active_editor: None,
+            problems_width: 230.0,
+            dark_mode: false,
+            calculator: Calculator::default(),
+            notice: None,
+            modal: None,
+            new_release: None,
+            bridge_active: false,
+            ai_activity: None,
+            perf: perf::Tracker::default(),
+            autosave_dirty_ids: HashSet::new(),
+            autosave_scheduled: false,
+            last_edit_at: None,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

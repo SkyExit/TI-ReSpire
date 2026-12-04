@@ -1,11 +1,13 @@
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use ti_basic::{Access, Kind, Limits, Routine, compile, name_key, run};
-use ti_library::bridge::{self, BridgeRequest, BridgeResponse, RoutineSpec};
+use ti_basic::{Access, Kind, Limits, Routine, compile, name_key, run_with_inputs};
+use ti_library::bridge::{
+    self, BridgeRequest, BridgeResponse, RoutineSpec, execution_json, validate_mcp_routine,
+};
 use ti_library::{AppData, Expected, Library, fingerprint};
 use ti_tns::Document;
 
@@ -114,7 +116,7 @@ fn handle_jsonrpc(data: &AppData, msg: Value) -> Option<Value> {
                     "name": "ti-respire",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "Lokaler TI-ReSpire MCP-Connector zum Erstellen, Lesen, Prüfen, Testen und Bearbeiten von TI-Nspire (.tns) TI-Basic-Dokumenten. Wenn TI-ReSpire geöffnet ist, erscheinen alle Änderungen live im Editor."
+                "instructions": "Lokaler TI-ReSpire MCP-Connector zum Erstellen, Lesen, Prüfen, Testen und Bearbeiten von TI-Nspire (.tns) TI-Basic-Dokumenten. Im Live-Modus öffnet create_document neue Dateien standardmäßig korrekt benannt und ungespeichert im Editor (save: true speichert direkt in den momentan geöffneten lokalen Bibliotheksordner oder an einen expliziten path). Bestehende Dateien dürfen über MCP nicht gelöscht oder überschrieben werden, können aber nachträglich über upsert_definition und patch_definition bearbeitet werden. Variablennamen über den MCP müssen mit einem Buchstaben beginnen und mindestens drei Buchstaben oder Ziffern enthalten (z. B. rad1, rad2, vk1)."
             }))
         }
         "ping" => Ok(json!({})),
@@ -236,6 +238,21 @@ fn tool_to_request(name: &str, args: &Value) -> Result<BridgeRequest, String> {
             )),
         }
     };
+    let inputs_opt = |key: &str| -> Result<Vec<String>, String> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|v| match v {
+                    Value::String(s) => Ok(s.clone()),
+                    Value::Number(n) => Ok(n.to_string()),
+                    Value::Bool(b) => Ok(if *b { "true" } else { "false" }.to_owned()),
+                    _ => Err("'inputs' muss ein Array aus Zeichenketten oder Zahlen sein".to_owned()),
+                })
+                .collect(),
+            Some(_) => Err("'inputs' muss ein Array sein".to_owned()),
+        }
+    };
     let params_opt = |key: &str| -> Result<Option<Vec<String>>, String> {
         match args.get(key) {
             None | Some(Value::Null) => Ok(None),
@@ -301,10 +318,20 @@ fn tool_to_request(name: &str, args: &Value) -> Result<BridgeRequest, String> {
                     });
                 }
             }
+            let path = str_opt("path").filter(|s| !s.trim().is_empty());
+            let doc_name = match str_opt("name").filter(|s| !s.trim().is_empty()) {
+                Some(n) => n,
+                None => path
+                    .as_deref()
+                    .and_then(|p| Path::new(p.trim()).file_stem().and_then(|s| s.to_str()))
+                    .map(str::to_owned)
+                    .ok_or_else(|| "Pflichtfeld 'name' fehlt".to_owned())?,
+            };
             Ok(BridgeRequest::CreateDocument {
-                name: str_req("name")?,
+                name: doc_name,
+                path,
                 subfolder: str_opt("subfolder"),
-                save: bool_opt("save").unwrap_or(true),
+                save: bool_opt("save"),
                 definitions,
             })
         }
@@ -345,6 +372,7 @@ fn tool_to_request(name: &str, args: &Value) -> Result<BridgeRequest, String> {
         "run_expression" => Ok(BridgeRequest::RunExpression {
             document: str_opt("document"),
             expression: str_req("expression")?,
+            inputs: inputs_opt("inputs")?,
         }),
         "save_document" => Ok(BridgeRequest::SaveDocument {
             document: str_opt("document"),
@@ -401,17 +429,21 @@ fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, Stri
         }
         BridgeRequest::CreateDocument {
             name,
+            path,
             subfolder,
             save,
             definitions,
         } => {
-            if !save {
+            if save == Some(false) {
                 return Err("Ohne laufende TI-ReSpire-App muss 'save' true sein".into());
             }
-            let target = resolve_offline_path(library.as_ref(), &name, subfolder.as_deref())?;
-            if target.exists() {
-                return Err(format!("Datei existiert bereits: {}", target.display()));
-            }
+            let target = if let Some(raw_path) = path.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                resolve_offline_path(library.as_ref(), raw_path, None)?
+            } else {
+                resolve_offline_path(library.as_ref(), &name, subfolder.as_deref())?
+            };
+            ensure_offline_target_missing(&target)?;
             let mut doc = Document::new();
             for spec in definitions {
                 let routine = Routine {
@@ -421,7 +453,7 @@ fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, Stri
                     access: spec.access,
                     body: normalize_newlines(&spec.body),
                 };
-                compile(&routine).map_err(|e| format!("Syntaxfehler in {}: {e}", routine.name))?;
+                validate_mcp_routine(&routine)?;
                 doc.problems[0]
                     .add_definition(routine)
                     .map_err(|e| e.to_string())?;
@@ -500,7 +532,7 @@ fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, Stri
                     r.params = p;
                 }
                 r.body = clean_body;
-                compile(r).map_err(|e| format!("Syntaxfehler: {e}"))?;
+                validate_mcp_routine(r)?;
                 d_idx
             } else {
                 let routine = Routine {
@@ -514,7 +546,7 @@ fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, Stri
                     }),
                     body: clean_body,
                 };
-                compile(&routine).map_err(|e| format!("Syntaxfehler: {e}"))?;
+                validate_mcp_routine(&routine)?;
                 doc.problems[p_idx]
                     .add_definition(routine)
                     .map_err(|e| e.to_string())?
@@ -566,7 +598,7 @@ fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, Stri
                 return Err(format!("Textabschnitt kommt {count}x in '{name}' vor"));
             }
             r.body = r.body.replacen(&old_norm, &new_norm, 1);
-            compile(r).map_err(|e| format!("Syntaxfehler nach Patch: {e}"))?;
+            validate_mcp_routine(r)?;
             let stem = doc_stem(&path)?;
             let bytes = doc.encode(&stem).map_err(|e| e.to_string())?;
             ti_library::save(&path, &bytes, Expected::Content(base_fp))
@@ -625,6 +657,7 @@ fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, Stri
         BridgeRequest::RunExpression {
             document,
             expression,
+            inputs,
         } => {
             let (routines, lib_name) = if let Some(doc_ref) = document.as_deref() {
                 let path = resolve_offline_path(library.as_ref(), doc_ref, None)?;
@@ -646,24 +679,16 @@ fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, Stri
             } else {
                 (Vec::new(), None)
             };
-            let exec = run(
+            let exec = run_with_inputs(
                 &expression,
                 &routines,
                 lib_name.as_deref(),
+                &inputs,
                 &AtomicBool::new(false),
                 Limits::default(),
             )
             .map_err(|e| e.to_string())?;
-            let display: Vec<Vec<String>> = exec
-                .display
-                .into_iter()
-                .map(|row| row.into_iter().map(|v| v.to_string()).collect())
-                .collect();
-            Ok(json!({
-                "expression": expression,
-                "display": display,
-                "result": exec.result.map(|v| v.to_string()),
-            }))
+            Ok(execution_json(&expression, exec))
         }
         BridgeRequest::SaveDocument { .. } => {
             Err("Im Offline-Modus werden Änderungen bereits direkt gespeichert".into())
@@ -676,34 +701,78 @@ fn resolve_offline_path(
     raw: &str,
     subfolder: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let candidate = Path::new(raw.trim());
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Pfad oder Dateiname darf nicht leer sein".into());
+    }
+    let candidate = Path::new(trimmed);
     let with_ext = if candidate.extension().is_none() {
         candidate.with_extension("tns")
     } else {
         candidate.to_path_buf()
     };
-    if with_ext.is_absolute() {
-        return Ok(with_ext);
+    if !ti_library::is_tns(&with_ext) {
+        return Err("Der Dateiname muss mit .tns enden".into());
     }
-    let lib = library.ok_or_else(|| {
-        "Keine lokale Bibliothek konfiguriert – bitte absoluten Pfad angeben".to_owned()
-    })?;
-    let base = match subfolder.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(sub) => lib
-            .directory(&lib.root().join(sub))
-            .map_err(|e| e.to_string())?,
-        None => lib.root().to_path_buf(),
-    };
-    if with_ext.components().count() == 1 {
+    if with_ext.is_absolute() {
         let file_name = with_ext
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| "Ungültiger Dateiname".to_owned())?;
         ti_library::component(file_name).map_err(|e| e.to_string())?;
-        Ok(base.join(file_name))
-    } else {
-        Ok(base.join(with_ext))
+        return Ok(with_ext);
     }
+    validate_offline_relative_path(&with_ext)?;
+    let lib = library.ok_or_else(|| {
+        "Keine lokale Bibliothek konfiguriert – bitte absoluten Pfad angeben".to_owned()
+    })?;
+    let base = match subfolder.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sub) => {
+            let sub_path = Path::new(sub);
+            if sub_path.is_absolute() {
+                return Err("'subfolder' muss relativ zur Bibliothek sein".into());
+            }
+            validate_offline_relative_path(sub_path)?;
+            lib.directory(&lib.root().join(sub_path))
+                .map_err(|e| e.to_string())?
+        }
+        None => lib.root().to_path_buf(),
+    };
+    Ok(base.join(&with_ext))
+}
+
+fn validate_offline_relative_path(path: &Path) -> Result<(), String> {
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                let s = part
+                    .to_str()
+                    .ok_or_else(|| "Ungültiger Pfadbestandteil".to_owned())?;
+                ti_library::component(s).map_err(|e| e.to_string())?;
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("Ungültiger relativer Pfad".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_offline_target_missing(path: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(format!(
+            "Zieldatei existiert bereits und darf über MCP nicht überschrieben werden: {}",
+            path.display()
+        ));
+    }
+    let Some(parent) = path.parent() else {
+        return Err("Ungültiger Zielpfad".into());
+    };
+    if !parent.is_dir() {
+        return Err(format!("Zielordner existiert nicht: {}", parent.display()));
+    }
+    Ok(())
 }
 
 fn open_doc(path: &Path) -> Result<Document, String> {
@@ -824,16 +893,17 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "create_document",
-            "description": "Erstellt ein neues .tns-Dokument (optional direkt mit Funktionen/Programmen) und öffnet es live im Editor.",
+            "description": "Erstellt ein neues .tns-Dokument (optional direkt mit Funktionen/Programmen) und öffnet es live im Editor. Im Live-Modus bleibt das Dokument standardmäßig ungespeichert (save: false), sodass du es zuerst prüfen und selbst speichern kannst; bei save: true wird ohne 'path' im momentan geöffneten lokalen Bibliotheksordner gespeichert oder direkt am angegebenen 'path'. Vorhandene Zieldateien werden nie überschrieben. Variablennamen über den MCP müssen mit einem Buchstaben beginnen und mindestens drei Buchstaben oder Ziffern enthalten (z. B. 'rad1', 'rad2', 'vk1').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Name der Datei (z. B. 'physik' oder 'physik.tns')." },
-                    "subfolder": { "type": "string", "description": "Optionaler Unterordner in der Bibliothek." },
-                    "save": { "type": "boolean", "description": "Direkt als .tns auf Festplatte speichern (Standard: true)." },
+                    "path": { "type": "string", "description": "Optionaler expliziter Zielpfad (relativ zum geöffneten Bibliotheksordner oder absolut, wie bei 'save_document')." },
+                    "subfolder": { "type": "string", "description": "Optionaler Unterordner relativ zur Bibliothek (falls kein 'path' angegeben ist)." },
+                    "save": { "type": "boolean", "description": "Direkt als .tns auf Festplatte speichern (Standard im Live-Modus: false; im Offline-Modus muss save true oder weggelassen sein)." },
                     "definitions": {
                         "type": "array",
-                        "description": "Optionale Liste anfänglicher Funktionen/Programme.",
+                        "description": "Optionale Liste anfänglicher Funktionen/Programme. Beispiel: [{\"name\": \"kegel\", \"kind\": \"program\", \"access\": \"public\", \"body\": \"Request \\\"Radius 1\\\",rad1\\nRequest \\\"Radius 2\\\",rad2\\nDisp \\\"Summe\\\",rad1+rad2\"}].",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -875,7 +945,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "upsert_definition",
-            "description": "Legt eine TI-Basic-Funktion/ein Programm an oder ersetzt den Quelltext live im Editor (inkl. Undo-Unterstützung).",
+            "description": "Legt eine TI-Basic-Funktion/ein Programm in gespeicherten oder noch ungespeicherten Dokumenten an oder ersetzt den Quelltext live im Editor (inkl. Undo-Unterstützung). Variablennamen müssen mit einem Buchstaben beginnen und mindestens drei Buchstaben oder Ziffern enthalten (z. B. 'rad1', 'rad2', 'vk1').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -894,7 +964,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "patch_definition",
-            "description": "Ändert gezielt einen eindeutigen Textabschnitt innerhalb einer bestehenden TI-Basic-Definition live im Editor.",
+            "description": "Ändert gezielt einen eindeutigen Textabschnitt innerhalb einer bestehenden TI-Basic-Definition (auch in ungespeicherten Editor-Dokumenten) live im Editor. Variablennamen müssen mit einem Buchstaben beginnen und mindestens drei Buchstaben oder Ziffern enthalten (z. B. 'rad1', 'rad2', 'vk1').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -910,7 +980,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "check_syntax",
-            "description": "Prüft die TI-Basic-Syntax entweder eines freien Code-Snippets oder einer Definition im Dokument.",
+            "description": "Prüft die reguläre TI-Basic-Syntax entweder eines freien Code-Snippets oder einer Definition im Dokument.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -924,24 +994,29 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "run_expression",
-            "description": "Führt einen TI-Basic-Ausdruck lokal gegen die Funktionen des Dokuments aus und gibt Ausgaben sowie Ergebnis zurück.",
+            "description": "Führt einen TI-Basic-Ausdruck lokal gegen die Funktionen und Programme des Dokuments aus. Optionale 'inputs' beantworten 'Request'-Befehle in Ausführungsreihenfolge als TI-Basic-Ausdrücke. Gibt geordnetes 'transcript' (Eingabeaufforderungen, Antworten und Disp-Ausgaben) sowie weiterhin 'display' und 'result' zurück.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "document": { "type": "string", "description": "Dokumentname oder -pfad (optional im Live-Modus)." },
-                    "expression": { "type": "string", "description": "Aufruf oder Ausdruck, z. B. 'mittel(2, 6)'." }
+                    "expression": { "type": "string", "description": "Aufruf oder Ausdruck, z. B. 'mittel(2, 6)' oder 'volumen()'." },
+                    "inputs": {
+                        "type": "array",
+                        "description": "Optionale Eingaben für 'Request'-Befehle in Ausführungsreihenfolge (werden als TI-Basic-Ausdrücke ausgewertet, z. B. [\"2\", \"3/2\", \"4\"]).",
+                        "items": { "type": "string" }
+                    }
                 },
                 "required": ["expression"]
             }
         },
         {
             "name": "save_document",
-            "description": "Kompiliert und speichert das Dokument als .tns auf die Festplatte.",
+            "description": "Kompiliert und speichert das Dokument als .tns auf die Festplatte. Ohne 'path' wird ein ungespeichertes Dokument im momentan geöffneten lokalen Bibliotheksordner gespeichert; vorhandene fremde Zieldateien werden nie überschrieben.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "document": { "type": "string", "description": "Dokumentname oder -pfad (optional im Live-Modus)." },
-                    "path": { "type": "string", "description": "Optionaler Zielpfad (z. B. für neue ungespeicherte Dokumente)." }
+                    "path": { "type": "string", "description": "Optionaler Zielpfad (relativ zum geöffneten Bibliotheksordner oder absolut)." }
                 }
             }
         }
@@ -1006,10 +1081,10 @@ mod tests {
                 "save": true,
                 "definitions": [{
                     "name": "doppelt",
-                    "params": ["x"],
+                    "params": ["val1"],
                     "kind": "function",
                     "access": "public",
-                    "body": "Return 2*x"
+                    "body": "Return 2*val1"
                 }]
             }),
         );
@@ -1022,8 +1097,8 @@ mod tests {
             json!({
                 "document": "mathe.tns",
                 "name": "doppelt",
-                "old_text": "2*x",
-                "new_text": "3*x"
+                "old_text": "2*val1",
+                "new_text": "3*val1"
             }),
         );
         assert_eq!(patched["isError"], false);
@@ -1041,6 +1116,161 @@ mod tests {
         let parsed: Value = serde_json::from_str(text).unwrap();
         assert_eq!(parsed["mode"], "offline");
         assert_eq!(parsed["result"], "21");
+        assert_eq!(parsed["display"], json!([]));
+        assert_eq!(parsed["transcript"], json!([]));
+    }
+
+    #[test]
+    fn mcp_offline_interactive_requests_explicit_path_blocker_and_variable_rules() {
+        let home = tempfile::tempdir().unwrap();
+        let lib = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let data = AppData::open(home.path().to_path_buf()).unwrap();
+        data.set_library(lib.path()).unwrap();
+
+        // 1. Offline save: false must still be rejected
+        let draft_err = call_tool(
+            &data,
+            "create_document",
+            json!({ "name": "entwurf", "save": false }),
+        );
+        assert_eq!(draft_err["isError"], true);
+
+        // 2. Create document directly at explicit external path and read it back
+        let direct_path = external.path().join("physik_test.tns");
+        let created = call_tool(
+            &data,
+            "create_document",
+            json!({
+                "name": "physik_test",
+                "path": direct_path.display().to_string(),
+                "definitions": [
+                    {
+                        "name": "quader",
+                        "kind": "program",
+                        "access": "public",
+                        "body": "Request \"Laenge\",rad1\nRequest \"Breite\",rad2\nRequest \"Hoehe\",vk1\nDisp \"Volumen\",rad1*rad2*vk1,\"cm^3\""
+                    },
+                    {
+                        "name": "quadrat",
+                        "params": ["rad1"],
+                        "kind": "function",
+                        "access": "public",
+                        "body": "Return rad1^2"
+                    }
+                ]
+            }),
+        );
+        assert_eq!(created["isError"], false, "{created:?}");
+        assert!(direct_path.is_file());
+
+        let read_back = call_tool(
+            &data,
+            "read_document",
+            json!({ "document": direct_path.display().to_string() }),
+        );
+        assert_eq!(read_back["isError"], false);
+
+        // 3. Overwrite blocker on existing target
+        let before = std::fs::read(&direct_path).unwrap();
+        let overwrite_err = call_tool(
+            &data,
+            "create_document",
+            json!({
+                "name": "physik_test",
+                "path": direct_path.display().to_string()
+            }),
+        );
+        assert_eq!(overwrite_err["isError"], true);
+        assert!(
+            overwrite_err["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("existiert bereits")
+        );
+        assert_eq!(std::fs::read(&direct_path).unwrap(), before);
+
+        // 4. Interactive 3-Request run in offline mode
+        let interactive = call_tool(
+            &data,
+            "run_expression",
+            json!({
+                "document": direct_path.display().to_string(),
+                "expression": "quader()",
+                "inputs": ["2", "3/2", "4"]
+            }),
+        );
+        assert_eq!(interactive["isError"], false, "{interactive:?}");
+        let parsed: Value =
+            serde_json::from_str(interactive["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["mode"], "offline");
+        assert_eq!(parsed["display"], json!([["\"Volumen\"", "12", "\"cm^3\""]]));
+        assert_eq!(parsed["result"], Value::Null);
+        let transcript = parsed["transcript"].as_array().unwrap();
+        assert_eq!(transcript.len(), 4);
+        assert_eq!(transcript[0]["prompt"], "Laenge");
+        assert_eq!(transcript[0]["value"], "2");
+        assert_eq!(transcript[1]["prompt"], "Breite");
+        assert_eq!(transcript[1]["value"], "3/2");
+        assert_eq!(transcript[2]["prompt"], "Hoehe");
+        assert_eq!(transcript[2]["value"], "4");
+        assert_eq!(transcript[3]["type"], "disp");
+        assert_eq!(transcript[3]["values"], json!(["\"Volumen\"", "12", "\"cm^3\""]));
+
+        // Too few inputs reports prompt and line number
+        let too_few = call_tool(
+            &data,
+            "run_expression",
+            json!({
+                "document": direct_path.display().to_string(),
+                "expression": "quader()",
+                "inputs": ["2", "3"]
+            }),
+        );
+        assert_eq!(too_few["isError"], true);
+        let err_text = too_few["content"][0]["text"].as_str().unwrap();
+        assert!(err_text.contains("Hoehe") && err_text.contains("Zeile 3"), "{err_text}");
+
+        // Program/function without Request
+        let no_req = call_tool(
+            &data,
+            "run_expression",
+            json!({
+                "document": direct_path.display().to_string(),
+                "expression": "quadrat(5)"
+            }),
+        );
+        assert_eq!(no_req["isError"], false);
+        let no_req_json: Value =
+            serde_json::from_str(no_req["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(no_req_json["result"], "25");
+
+        // 5. Variable name validation in MCP tools vs standard syntax check
+        for bad in ["r1", "x", "1rad"] {
+            let res = call_tool(
+                &data,
+                "upsert_definition",
+                json!({
+                    "document": direct_path.display().to_string(),
+                    "name": "badvar",
+                    "kind": "program",
+                    "body": format!("Local {bad}\nDisp 1")
+                }),
+            );
+            assert_eq!(res["isError"], true, "expected '{bad}' to fail");
+        }
+        let syntax = call_tool(
+            &data,
+            "check_syntax",
+            json!({
+                "code": "Local r1,x\nr1:=x+1\nDisp r1",
+                "kind": "program"
+            }),
+        );
+        assert_eq!(syntax["isError"], false);
+        let syntax_json: Value =
+            serde_json::from_str(syntax["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(syntax_json["valid"], true);
     }
 
     #[test]

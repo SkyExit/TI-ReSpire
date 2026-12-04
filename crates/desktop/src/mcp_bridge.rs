@@ -2,7 +2,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufReader, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -12,9 +12,10 @@ use iced::Task;
 use iced::Subscription;
 use iced::futures::SinkExt;
 use sha2::{Digest, Sha256};
-use ti_basic::{Access, Kind, Limits, Routine, compile, name_key, run};
+use ti_basic::{Access, Kind, Limits, Routine, compile, name_key, run_with_inputs};
 use ti_library::bridge::{
-    BridgeEnvelope, BridgeRequest, BridgeResponse, RoutineSpec, constant_time_eq, read_bounded_line,
+    BridgeEnvelope, BridgeRequest, BridgeResponse, RoutineSpec, constant_time_eq, execution_json,
+    read_bounded_line, validate_mcp_routine,
 };
 use ti_library::{AppData, BridgeInfo, Draft, DraftOrigin, Expected, fingerprint};
 use ti_tns::Document;
@@ -343,10 +344,11 @@ impl App {
             }
             BridgeRequest::CreateDocument {
                 name,
+                path,
                 subfolder,
                 save,
                 definitions,
-            } => self.live_create_document(name, subfolder, save, definitions),
+            } => self.live_create_document(name, path, subfolder, save, definitions),
             BridgeRequest::ReadDocument { document } => {
                 let idx = self.resolve_editor_index(document.as_deref())?;
                 Ok((document_summary(&self.editors[idx]), Task::none()))
@@ -427,44 +429,39 @@ impl App {
             BridgeRequest::RunExpression {
                 document,
                 expression,
+                inputs,
             } => {
-                let idx = self.resolve_editor_index(document.as_deref())?;
-                let editor = &self.editors[idx];
-                let routines = editor
-                    .document
-                    .problems
-                    .get(editor.problem)
-                    .or_else(|| editor.document.problems.first())
-                    .map(|p| {
-                        p.definitions
-                            .iter()
-                            .map(|d| compile(&d.routine))
-                            .collect::<Result<Vec<_>, _>>()
-                    })
-                    .transpose()
-                    .map_err(|e| e.to_string())?
-                    .unwrap_or_default();
-                let exec = run(
+                let (routines, lib_name) = if document.is_some() || self.active_editor.is_some() {
+                    let idx = self.resolve_editor_index(document.as_deref())?;
+                    let editor = &self.editors[idx];
+                    let compiled = editor
+                        .document
+                        .problems
+                        .get(editor.problem)
+                        .or_else(|| editor.document.problems.first())
+                        .map(|p| {
+                            p.definitions
+                                .iter()
+                                .map(|d| compile(&d.routine))
+                                .collect::<Result<Vec<_>, _>>()
+                        })
+                        .transpose()
+                        .map_err(|e| e.to_string())?
+                        .unwrap_or_default();
+                    (compiled, Some(editor.name.clone()))
+                } else {
+                    (Vec::new(), None)
+                };
+                let exec = run_with_inputs(
                     &expression,
                     &routines,
-                    Some(&editor.name),
+                    lib_name.as_deref(),
+                    &inputs,
                     &AtomicBool::new(false),
                     Limits::default(),
                 )
                 .map_err(|e| e.to_string())?;
-                let display: Vec<Vec<String>> = exec
-                    .display
-                    .into_iter()
-                    .map(|row| row.into_iter().map(|v| v.to_string()).collect())
-                    .collect();
-                Ok((
-                    serde_json::json!({
-                        "expression": expression,
-                        "display": display,
-                        "result": exec.result.map(|v| v.to_string()),
-                    }),
-                    Task::none(),
-                ))
+                Ok((execution_json(&expression, exec), Task::none()))
             }
             BridgeRequest::SaveDocument { document, path } => {
                 let idx = self.resolve_editor_index(document.as_deref())?;
@@ -482,37 +479,53 @@ impl App {
     }
 
     fn resolve_target_path(&self, raw: &str, subfolder: Option<&str>) -> Result<PathBuf, String> {
-        let candidate = Path::new(raw);
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Pfad oder Dateiname darf nicht leer sein".into());
+        }
+        let candidate = Path::new(trimmed);
         let with_ext = if candidate.extension().is_none() {
             candidate.with_extension("tns")
         } else {
             candidate.to_path_buf()
         };
+        if !ti_library::is_tns(&with_ext) {
+            return Err("Der Dateiname muss mit .tns enden".into());
+        }
         if with_ext.is_absolute() {
+            let file_name = with_ext
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| "Ungültiger Dateiname".to_owned())?;
+            ti_library::component(file_name).map_err(|e| e.to_string())?;
             return Ok(with_ext);
         }
-        let base = if let Some(library) = &self.library {
-            match subfolder.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(sub) => library
-                    .directory(&library.root().join(sub))
-                    .map_err(|e| e.to_string())?,
-                None => library.root().to_path_buf(),
+        validate_relative_path(&with_ext)?;
+        let base = if let Some(sub) = subfolder.map(str::trim).filter(|s| !s.is_empty()) {
+            let sub_path = Path::new(sub);
+            if sub_path.is_absolute() {
+                return Err("'subfolder' muss relativ zur Bibliothek sein".into());
             }
+            validate_relative_path(sub_path)?;
+            let library = self
+                .library
+                .as_ref()
+                .ok_or_else(|| "Keine lokale Bibliothek konfiguriert".to_owned())?;
+            library
+                .directory(&library.root().join(sub_path))
+                .map_err(|e| e.to_string())?
         } else if let Some(folder) = &self.folder {
-            folder.clone()
+            if let Some(library) = &self.library {
+                library.directory(folder).map_err(|e| e.to_string())?
+            } else {
+                folder.clone()
+            }
+        } else if let Some(library) = &self.library {
+            library.root().to_path_buf()
         } else {
             return Err("Kein Bibliotheksordner geöffnet und kein absoluter Pfad angegeben".into());
         };
-        let file_name = with_ext
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| "Ungültiger Dateiname".to_owned())?;
-        if with_ext.components().count() == 1 {
-            ti_library::component(file_name).map_err(|e| e.to_string())?;
-            Ok(base.join(file_name))
-        } else {
-            Ok(base.join(with_ext))
-        }
+        Ok(base.join(&with_ext))
     }
 
     fn resolve_editor_index(&mut self, document: Option<&str>) -> Result<usize, String> {
@@ -521,19 +534,68 @@ impl App {
                 .active_editor
                 .ok_or_else(|| "Kein Dokument im Editor geöffnet".to_owned());
         };
-        let query_stem = query.strip_suffix(".tns").unwrap_or(query);
-        if let Some(idx) = self.editors.iter().position(|ed| {
-            ed.name.eq_ignore_ascii_case(query_stem)
-                || matches!(&ed.origin, DraftOrigin::Local(p) if p == Path::new(query))
-        }) {
+        let query_path = Path::new(query);
+        let single_component = query_path.components().count() == 1 && !query_path.is_absolute();
+        let query_stem = if query.len() >= 4 && query[query.len() - 4..].eq_ignore_ascii_case(".tns")
+        {
+            &query[..query.len() - 4]
+        } else {
+            query
+        };
+        let matches_editor = |ed: &Editor| -> bool {
+            (single_component && ed.name.eq_ignore_ascii_case(query_stem))
+                || matches!(&ed.origin, DraftOrigin::Local(p) if paths_match(p, query_path))
+        };
+        if let Some(active) = self.active_editor
+            && self.editors.get(active).is_some_and(matches_editor)
+        {
+            return Ok(active);
+        }
+        if let Some(idx) = self.editors.iter().position(matches_editor) {
             return Ok(idx);
         }
+
         let resolved = self.resolve_target_path(query, None)?;
         if let Some(idx) = self.editors.iter().position(|ed| {
-            matches!(&ed.origin, DraftOrigin::Local(p) if p == &resolved)
+            matches!(&ed.origin, DraftOrigin::Local(p) if paths_match(p, &resolved))
         }) {
             return Ok(idx);
         }
+        if resolved.is_file() {
+            let opened: Opened = open_local(resolved)?;
+            self.install_editor(opened);
+            return self
+                .active_editor
+                .ok_or_else(|| "Dokument konnte nicht geöffnet werden".to_owned());
+        }
+
+        if !query_path.is_absolute()
+            && let Some(library) = &self.library
+        {
+            let with_ext = if query_path.extension().is_none() {
+                query_path.with_extension("tns")
+            } else {
+                query_path.to_path_buf()
+            };
+            if validate_relative_path(&with_ext).is_ok() {
+                let fallback = library.root().join(&with_ext);
+                if !paths_match(&fallback, &resolved) {
+                    if let Some(idx) = self.editors.iter().position(|ed| {
+                        matches!(&ed.origin, DraftOrigin::Local(p) if paths_match(p, &fallback))
+                    }) {
+                        return Ok(idx);
+                    }
+                    if fallback.is_file() {
+                        let opened: Opened = open_local(fallback)?;
+                        self.install_editor(opened);
+                        return self
+                            .active_editor
+                            .ok_or_else(|| "Dokument konnte nicht geöffnet werden".to_owned());
+                    }
+                }
+            }
+        }
+
         let opened: Opened = open_local(resolved)?;
         self.install_editor(opened);
         self.active_editor
@@ -543,14 +605,28 @@ impl App {
     fn live_create_document(
         &mut self,
         name: String,
+        path: Option<String>,
         subfolder: Option<String>,
-        save: bool,
+        save: Option<bool>,
         definitions: Vec<RoutineSpec>,
     ) -> Result<(serde_json::Value, Task<Message>), String> {
-        let clean_stem = stem(Path::new(name.trim())).trim().to_owned();
+        let raw_name = name.trim();
+        let clean_stem = if raw_name.is_empty() {
+            path.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Path::new)
+                .map(stem)
+                .unwrap_or_default()
+        } else {
+            stem(Path::new(raw_name))
+        };
+        let clean_stem = clean_stem.trim().to_owned();
         if clean_stem.is_empty() {
             return Err("Dokumentname darf nicht leer sein".into());
         }
+        ti_library::component(&format!("{clean_stem}.tns")).map_err(|e| e.to_string())?;
+
         let mut doc = Document::new();
         for spec in definitions {
             let routine = Routine {
@@ -560,19 +636,20 @@ impl App {
                 access: spec.access,
                 body: normalize_newlines(&spec.body),
             };
-            compile(&routine).map_err(|e| format!("Syntaxfehler in {}: {e}", routine.name))?;
+            validate_mcp_routine(&routine)?;
             doc.problems[0]
                 .add_definition(routine)
                 .map_err(|e| e.to_string())?;
         }
-        let (mut editor, saved_path, task) = if save {
-            let target = self.resolve_target_path(&clean_stem, subfolder.as_deref())?;
-            if target.exists() {
-                return Err(format!(
-                    "Datei existiert bereits: {}",
-                    crate::editor::display_path(&target)
-                ));
-            }
+        let do_save = save.unwrap_or(false);
+        let (mut editor, saved_path, task) = if do_save {
+            let target = if let Some(raw_path) = path.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                self.resolve_target_path(raw_path, None)?
+            } else {
+                self.resolve_target_path(&clean_stem, subfolder.as_deref())?
+            };
+            ensure_target_missing(&target)?;
             let id = Draft::id();
             let saved = save_document(doc, target, Expected::Missing, id.clone())
                 .map_err(|e| match e {
@@ -583,15 +660,15 @@ impl App {
                         ..
                     } => format!("{routine}: {diagnostic}"),
                 })?;
+            let saved_path = saved.path.canonicalize().unwrap_or(saved.path);
             let mut editor = Editor::open(
-                stem(&saved.path),
+                stem(&saved_path),
                 saved.document,
-                DraftOrigin::Local(saved.path.clone()),
+                DraftOrigin::Local(saved_path.clone()),
             );
             editor.id = id;
             editor.dirty = false;
-            let p = saved.path;
-            (editor, Some(p), self.refresh_local())
+            (editor, Some(saved_path), self.refresh_local())
         } else {
             let mut editor = Editor::open(clean_stem.clone(), doc, DraftOrigin::New);
             editor.dirty = !editor.document.problems[0].definitions.is_empty();
@@ -601,12 +678,13 @@ impl App {
             editor.select(0, 0);
         }
         let id = editor.id.clone();
+        let activity_name = editor.name.clone();
         let summary = document_summary(&editor);
         self.editors.push(editor);
         self.active_editor = Some(self.editors.len() - 1);
         self.page = Page::Editor;
         self.ai_activity = Some(AiActivity {
-            summary: format!("KI-Erstellung: {clean_stem}.tns"),
+            summary: format!("KI-Erstellung: {activity_name}.tns"),
             can_undo: false,
             editor_id: id.clone(),
         });
@@ -668,7 +746,7 @@ impl App {
                 access: access.unwrap_or(current.access),
                 body: clean_body.clone(),
             };
-            compile(&candidate).map_err(|e| format!("Syntaxfehler: {e}"))?;
+            validate_mcp_routine(&candidate)?;
             let editor = &mut self.editors[idx];
             editor.select(p_idx, d_idx);
             editor.apply_metadata_live(new_name, kind, access, params);
@@ -686,7 +764,7 @@ impl App {
                 }),
                 body: clean_body,
             };
-            compile(&candidate).map_err(|e| format!("Syntaxfehler: {e}"))?;
+            validate_mcp_routine(&candidate)?;
             let sig = candidate.signature();
             let d_idx = self.editors[idx]
                 .add_custom_routine(p_idx, candidate)
@@ -733,7 +811,7 @@ impl App {
         let patched_body = current.body.replacen(&old_norm, &new_norm, 1);
         let mut candidate = current.clone();
         candidate.body = patched_body.clone();
-        compile(&candidate).map_err(|e| format!("Syntaxfehler nach Patch: {e}"))?;
+        validate_mcp_routine(&candidate)?;
         let sig = candidate.signature();
         let editor = &mut self.editors[idx];
         editor.select(p_idx, d_idx);
@@ -792,23 +870,26 @@ impl App {
         }
         let (target, expected) = if let Some(path) = path {
             let target = self.resolve_target_path(path, None)?;
-            let expected = match &editor.origin {
-                DraftOrigin::Local(existing) if existing == &target => {
-                    Expected::Content(fingerprint(&editor.base))
+            match &editor.origin {
+                DraftOrigin::Local(existing) if paths_match(existing, &target) => {
+                    (target, Expected::Content(fingerprint(&editor.base)))
                 }
-                _ => Expected::Missing,
-            };
-            (target, expected)
+                _ => {
+                    ensure_target_missing(&target)?;
+                    (target, Expected::Missing)
+                }
+            }
         } else {
             match &editor.origin {
                 DraftOrigin::Local(existing) => (
                     existing.clone(),
                     Expected::Content(fingerprint(&editor.base)),
                 ),
-                DraftOrigin::New => (
-                    self.resolve_target_path(&editor.name, None)?,
-                    Expected::Missing,
-                ),
+                DraftOrigin::New => {
+                    let target = self.resolve_target_path(&editor.name, None)?;
+                    ensure_target_missing(&target)?;
+                    (target, Expected::Missing)
+                }
                 DraftOrigin::Device { .. } => {
                     return Err("Gerätedokumente müssen direkt über die Oberfläche hochgeladen werden".into());
                 }
@@ -829,10 +910,63 @@ impl App {
             } => format!("Problem {problem} · {routine} · {diagnostic}"),
         })?;
         let id = saved.id.clone();
-        let saved_path = saved.path.clone();
-        self.editors[idx].save_as(saved.document, &saved.path);
+        let saved_path = saved.path.canonicalize().unwrap_or(saved.path);
+        self.editors[idx].save_as(saved.document, &saved_path);
         self.persist_editor_state(&id);
         Ok(saved_path)
+    }
+}
+
+fn validate_relative_path(path: &Path) -> Result<(), String> {
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                let s = part
+                    .to_str()
+                    .ok_or_else(|| "Ungültiger Pfadbestandteil".to_owned())?;
+                ti_library::component(s).map_err(|e| e.to_string())?;
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("Ungültiger relativer Pfad".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_target_missing(path: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(format!(
+            "Zieldatei existiert bereits und darf über MCP nicht überschrieben werden: {}",
+            crate::editor::display_path(path)
+        ));
+    }
+    let Some(parent) = path.parent() else {
+        return Err("Ungültiger Zielpfad".into());
+    };
+    if !parent.is_dir() {
+        return Err(format!(
+            "Zielordner existiert nicht: {}",
+            crate::editor::display_path(parent)
+        ));
+    }
+    Ok(())
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize()) {
+        return ca == cb;
+    }
+    let da = crate::editor::display_path(a);
+    let db = crate::editor::display_path(b);
+    #[cfg(windows)]
+    {
+        da.eq_ignore_ascii_case(&db)
+    }
+    #[cfg(not(windows))]
+    {
+        da == db
     }
 }
 
@@ -934,4 +1068,229 @@ fn document_summary(editor: &Editor) -> serde_json::Value {
         "read_only": editor.document.read_only(),
         "problems": problems,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_interactive_requests_defaults_folder_blocker_and_variable_rules() {
+        let lib = tempfile::tempdir().unwrap();
+        let sub = lib.path().join("Physik");
+        std::fs::create_dir(&sub).unwrap();
+        let external = tempfile::tempdir().unwrap();
+
+        let mut app = App::test_app(lib.path());
+
+        // 1. Default create_document (save: None) opens unsaved and properly named in Editor
+        let (created_unsaved, _) = app
+            .handle_live_request(BridgeRequest::CreateDocument {
+                name: "kegel".into(),
+                path: None,
+                subfolder: None,
+                save: None,
+                definitions: vec![RoutineSpec {
+                    name: "volumen".into(),
+                    params: vec![],
+                    kind: Kind::Program,
+                    access: Access::Public,
+                    body: "Request \"Radius 1\",rad1\nRequest \"Radius 2\",rad2\nRequest \"Faktor\",vk1\nDisp \"V\",rad1*rad2*vk1,\"cm^3\"".into(),
+                }],
+            });
+        assert!(created_unsaved.ok, "{:?}", created_unsaved.error);
+        assert_eq!(created_unsaved.data["saved"], false);
+        assert_eq!(created_unsaved.data["path"], serde_json::Value::Null);
+        assert_eq!(created_unsaved.data["document"]["name"], "kegel.tns");
+        assert!(matches!(app.editors[0].origin, DraftOrigin::New));
+        assert!(!lib.path().join("kegel.tns").exists());
+
+        // 2. Unsaved document can be edited, read, and run with inputs in live mode
+        let (patched, _) = app.handle_live_request(BridgeRequest::PatchDefinition {
+            document: Some("kegel".into()),
+            problem: None,
+            name: "volumen".into(),
+            old_text: "rad1*rad2*vk1".into(),
+            new_text: "2*rad1*rad2*vk1".into(),
+            save: None,
+        });
+        assert!(patched.ok, "{:?}", patched.error);
+        assert_eq!(patched.data["saved"], false);
+
+        let (read_unsaved, _) = app.handle_live_request(BridgeRequest::ReadDocument {
+            document: Some("kegel".into()),
+        });
+        assert!(read_unsaved.ok);
+        assert!(
+            read_unsaved.data["problems"][0]["definitions"][0]["body"]
+                .as_str()
+                .unwrap()
+                .contains("2*rad1*rad2*vk1")
+        );
+
+        let (run_ok, _) = app.handle_live_request(BridgeRequest::RunExpression {
+            document: Some("kegel".into()),
+            expression: "volumen()".into(),
+            inputs: vec!["2".into(), "3/2".into(), "4".into()],
+        });
+        assert!(run_ok.ok, "{:?}", run_ok.error);
+        assert_eq!(
+            run_ok.data["display"],
+            serde_json::json!([["\"V\"", "24", "\"cm^3\""]])
+        );
+        assert_eq!(run_ok.data["result"], serde_json::Value::Null);
+        let transcript = run_ok.data["transcript"].as_array().unwrap();
+        assert_eq!(transcript.len(), 4);
+        assert_eq!(transcript[0]["type"], "request");
+        assert_eq!(transcript[0]["prompt"], "Radius 1");
+        assert_eq!(transcript[0]["value"], "2");
+        assert_eq!(transcript[1]["prompt"], "Radius 2");
+        assert_eq!(transcript[1]["value"], "3/2");
+        assert_eq!(transcript[2]["prompt"], "Faktor");
+        assert_eq!(transcript[2]["value"], "4");
+        assert_eq!(transcript[3]["type"], "disp");
+        assert_eq!(
+            transcript[3]["values"],
+            serde_json::json!(["\"V\"", "24", "\"cm^3\""])
+        );
+
+        // Missing input fails with prompt and line number
+        let (run_missing, _) = app.handle_live_request(BridgeRequest::RunExpression {
+            document: Some("kegel".into()),
+            expression: "volumen()".into(),
+            inputs: vec!["2".into()],
+        });
+        assert!(!run_missing.ok);
+        let msg = run_missing.error.unwrap();
+        assert!(msg.contains("Radius 2") && msg.contains("Zeile 2"), "{msg}");
+
+        // Program/function without Request
+        let (plain_up, _) = app.handle_live_request(BridgeRequest::UpsertDefinition {
+            document: Some("kegel".into()),
+            problem: None,
+            name: "doppelt".into(),
+            new_name: None,
+            kind: Some(Kind::Function),
+            access: Some(Access::Public),
+            params: Some(vec!["rad1".into()]),
+            body: "Return 2*rad1".into(),
+            save: None,
+        });
+        assert!(plain_up.ok, "{:?}", plain_up.error);
+
+        let (plain_run, _) = app.handle_live_request(BridgeRequest::RunExpression {
+            document: Some("kegel".into()),
+            expression: "doppelt(6)".into(),
+            inputs: vec![],
+        });
+        assert!(plain_run.ok);
+        assert_eq!(plain_run.data["result"], "12");
+        assert_eq!(plain_run.data["display"], serde_json::json!([]));
+
+        // 3. Navigate into subfolder; save: true without path saves into currently open folder!
+        app.folder = Some(sub.canonicalize().unwrap());
+        let (saved_default, _) = app.handle_live_request(BridgeRequest::SaveDocument {
+            document: Some("kegel".into()),
+            path: None,
+        });
+        assert!(saved_default.ok, "{:?}", saved_default.error);
+        assert!(sub.join("kegel.tns").is_file());
+        assert!(!lib.path().join("kegel.tns").exists());
+
+        // 4. Explicit save: false draft mode
+        let (draft_doc, _) = app.handle_live_request(BridgeRequest::CreateDocument {
+            name: "entwurf".into(),
+            path: None,
+            subfolder: None,
+            save: Some(false),
+            definitions: vec![],
+        });
+        assert!(draft_doc.ok);
+        assert_eq!(draft_doc.data["saved"], false);
+        assert!(!sub.join("entwurf.tns").exists());
+
+        // 5. Explicit path outside library with save: true creates directly and opens in editor
+        let direct_path = external.path().join("direkt.tns");
+        let (created_direct, _) = app.handle_live_request(BridgeRequest::CreateDocument {
+            name: "ignored".into(),
+            path: Some(direct_path.display().to_string()),
+            subfolder: None,
+            save: Some(true),
+            definitions: vec![RoutineSpec {
+                name: "flaeche".into(),
+                params: vec!["rad1".into()],
+                kind: Kind::Function,
+                access: Access::Public,
+                body: "Return rad1^2".into(),
+            }],
+        });
+        assert!(created_direct.ok, "{:?}", created_direct.error);
+        assert_eq!(created_direct.data["saved"], true);
+        assert!(direct_path.is_file());
+
+        let (read_direct, _) = app.handle_live_request(BridgeRequest::ReadDocument {
+            document: Some(direct_path.display().to_string()),
+        });
+        assert!(read_direct.ok);
+        assert_eq!(read_direct.data["name"], "direkt.tns");
+
+        // 6. Overwrite blockers: create_document and save_document must not overwrite existing files
+        let before_bytes = std::fs::read(&direct_path).unwrap();
+        let (blocked_create, _) = app.handle_live_request(BridgeRequest::CreateDocument {
+            name: "direkt".into(),
+            path: Some(direct_path.display().to_string()),
+            subfolder: None,
+            save: Some(true),
+            definitions: vec![],
+        });
+        assert!(!blocked_create.ok);
+        assert!(blocked_create.error.unwrap().contains("existiert bereits"));
+        assert_eq!(std::fs::read(&direct_path).unwrap(), before_bytes);
+
+        let (blocked_save_as, _) = app.handle_live_request(BridgeRequest::SaveDocument {
+            document: Some("entwurf".into()),
+            path: Some(direct_path.display().to_string()),
+        });
+        assert!(!blocked_save_as.ok);
+        assert!(blocked_save_as.error.unwrap().contains("existiert bereits"));
+        assert_eq!(std::fs::read(&direct_path).unwrap(), before_bytes);
+
+        // Editing the existing file itself afterwards still works
+        let (edited_existing, _) = app.handle_live_request(BridgeRequest::PatchDefinition {
+            document: Some(direct_path.display().to_string()),
+            problem: None,
+            name: "flaeche".into(),
+            old_text: "rad1^2".into(),
+            new_text: "rad1^3".into(),
+            save: Some(true),
+        });
+        assert!(edited_existing.ok, "{:?}", edited_existing.error);
+        assert_eq!(edited_existing.data["saved"], true);
+        assert_ne!(std::fs::read(&direct_path).unwrap(), before_bytes);
+
+        // 7. Variable name rules apply to MCP write operations, NOT to check_syntax
+        for bad_var in ["r1", "x", "1rad"] {
+            let (bad, _) = app.handle_live_request(BridgeRequest::UpsertDefinition {
+                document: Some("entwurf".into()),
+                problem: None,
+                name: "badprog".into(),
+                new_name: None,
+                kind: Some(Kind::Program),
+                access: Some(Access::Public),
+                params: None,
+                body: format!("Request \"W\",{bad_var}\nDisp {bad_var}"),
+                save: None,
+            });
+            assert!(!bad.ok, "expected '{bad_var}' to be rejected via MCP");
+        }
+        let (syntax_ok, _) = app.handle_live_request(BridgeRequest::CheckSyntax {
+            document: None,
+            problem: None,
+            name: Some("syntaxtest".into()),
+            code: Some("Local r1,x\nr1:=x+1\nDisp r1".into()),
+            kind: Some(Kind::Program),
+        });
+        assert!(syntax_ok.ok);
+        assert_eq!(syntax_ok.data["valid"], true);
+    }
 }

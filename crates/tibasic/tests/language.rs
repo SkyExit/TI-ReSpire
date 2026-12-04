@@ -2,7 +2,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use ti_basic::{
-    Access, Kind, Limits, Routine, compile, evaluate, expression_layout, parse_definition, run,
+    Access, Kind, Limits, OutputEvent, Routine, Value, compile, evaluate, expression_layout,
+    parse_definition, run, run_with_inputs,
 };
 
 #[test]
@@ -159,4 +160,116 @@ fn handles_ti_pua_euler_and_inverse_trig_and_structural_equivalence() {
 
     let val = evaluate("\u{f03f}^0 + sin\u{f005}(0)").unwrap();
     assert_eq!(val.to_string(), "1");
+}
+
+#[test]
+fn interactive_request_evaluates_inputs_in_execution_order() {
+    let routine = parse_definition(
+        "Define LibPub kreis()=Prgm\n\
+         Disp \"Start\"\n\
+         Request \"Radius 1\",rad1\n\
+         Request \"Radius 2\",rad2\n\
+         If rad1>0 Then\n\
+         Request \"Hoehe\",hoehe1\n\
+         EndIf\n\
+         Disp \"Volumen\",rad1*rad2*hoehe1,\"cm^3\"\n\
+         EndPrgm",
+    )
+    .unwrap();
+    let code = [compile(&routine).unwrap()];
+    let inputs = vec!["2".into(), "3/2".into(), "4".into()];
+    let exec = run_with_inputs(
+        "kreis()",
+        &code,
+        None,
+        &inputs,
+        &AtomicBool::new(false),
+        Limits::default(),
+    )
+    .unwrap();
+
+    assert_eq!(exec.result, None);
+    assert_eq!(
+        exec.display,
+        vec![
+            vec![Value::Text("Start".into())],
+            vec![
+                Value::Text("Volumen".into()),
+                Value::Number(num_rational::BigRational::from_integer(12.into())),
+                Value::Text("cm^3".into()),
+            ],
+        ]
+    );
+    assert_eq!(
+        exec.events,
+        vec![
+            OutputEvent::Disp(vec![Value::Text("Start".into())]),
+            OutputEvent::Request {
+                prompt: "Radius 1".into(),
+                variable: "rad1".into(),
+                input: "2".into(),
+                value: Value::Number(num_rational::BigRational::from_integer(2.into())),
+            },
+            OutputEvent::Request {
+                prompt: "Radius 2".into(),
+                variable: "rad2".into(),
+                input: "3/2".into(),
+                value: Value::Number(num_rational::BigRational::new(3.into(), 2.into())),
+            },
+            OutputEvent::Request {
+                prompt: "Hoehe".into(),
+                variable: "hoehe1".into(),
+                input: "4".into(),
+                value: Value::Number(num_rational::BigRational::from_integer(4.into())),
+            },
+            OutputEvent::Disp(vec![
+                Value::Text("Volumen".into()),
+                Value::Number(num_rational::BigRational::from_integer(12.into())),
+                Value::Text("cm^3".into()),
+            ]),
+        ]
+    );
+
+    // Conditional skip: rad1=0 skips the third Request in execution order
+    let skipped = run_with_inputs(
+        "kreis()",
+        &code,
+        None,
+        &["0".into(), "5".into()],
+        &AtomicBool::new(false),
+        Limits::default(),
+    );
+    assert!(skipped.is_err()); // hoehe1 has no value locally when skipped
+
+    // Missing input error must include prompt text and line number
+    let err = run_with_inputs(
+        "kreis()",
+        &code,
+        None,
+        &["2".into()],
+        &AtomicBool::new(false),
+        Limits::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err.message.contains("Radius 2") && err.message.contains("Zeile 3"),
+        "Unerwartete Fehlermeldung: {}",
+        err.message
+    );
+
+    // Program without Request preserves display and result
+    let plain = parse_definition("Define summe(aaa,bbb)=Func\nReturn aaa+bbb\nEndFunc").unwrap();
+    let plain_code = [compile(&plain).unwrap()];
+    let plain_exec = run_with_inputs(
+        "summe(2, 5)",
+        &plain_code,
+        None,
+        &[],
+        &AtomicBool::new(false),
+        Limits::default(),
+    )
+    .unwrap();
+    assert_eq!(plain_exec.result.unwrap().to_string(), "7");
+    assert!(plain_exec.display.is_empty());
+    assert!(plain_exec.events.is_empty());
 }

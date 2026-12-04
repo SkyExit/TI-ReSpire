@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-pub use eval::{Execution, Limits, Value, evaluate, run};
+pub use eval::{Execution, Limits, OutputEvent, Value, evaluate, run, run_with_inputs};
 pub use parser::{
     Block, CompiledRoutine, Expr, ExprKind, Statement, StatementKind, parse_expression,
 };
