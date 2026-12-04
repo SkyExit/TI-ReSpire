@@ -1,0 +1,45 @@
+# Patch Notes
+
+This history summarizes the changes recorded in each beta version. The next version is still in development.
+
+## v0.4.3-BETA (Unreleased)
+
+- Windows updates preserve the existing installation scope and directory, provide an installation log, and recover from failed installation attempts.
+- Public documentation and MCP instructions are available in English.
+- If the built-in updater closes v0.4.1-BETA or v0.4.2-BETA before starting the installer, run the v0.4.3-BETA Windows MSI and select the scope and folder of your existing installation.
+
+## v0.4.2-BETA
+
+- Create unsaved documents through MCP and edit them live before saving. New documents can also be saved to a specified path.
+- Supply answers to TI-Basic `Request` prompts when running programs through MCP and read the prompts, answers, and output in order.
+
+## v0.4.1-BETA
+
+- Refined the editor and calculator interfaces, including syntax highlighting.
+- Improved document recovery, Windows packaging, and update handling.
+
+## v0.4.0-BETA
+
+- Added MCP integration for working with TI-ReSpire documents and the editor.
+- Expanded editor features, document checks, and TI-Basic parsing.
+- Improved update handling and added local build scripts for Windows and Linux.
+
+## v0.3.0-BETA
+
+- Improved the editor, calculator, and document browsing experience.
+- Expanded device and file handling and improved recovery of work in progress.
+
+## v0.2.1-BETA
+
+- Improved release packaging and automated release draft preparation.
+
+## v0.2.0-BETA
+
+- Added update checks and refreshed application icons.
+- Improved editing, document listings, and TI-Basic document checks.
+- Updated installation packages across supported platforms.
+
+## v0.1.0-BETA
+
+- Introduced the TI-ReSpire desktop application for editing TI-Nspire BASIC and managing `.tns` documents.
+- Added a local calculator preview, document libraries, USB device transfers, and a command-line interface.

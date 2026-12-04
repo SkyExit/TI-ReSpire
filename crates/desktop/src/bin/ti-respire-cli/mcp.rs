@@ -116,7 +116,7 @@ fn handle_jsonrpc(data: &AppData, msg: Value) -> Option<Value> {
                     "name": "ti-respire",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "Lokaler TI-ReSpire MCP-Connector zum Erstellen, Lesen, Prüfen, Testen und Bearbeiten von TI-Nspire (.tns) TI-Basic-Dokumenten. Im Live-Modus öffnet create_document neue Dateien standardmäßig korrekt benannt und ungespeichert im Editor (save: true speichert direkt in den momentan geöffneten lokalen Bibliotheksordner oder an einen expliziten path). Bestehende Dateien dürfen über MCP nicht gelöscht oder überschrieben werden, können aber nachträglich über upsert_definition und patch_definition bearbeitet werden. Variablennamen über den MCP müssen mit einem Buchstaben beginnen und mindestens drei Buchstaben oder Ziffern enthalten (z. B. rad1, rad2, vk1)."
+                "instructions": "Local TI-ReSpire MCP server for creating, reading, checking, testing, and editing TI-Nspire TI-Basic (.tns) documents. In live mode, create_document opens a named, unsaved draft by default. Set save to true to save the draft. The destination defaults to the active local library and can be set with path. Use upsert_definition and patch_definition to edit existing documents. Creating a document never replaces an existing file. MCP variable names must start with a letter and contain 3 to 16 letters or digits, such as 'rad1', 'rad2', or 'vk1'."
             }))
         }
         "ping" => Ok(json!({})),
@@ -394,7 +394,7 @@ fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, Stri
             "mode": "offline",
             "version": env!("CARGO_PKG_VERSION"),
             "library_root": library.as_ref().map(|l| l.root().display().to_string()),
-            "hint": "TI-ReSpire Desktop-App läuft nicht – Dateioperationen werden direkt auf der Festplatte ausgeführt."
+            "hint": "The TI-ReSpire desktop app is closed. File operations run directly on disk."
         })),
         BridgeRequest::ListLibrary { subfolder } => {
             let lib = library.ok_or_else(|| "Keine lokale Bibliothek konfiguriert".to_owned())?;
@@ -425,7 +425,7 @@ fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, Stri
             Ok(offline_doc_json(&resolved, &doc))
         }
         BridgeRequest::ReadDocument { document: None } => {
-            Err("Im Offline-Modus muss 'document' (Pfad oder Name) angegeben werden".into())
+            Err("Provide a document name or path in 'document' in offline mode".into())
         }
         BridgeRequest::CreateDocument {
             name,
@@ -476,7 +476,7 @@ fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, Stri
         } => {
             let doc_ref = document
                 .as_deref()
-                .ok_or_else(|| "Im Offline-Modus muss 'document' angegeben werden".to_owned())?;
+                .ok_or_else(|| "Provide 'document' in offline mode".to_owned())?;
             let path = resolve_offline_path(library.as_ref(), doc_ref, None)?;
             let doc = open_doc(&path)?;
             let (p_idx, d_idx) = find_def(&doc, problem, &name)?;
@@ -495,7 +495,7 @@ fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, Stri
         } => {
             let doc_ref = document
                 .as_deref()
-                .ok_or_else(|| "Im Offline-Modus muss 'document' angegeben werden".to_owned())?;
+                .ok_or_else(|| "Provide 'document' in offline mode".to_owned())?;
             let path = resolve_offline_path(library.as_ref(), doc_ref, None)?;
             let mut doc = open_doc(&path)?;
             if let Some(reason) = doc.read_only() {
@@ -573,7 +573,7 @@ fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, Stri
         } => {
             let doc_ref = document
                 .as_deref()
-                .ok_or_else(|| "Im Offline-Modus muss 'document' angegeben werden".to_owned())?;
+                .ok_or_else(|| "Provide 'document' in offline mode".to_owned())?;
             let path = resolve_offline_path(library.as_ref(), doc_ref, None)?;
             let mut doc = open_doc(&path)?;
             if let Some(reason) = doc.read_only() {
@@ -638,7 +638,7 @@ fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, Stri
             }
             let doc_ref = document
                 .as_deref()
-                .ok_or_else(|| "Im Offline-Modus muss 'document' oder 'code' angegeben werden".to_owned())?;
+                .ok_or_else(|| "Provide 'document' or 'code' in offline mode".to_owned())?;
             let path = resolve_offline_path(library.as_ref(), doc_ref, None)?;
             let doc = open_doc(&path)?;
             let name = name.ok_or_else(|| "'name' oder 'code' muss angegeben werden".to_owned())?;
@@ -691,7 +691,7 @@ fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, Stri
             Ok(execution_json(&expression, exec))
         }
         BridgeRequest::SaveDocument { .. } => {
-            Err("Im Offline-Modus werden Änderungen bereits direkt gespeichert".into())
+            Err("Offline edits are saved immediately".into())
         }
     }
 }
@@ -724,7 +724,7 @@ fn resolve_offline_path(
     }
     validate_offline_relative_path(&with_ext)?;
     let lib = library.ok_or_else(|| {
-        "Keine lokale Bibliothek konfiguriert – bitte absoluten Pfad angeben".to_owned()
+        "No local library is configured. Provide an absolute path.".to_owned()
     })?;
     let base = match subfolder.map(str::trim).filter(|s| !s.is_empty()) {
         Some(sub) => {
@@ -864,7 +864,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "get_workspace_status",
-            "description": "Zeigt an, ob TI-ReSpire live läuft, welcher Bibliotheksordner aktiv ist und welche Dokumente geöffnet sind.",
+            "description": "Reports whether the TI-ReSpire desktop app is running, which library folder is active, and which documents are open.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -872,38 +872,38 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_library_files",
-            "description": "Listet Ordner und .tns-Dokumente in der lokalen TI-ReSpire-Bibliothek auf.",
+            "description": "Lists folders and .tns documents in the local TI-ReSpire library.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "subfolder": { "type": "string", "description": "Optionaler Unterordner relativ zur Bibliothek." }
+                    "subfolder": { "type": "string", "description": "Optional subfolder relative to the library." }
                 }
             }
         },
         {
             "name": "open_document",
-            "description": "Öffnet eine lokale .tns-Datei live im TI-ReSpire-Editor und gibt ihre Probleme und Definitionen zurück.",
+            "description": "Opens a local .tns file in the running TI-ReSpire editor and returns its problems and definitions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Dateiname relativ zur Bibliothek oder absoluter Pfad zur .tns-Datei." }
+                    "path": { "type": "string", "description": "File name relative to the library or absolute path to the .tns file." }
                 },
                 "required": ["path"]
             }
         },
         {
             "name": "create_document",
-            "description": "Erstellt ein neues .tns-Dokument (optional direkt mit Funktionen/Programmen) und öffnet es live im Editor. Im Live-Modus bleibt das Dokument standardmäßig ungespeichert (save: false), sodass du es zuerst prüfen und selbst speichern kannst; bei save: true wird ohne 'path' im momentan geöffneten lokalen Bibliotheksordner gespeichert oder direkt am angegebenen 'path'. Vorhandene Zieldateien werden nie überschrieben. Variablennamen über den MCP müssen mit einem Buchstaben beginnen und mindestens drei Buchstaben oder Ziffern enthalten (z. B. 'rad1', 'rad2', 'vk1').",
+            "description": "Creates a .tns document with optional initial functions or programs. In live mode, the editor opens an unsaved draft by default. Set save to true to write the document to the active local library or the explicit path. Existing destination files are never replaced. MCP variable names must start with a letter and contain 3 to 16 letters or digits, such as 'rad1', 'rad2', or 'vk1'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Name der Datei (z. B. 'physik' oder 'physik.tns')." },
-                    "path": { "type": "string", "description": "Optionaler expliziter Zielpfad (relativ zum geöffneten Bibliotheksordner oder absolut, wie bei 'save_document')." },
-                    "subfolder": { "type": "string", "description": "Optionaler Unterordner relativ zur Bibliothek (falls kein 'path' angegeben ist)." },
-                    "save": { "type": "boolean", "description": "Direkt als .tns auf Festplatte speichern (Standard im Live-Modus: false; im Offline-Modus muss save true oder weggelassen sein)." },
+                    "name": { "type": "string", "description": "File name, such as 'physics' or 'physics.tns'." },
+                    "path": { "type": "string", "description": "Optional destination path, relative to the active library or absolute, as in 'save_document'." },
+                    "subfolder": { "type": "string", "description": "Optional subfolder relative to the library. Applies when 'path' is omitted." },
+                    "save": { "type": "boolean", "description": "Save the .tns file immediately. Defaults to false in live mode and must be true or omitted in offline mode." },
                     "definitions": {
                         "type": "array",
-                        "description": "Optionale Liste anfänglicher Funktionen/Programme. Beispiel: [{\"name\": \"kegel\", \"kind\": \"program\", \"access\": \"public\", \"body\": \"Request \\\"Radius 1\\\",rad1\\nRequest \\\"Radius 2\\\",rad2\\nDisp \\\"Summe\\\",rad1+rad2\"}].",
+                        "description": "Optional initial functions or programs, for example [{\"name\":\"radii\",\"kind\":\"program\",\"access\":\"public\",\"body\":\"Request \\\"Radius 1\\\",rad1\\nRequest \\\"Radius 2\\\",rad2\\nDisp \\\"Sum\\\",rad1+rad2\"}].",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -922,87 +922,87 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "read_document",
-            "description": "Liest alle Probleme und TI-Basic-Definitionen eines geöffneten oder angegebenen .tns-Dokuments.",
+            "description": "Reads all problems and TI-Basic definitions from an open or specified .tns document.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "document": { "type": "string", "description": "Dokumentname oder -pfad (optional im Live-Modus: aktives Dokument)." }
+                    "document": { "type": "string", "description": "Document name or path. In live mode, defaults to the active document." }
                 }
             }
         },
         {
             "name": "get_definition",
-            "description": "Liest Quelltext und Metadaten einer einzelnen Funktion oder eines Programms.",
+            "description": "Reads the source code and metadata of a single function or program.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "document": { "type": "string", "description": "Dokumentname oder -pfad (optional im Live-Modus)." },
-                    "problem": { "type": "integer", "minimum": 1, "description": "1-basierte Problemnummer (Standard: sucht in allen Problemen)." },
-                    "name": { "type": "string", "description": "Name der Funktion oder des Programms." }
+                    "document": { "type": "string", "description": "Document name or path. Optional in live mode." },
+                    "problem": { "type": "integer", "minimum": 1, "description": "One-based problem number. Defaults to searching all problems." },
+                    "name": { "type": "string", "description": "Function or program name." }
                 },
                 "required": ["name"]
             }
         },
         {
             "name": "upsert_definition",
-            "description": "Legt eine TI-Basic-Funktion/ein Programm in gespeicherten oder noch ungespeicherten Dokumenten an oder ersetzt den Quelltext live im Editor (inkl. Undo-Unterstützung). Variablennamen müssen mit einem Buchstaben beginnen und mindestens drei Buchstaben oder Ziffern enthalten (z. B. 'rad1', 'rad2', 'vk1').",
+            "description": "Creates or replaces a TI-Basic function or program in a saved or unsaved document. Edits in the running editor can be undone. MCP variable names must start with a letter and contain 3 to 16 letters or digits, such as 'rad1', 'rad2', or 'vk1'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "document": { "type": "string", "description": "Dokumentname oder -pfad (optional im Live-Modus: aktives Dokument)." },
-                    "problem": { "type": "integer", "minimum": 1, "description": "1-basierte Problemnummer (Standard: 1)." },
-                    "name": { "type": "string", "description": "Name der bestehenden oder neuen Definition." },
-                    "new_name": { "type": "string", "description": "Optionaler neuer Name zum Umbenennen." },
+                    "document": { "type": "string", "description": "Document name or path. In live mode, defaults to the active document." },
+                    "problem": { "type": "integer", "minimum": 1, "description": "One-based problem number. Defaults to 1." },
+                    "name": { "type": "string", "description": "Name of the existing or new definition." },
+                    "new_name": { "type": "string", "description": "Optional new name for the definition." },
                     "kind": { "type": "string", "enum": ["function", "program"] },
                     "access": { "type": "string", "enum": ["local", "private", "public"] },
                     "params": { "type": "array", "items": { "type": "string" } },
-                    "body": { "type": "string", "description": "Vollständiger TI-Basic-Rumpf (ohne Define/Func/EndFunc)." },
-                    "save": { "type": "boolean", "description": "Im Live-Modus optional sofort auf Festplatte speichern (Standard: false, damit der Nutzer im Editor prüfen kann)." }
+                    "body": { "type": "string", "description": "Complete TI-Basic body, excluding the Define and Func or Prgm wrapper." },
+                    "save": { "type": "boolean", "description": "Save immediately in live mode. Defaults to false so the user can review edits in the editor." }
                 },
                 "required": ["name", "body"]
             }
         },
         {
             "name": "patch_definition",
-            "description": "Ändert gezielt einen eindeutigen Textabschnitt innerhalb einer bestehenden TI-Basic-Definition (auch in ungespeicherten Editor-Dokumenten) live im Editor. Variablennamen müssen mit einem Buchstaben beginnen und mindestens drei Buchstaben oder Ziffern enthalten (z. B. 'rad1', 'rad2', 'vk1').",
+            "description": "Replaces a unique span of text in an existing TI-Basic definition, including in an unsaved document in the running editor. MCP variable names must start with a letter and contain 3 to 16 letters or digits, such as 'rad1', 'rad2', or 'vk1'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "document": { "type": "string", "description": "Dokumentname oder -pfad (optional im Live-Modus)." },
+                    "document": { "type": "string", "description": "Document name or path. Optional in live mode." },
                     "problem": { "type": "integer", "minimum": 1 },
-                    "name": { "type": "string", "description": "Name der Definition." },
-                    "old_text": { "type": "string", "description": "Exakter vorhandener Textabschnitt (muss eindeutig vorkommen)." },
-                    "new_text": { "type": "string", "description": "Neuer Textabschnitt." },
-                    "save": { "type": "boolean", "description": "Optional direkt speichern." }
+                    "name": { "type": "string", "description": "Definition name." },
+                    "old_text": { "type": "string", "description": "Exact text to replace. It must occur exactly once." },
+                    "new_text": { "type": "string", "description": "Replacement text." },
+                    "save": { "type": "boolean", "description": "Save immediately if true." }
                 },
                 "required": ["name", "old_text", "new_text"]
             }
         },
         {
             "name": "check_syntax",
-            "description": "Prüft die reguläre TI-Basic-Syntax entweder eines freien Code-Snippets oder einer Definition im Dokument.",
+            "description": "Checks standard TI-Basic syntax for a standalone snippet or an existing definition in a document.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "document": { "type": "string" },
                     "problem": { "type": "integer", "minimum": 1 },
                     "name": { "type": "string" },
-                    "code": { "type": "string", "description": "Optionaler direkter TI-Basic-Rumpf zur Syntaxprüfung." },
+                    "code": { "type": "string", "description": "Optional TI-Basic body to check." },
                     "kind": { "type": "string", "enum": ["function", "program"] }
                 }
             }
         },
         {
             "name": "run_expression",
-            "description": "Führt einen TI-Basic-Ausdruck lokal gegen die Funktionen und Programme des Dokuments aus. Optionale 'inputs' beantworten 'Request'-Befehle in Ausführungsreihenfolge als TI-Basic-Ausdrücke. Gibt geordnetes 'transcript' (Eingabeaufforderungen, Antworten und Disp-Ausgaben) sowie weiterhin 'display' und 'result' zurück.",
+            "description": "Evaluates a TI-Basic expression using the document's functions and programs. Optional 'inputs' answer Request commands in execution order. Returns 'display', 'result', and an ordered 'transcript' of prompts, answers, and Disp output.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "document": { "type": "string", "description": "Dokumentname oder -pfad (optional im Live-Modus)." },
-                    "expression": { "type": "string", "description": "Aufruf oder Ausdruck, z. B. 'mittel(2, 6)' oder 'volumen()'." },
+                    "document": { "type": "string", "description": "Document name or path. Optional in live mode." },
+                    "expression": { "type": "string", "description": "Call or expression, such as 'mean2(2, 6)' or 'volume()'." },
                     "inputs": {
                         "type": "array",
-                        "description": "Optionale Eingaben für 'Request'-Befehle in Ausführungsreihenfolge (werden als TI-Basic-Ausdrücke ausgewertet, z. B. [\"2\", \"3/2\", \"4\"]).",
+                        "description": "Optional answers to Request commands in execution order, evaluated as TI-Basic expressions. For example, [\"2\", \"3/2\", \"4\"].",
                         "items": { "type": "string" }
                     }
                 },
@@ -1011,12 +1011,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "save_document",
-            "description": "Kompiliert und speichert das Dokument als .tns auf die Festplatte. Ohne 'path' wird ein ungespeichertes Dokument im momentan geöffneten lokalen Bibliotheksordner gespeichert; vorhandene fremde Zieldateien werden nie überschrieben.",
+            "description": "Compiles and saves the document as a .tns file. An unsaved document defaults to the active local library when 'path' is omitted. Saving to a different path cannot replace an existing file.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "document": { "type": "string", "description": "Dokumentname oder -pfad (optional im Live-Modus)." },
-                    "path": { "type": "string", "description": "Optionaler Zielpfad (relativ zum geöffneten Bibliotheksordner oder absolut)." }
+                    "document": { "type": "string", "description": "Document name or path. Optional in live mode." },
+                    "path": { "type": "string", "description": "Optional destination path, relative to the active library or absolute." }
                 }
             }
         }

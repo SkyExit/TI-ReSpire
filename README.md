@@ -1,44 +1,48 @@
 # TI-ReSpire
 
-TI-ReSpire bearbeitet TI-Nspire-BASIC und verwaltet `.tns`-Dokumente auf dem PC und dem per USB angeschlossenen TI-Nspire CX II. Die Bearbeitung funktioniert offline. Beim Start prüft TI-ReSpire im Hintergrund, ob auf GitHub eine neuere Version verfügbar ist. [Implementierungsplan](IMPLEMENTIERUNGSPLAN.md)
+TI-ReSpire edits TI-Nspire BASIC and manages `.tns` documents on your PC and on a TI-Nspire CX II connected via USB. Editing works offline. On startup, TI-ReSpire checks GitHub for updates in the background. [Patch notes](Patchnotes.md) · [Implementation plan](IMPLEMENTIERUNGSPLAN.md)
 
-## Erste Bibliothek
+## Create your first library
 
-1. Öffne **Neues Dokument** und lege über **+ LibPub-Funktion** eine Funktion im ersten Problem an. Weitere Funktionen, private Helfer und zusätzliche Probleme findest du in der Dokumentstruktur.
-2. Gib Name, Parameter und TI‑Basic ein. In **Formeln** lassen sich Zähler und Nenner direkt bearbeiten. **Quelltext** bietet einen zusammenhängenden Texteditor. **Syntax prüfen** zeigt Zeile und Spalte, **Zur Stelle** fokussiert das betroffene Feld.
-3. **Lokal testen** öffnet die Rechneransicht. Sie führt die Funktionen des ausgewählten Problems aus und unterstützt unter anderem exakte Brüche, Schleifen, Listen, Matrizen und `simult`. Aufrufe außerhalb der lokalen Vorschau können in einer für den Handheld gültigen Definition stehen.
-4. Speichere die Datei oder wähle **Auf Gerät …** und `/MyLib`. Aktualisiere anschließend die Bibliotheken auf dem Handheld. Aus einem anderen Dokument öffnest du öffentliche Funktionen über den Katalog oder rufst sie als `bibliothek\funktion(…)` auf. [TI-Handbuch – Bibliotheksobjekte](https://education.ti.com/html/webhelp/EG_TINspire/DE/content/m_libraries/lb_using_library_objects.HTML)
+1. Open **Neues Dokument** (New Document) and use **+ LibPub-Funktion** to add a public function to the first problem. Use the document tree to add more functions, private helpers, or additional problems.
+2. Enter the name, parameters, and TI-Basic code. **Formeln** lets you edit the numerator and denominator directly. **Quelltext** provides a continuous text editor. **Syntax prüfen** reports the line and column, and **Zur Stelle** focuses the field with the error.
+3. **Lokal testen** opens the calculator view. It runs definitions from the selected problem and supports exact fractions, loops, lists, matrices, and `simult`. The handheld may support additional calls.
+4. Save the file or choose **Auf Gerät …** and select `/MyLib`. Refresh the libraries on the handheld. From another document, select public functions in the catalog or call them as `library\function(…)`. [TI guide to library objects](https://education.ti.com/html/webhelp/EG_TINspire/DE/content/m_libraries/lb_using_library_objects.HTML)
 
-Die **Lokale Bibliothek** zeigt einen gewöhnlichen Ordner mit seinen Unterordnern und Änderungsdaten. **Ordnen** verschiebt oder benennt Dateien um. Die **Gerätebibliothek** öffnet den Gerätespeicher. Dort zeigt **Zuletzt übertragen** die Zeit des Transfers in der aktuellen Sitzung. Schreibgeschützte Dokumente kannst du als unveränderte TNS-Kopie exportieren.
+**Lokale Bibliothek** shows a regular folder with its subfolders and modification dates. **Ordnen** moves or renames files. **Gerätebibliothek** opens the handheld's storage, and **Zuletzt übertragen** shows the transfer time in the current session. You can export read-only documents as unchanged TNS copies.
 
-In der **Rechneransicht** kannst du mit der physischen Tastatur oder mit den Bildschirmtasten eingeben. Auf und Ab im Steuerkreuz blättern durch vorige Eingaben, links und rechts verschieben den Cursor. `ctrl` aktiviert die farbigen Zweitbelegungen für den nächsten Tastendruck. Über `var` fügst du Funktionen des geöffneten Problems in den Ausdruck ein.
+In the calculator view, use your keyboard or the on-screen keys. The up and down arrows browse input history, and the left and right arrows move the cursor. `ctrl` activates the colored secondary functions for the next keypress. Use `var` to insert functions from the open problem into an expression.
 
-## Betriebssysteme und USB
+## Platforms and USB
 
-| Plattform | Paket |
+| Platform | Package |
 | --- | --- |
-| Windows x64, Windows ARM64 | `.msi` für die jeweilige Architektur |
-| Ubuntu x86‑64 | `.deb`, gebaut auf Ubuntu 24.04 |
-| Fedora x86‑64 | `.rpm`, gebaut auf Fedora 44 |
-| CachyOS und Arch x86‑64 | `.pkg.tar.zst` |
-| macOS Intel und Apple Silicon | Manuelles Paketrezept für ein universelles `.dmg` ab macOS 12 |
+| Windows x64, Windows ARM64 | `.msi` for the matching architecture |
+| Ubuntu x86-64 | `.deb`, built on Ubuntu 24.04 |
+| Fedora x86-64 | `.rpm`, built on Fedora 44 |
+| CachyOS and Arch x86-64 | `.pkg.tar.zst` |
+| macOS Intel and Apple Silicon | Manual build recipe for a universal `.dmg` on macOS 12 or later |
 
-Unter Windows verwendet TI-ReSpire die bestehende WinUSB-Bindung. Schließe für Dateioperationen die TI-Schülersoftware, falls sie das Gerät gerade geöffnet hält. Unter Linux installiert das Paket die udev-Regel für den CX II. Stecke den Rechner nach der Installation erneut ein, damit die Regel für die aktive Desktop-Sitzung greift.
+On Windows, TI-ReSpire uses the existing WinUSB binding. Close TI-Nspire Student Software before transferring files if it has the device open. On Linux, the package installs the udev rule for the CX II. Reconnect the handheld after installation so the rule takes effect in the active desktop session.
 
-## Entwicklung und Prüfen
+## MCP integration
+
+TI-ReSpire provides a local MCP server through `ti-respire-cli mcp`. In the desktop app, select **MCP-Connector** and copy the configuration into your MCP client. While TI-ReSpire is running, the server can open and edit documents live. New documents open as unsaved drafts by default in live mode. Use `save_document` or create with `save: true` to write the document to disk.
+
+## Development and testing
 
 ```sh
 cargo test --workspace --locked
 cargo run --release --locked
 ```
 
-`ti-respire-cli` eignet sich für Prüfungen ohne Oberfläche. `inspect` listet gespeicherte Definitionen, `build` erzeugt eine TNS aus einer oder mehreren TI‑Basic-Definitionen, und `device-info`, `device-list`, `push` und `pull` prüfen den Datenaustausch. `push` reserviert einen neuen Namen und verifiziert den Inhalt durch Rücklesen. `TI_RESPIRE_HOME` kann die Einstellungen, Entwürfe und Sicherungen für einen Testlauf in ein separates lokales Verzeichnis legen.
+Use `ti-respire-cli` to test without the desktop app. `inspect` lists saved definitions, and `build` creates a TNS file from one or more TI-Basic definitions. Use `device-info`, `device-list`, `push`, and `pull` to check transfers. `push` reserves a new name and reads the file back to verify its contents. Set `TI_RESPIRE_HOME` to use a separate directory for settings, drafts, and backups during a test run.
 
-## Release lokal bauen
+## Build a release locally
 
-Beide Skripte im Projektordner kompilieren die Anwendung und die CLI im Release-Modus und legen das Installationspaket unter `.dist/` ab.
+Both scripts in the project root build the app and CLI in release mode and write the installer to `.dist/`.
 
-- **Windows** per Doppelklick auf `build-windows.bat` oder per Aufruf in `cmd.exe`. Das Skript wählt x64 oder ARM64 automatisch. Mit `build-windows.bat x64` oder `build-windows.bat arm64` lässt sich das Ziel explizit wählen. Benötigt werden Rust mit dem passenden MSVC-Ziel und die MSVC Build Tools für diese Architektur. Falls WiX fehlt, installiert das Skript WiX 5.0.2 mit dem .NET SDK.
-- **Linux x86-64** mit `./build-linux.sh`. Das Skript erstellt auf Debian und Ubuntu ein `.deb`, auf Fedora ein `.rpm` und auf Arch und CachyOS ein `.pkg.tar.zst`. Mit `./build-linux.sh deb`, `rpm` oder `arch` lässt sich das Format explizit wählen. Benötigt werden Rust, ein nativer Linker und je nach Format `dpkg-deb` und `objdump`, `rpmbuild` und die systemd-RPM-Makros oder `makepkg` samt den Abhängigkeiten aus `packaging/linux/PKGBUILD`.
+- On **Windows**, double-click `build-windows.bat` or run it in `cmd.exe`. The script detects x64 or ARM64. Use `build-windows.bat x64` or `build-windows.bat arm64` to select the target explicitly. You need Rust with the matching MSVC target and MSVC Build Tools. If WiX is missing, the script installs WiX 5.0.2 with the .NET SDK.
+- On **Linux x86-64**, run `./build-linux.sh`. The script builds a `.deb` on Debian and Ubuntu, an `.rpm` on Fedora, and a `.pkg.tar.zst` on Arch and CachyOS. To select a format explicitly, pass `deb`, `rpm`, or `arch`. You need Rust, a native linker, and the tools for your package format. Debian packages require `dpkg-deb` and `objdump`. Fedora packages require `rpmbuild` and the systemd RPM macros. Arch packages require `makepkg` and the dependencies in `packaging/linux/PKGBUILD`.
 
-GitHub Actions baut und testet dieselben Plattformen. Bei einem Push auf den Standardbranch lädt der Workflow die erfolgreichen Pakete in den Release-Entwurf der Cargo-Version hoch. Geräteabnahmen erfordern einen angeschlossenen CX II.
+GitHub Actions builds and tests the supported Windows and Linux packages. On a push to the default branch, it uploads successful builds to a draft for the Cargo workspace version and takes the release description from [Patchnotes.md](Patchnotes.md). Hardware acceptance tests require a connected CX II. [Repository workflow](workflow.md)

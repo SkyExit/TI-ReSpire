@@ -1,8 +1,8 @@
-# Drittanbieter und Formatquellen
+# Third-party software and format references
 
-Das TNS-Formatmodul verwendet die Formatbeschreibung, Tabellendaten und Kompatibilitätskonstanten von TnsTools. Der Lizenzhinweis folgt unten. [TnsTools](https://github.com/MaksimirKurtov/TnsTools)
+The TNS format module uses the format specification, table data, and compatibility constants from TnsTools. Its license appears below. [TnsTools](https://github.com/MaksimirKurtov/TnsTools)
 
-Die Implementierung des CX-II-Dateidienstes verwendet die öffentlich dokumentierten Nachrichtenformate. [NavNet-Dokumentation](https://www.hackspire.org/USB_Protocol/) · [CX-II-Referenz für das NNSE-Drahtformat](https://github.com/Vogtinator/libnspire/blob/master/src/cx2.cpp)
+The CX II file service uses publicly documented message formats. [NavNet documentation](https://www.hackspire.org/USB_Protocol/) · [CX II NNSE wire format reference](https://github.com/Vogtinator/libnspire/blob/master/src/cx2.cpp)
 
 ## TnsTools
 

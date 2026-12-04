@@ -145,10 +145,12 @@ pub fn download(release: &Release) -> Result<PathBuf> {
     }
     let file_name = ti_library::component(&release.asset_name)
         .context("Ungültiger Dateiname des Update-Pakets")?;
-    let dir = std::env::temp_dir().join("ti-respire-update");
-    fs::create_dir_all(&dir)?;
-    let target = dir.join(file_name);
-    let _ = fs::remove_file(&target);
+    let update_root = std::env::temp_dir().join("ti-respire-update");
+    fs::create_dir_all(&update_root)?;
+    let dir = tempfile::Builder::new()
+        .prefix("update-")
+        .tempdir_in(update_root)?;
+    let target = dir.path().join(file_name);
 
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
     let output = command(curl)
@@ -173,7 +175,6 @@ pub fn download(release: &Release) -> Result<PathBuf> {
         .output()
         .context("Download konnte nicht gestartet werden")?;
     if !output.status.success() {
-        let _ = fs::remove_file(&target);
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         if stderr.is_empty() {
             bail!("Download fehlgeschlagen ({})", output.status);
@@ -182,9 +183,9 @@ pub fn download(release: &Release) -> Result<PathBuf> {
     }
     let len = fs::metadata(&target)?.len();
     if len == 0 || (release.size > 0 && len != release.size) {
-        let _ = fs::remove_file(&target);
         bail!("Heruntergeladenes Update-Paket ist unvollständig");
     }
+    let _ = dir.keep();
     Ok(target)
 }
 
@@ -198,85 +199,13 @@ pub fn install_and_restart(package: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         let script = dir.join("apply-update.ps1");
-        let ps = r#"param([int]$OldPid, [string]$MsiPath, [string]$FallbackExe)
-Wait-Process -Id $OldPid -Timeout 15 -ErrorAction SilentlyContinue
-$InstallDir = (Split-Path -Parent $FallbackExe).TrimEnd('\')
-$needsAdmin = $false
-$pf = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
-foreach ($root in $pf) {
-    $trimmed = $root.TrimEnd('\')
-    if ($InstallDir.StartsWith($trimmed + '\', [System.StringComparison]::OrdinalIgnoreCase) -or
-        $InstallDir.Equals($trimmed, [System.StringComparison]::OrdinalIgnoreCase)) {
-        $needsAdmin = $true
-    }
-}
-if (-not $needsAdmin -and (Test-Path 'HKLM:\Software\TI-ReSpire')) {
-    $needsAdmin = $true
-}
-if (-not $needsAdmin) {
-    $uninstallKeys = @(
-        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
-        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
-    )
-    if (Get-ItemProperty -Path $uninstallKeys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'TI-ReSpire' }) {
-        $needsAdmin = $true
-    }
-}
-if (-not $needsAdmin) {
-    try {
-        $probe = Join-Path $InstallDir ('.write-test-' + [Guid]::NewGuid().ToString('N'))
-        [IO.File]::WriteAllText($probe, '')
-        Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
-    } catch {
-        $needsAdmin = $true
-    }
-}
-$proc = $null
-try {
-    if ($needsAdmin) {
-        $argStr = '/i "' + $MsiPath + '" /passive /norestart ALLUSERS=1 APPLICATIONFOLDER="' + $InstallDir + '" WixAppFolder=WixPerMachineFolder'
-        $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $argStr -Verb RunAs -Wait -PassThru
-    } else {
-        $argStr = '/i "' + $MsiPath + '" /passive /norestart ALLUSERS=2 MSIINSTALLPERUSER=1 APPLICATIONFOLDER="' + $InstallDir + '" WixAppFolder=WixPerUserFolder'
-        $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $argStr -Wait -PassThru
-    }
-} catch {
-    $proc = $null
-}
-$installed = Join-Path $InstallDir 'ti-respire.exe'
-$relaunch = if (Test-Path -LiteralPath $FallbackExe -PathType Leaf) {
-    $FallbackExe
-} elseif (Test-Path -LiteralPath $installed -PathType Leaf) {
-    $installed
-} else {
-    Join-Path $env:ProgramFiles 'TI-ReSpire\ti-respire.exe'
-}
-if ($null -ne $proc -and ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010)) {
-    Start-Process -FilePath $relaunch
-}
-Remove-Item -LiteralPath $MsiPath -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
-"#;
-        fs::write(&script, ps)?;
-        let mut cmd = Command::new("powershell.exe");
-        cmd.args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-        ])
-        .arg(&script)
-        .arg(pid.to_string())
-        .arg(package)
-        .arg(&current_exe)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000 | 0x0000_0008); // CREATE_NO_WINDOW | DETACHED_PROCESS
-        cmd.spawn().context("Windows-Installer konnte nicht gestartet werden")?;
+        fs::write(&script, concat!("\u{feff}", include_str!("updates/windows.ps1")))?;
+        windows_update_command(&script)
+            .arg(pid.to_string())
+            .arg(package)
+            .arg(&current_exe)
+            .spawn()
+            .context("Windows-Installer konnte nicht gestartet werden")?;
         return Ok(());
     }
 
@@ -304,6 +233,7 @@ else
     "$FALLBACK" >/dev/null 2>&1 &
 fi
 rm -f "$DMG" "$0"
+rmdir "$(dirname "$DMG")" 2>/dev/null || true
 "#;
         fs::write(&script, sh)?;
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
@@ -340,6 +270,7 @@ else
     nohup "$FALLBACK" >/dev/null 2>&1 &
 fi
 rm -f "$PKG" "$0"
+rmdir "$(dirname "$PKG")" 2>/dev/null || true
 "#;
         fs::write(&script, sh)?;
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
@@ -374,6 +305,25 @@ pub fn open_releases() {
     let _ = command(program).args(args).status();
 }
 
+#[cfg(windows)]
+fn windows_update_command(script: &Path) -> Command {
+    // Windows PowerShell may exit without running -File with DETACHED_PROCESS.
+    let mut helper = command("powershell.exe");
+    helper
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    helper
+}
+
 fn command(program: &str) -> Command {
     #[allow(unused_mut)]
     let mut command = Command::new(program);
@@ -388,6 +338,22 @@ fn command(program: &str) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_update_process_runs_its_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("apply update.ps1");
+        fs::write(
+            &script,
+            "Set-Content -LiteralPath (Join-Path $PSScriptRoot 'started.txt') -Value 'started'",
+        )
+        .unwrap();
+
+        assert!(windows_update_command(&script).status().unwrap().success());
+        let marker = fs::read_to_string(dir.path().join("started.txt")).unwrap();
+        assert_eq!(marker.trim(), "started");
+    }
 
     #[test]
     fn only_a_newer_published_release_with_matching_asset_triggers_notice() {

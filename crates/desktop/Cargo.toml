@@ -18,13 +18,11 @@ semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 ti-basic.workspace = true
 ti-tns.workspace = true
 ti-usb.workspace = true
 ti-library.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true

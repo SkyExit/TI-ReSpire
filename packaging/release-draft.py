@@ -34,6 +34,17 @@ def gh_json(*args):
     return json.loads(subprocess.check_output(["gh", *args], text=True, encoding="utf-8"))
 
 
+def patchnotes_for(tag):
+    history = Path(__file__).resolve().parents[1] / "Patchnotes.md"
+    for section in history.read_text(encoding="utf-8").split("\n## "):
+        heading, _, body = section.partition("\n")
+        if heading in {tag, f"{tag} (Unreleased)"}:
+            if notes := body.strip():
+                return notes
+            break
+    raise RuntimeError(f"Missing patch notes for {tag} in {history.name}")
+
+
 def upload_release(directory):
     metadata = subprocess.check_output(
         ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
@@ -76,15 +87,20 @@ def upload_release(directory):
     if tag_refs and tag_refs[-1].split()[0] != commit:
         raise RuntimeError(f"{tag} is already tagged at a different commit")
 
+    notes = patchnotes_for(tag)
     date = datetime.now(ZoneInfo("Europe/Berlin")).date().isoformat()
     title = f"{tag} ({date})"
     if draft is None:
-        args = ["gh", "release", "create", tag, "--draft", "--target", commit, "--title", title]
+        args = [
+            "gh", "release", "create", tag, "--draft", "--target", commit, "--title", title,
+            "--notes-file", "-",
+        ]
         if "-" in version.split("+", 1)[0]:
             args.append("--prerelease")
-        subprocess.run([*args, *packages], check=True)
+        subprocess.run([*args, *packages], input=notes, encoding="utf-8", check=True)
         return
 
+    edit_args = ["gh", "release", "edit", tag, "--notes-file", "-"]
     if refresh_draft:
         # Remove packages for the previous commit before changing the draft's target.
         for asset in draft["assets"]:
@@ -93,13 +109,13 @@ def upload_release(directory):
                     ["gh", "api", "--method", "DELETE", f"{repository}/releases/assets/{asset['id']}"],
                     check=True,
                 )
-        subprocess.run(
-            ["gh", "release", "edit", tag, "--target", commit, "--title", title],
-            check=True,
-        )
+        edit_args.extend(["--target", commit, "--title", title])
     else:
         uploaded = {asset["name"] for asset in draft["assets"] if asset["state"] == "uploaded"}
         packages = [package for package in packages if package.name not in uploaded]
+
+    if refresh_draft or (draft.get("body") or "").strip() != notes:
+        subprocess.run(edit_args, input=notes, encoding="utf-8", check=True)
 
     if packages:
         subprocess.run(["gh", "release", "upload", tag, "--clobber", *packages], check=True)
