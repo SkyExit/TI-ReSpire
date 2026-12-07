@@ -30,6 +30,16 @@ function Test-MachineInstall {
     return $false
 }
 
+function Test-InstalledCliInUse {
+    $cliPath = Join-Path $installDir 'ti-respire-cli.exe'
+    foreach ($process in Get-Process -Name 'ti-respire-cli' -ErrorAction SilentlyContinue) {
+        if ($cliPath.Equals($process.Path, [StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
+}
+
 $result = 1
 $message = $null
 $shouldRelaunch = $false
@@ -39,21 +49,26 @@ try {
         Wait-Process -InputObject $oldProcess -Timeout 30
     }
     $shouldRelaunch = $true
-
     $arguments = '/i "{0}" /passive /norestart /L*v "{1}" APPLICATIONFOLDER="{2}"' -f $MsiPath, $msiLog, $installDir
-    if (Test-MachineInstall) {
+    if (Test-InstalledCliInUse) {
+        $installer = $null
+        $message = "Die Kommandozeile dieser Installation wird gerade verwendet (zum Beispiel von einem MCP-Client). Starte das Update erneut, sobald die Verbindung beendet ist."
+        Set-Content -LiteralPath $updateLog -Value $message
+    } elseif (Test-MachineInstall) {
         Set-Content -LiteralPath $updateLog -Value "Updating the machine-wide installation at $installDir"
         $installer = Start-Process msiexec.exe -ArgumentList "$arguments ALLUSERS=1 WixAppFolder=WixPerMachineFolder" -Verb RunAs -Wait -PassThru
     } else {
         Set-Content -LiteralPath $updateLog -Value "Updating the per-user installation at $installDir"
         $installer = Start-Process msiexec.exe -ArgumentList "$arguments ALLUSERS=2 MSIINSTALLPERUSER=1 WixAppFolder=WixPerUserFolder" -Wait -PassThru
     }
-    $result = $installer.ExitCode
-    Add-Content -LiteralPath $updateLog -Value "Windows Installer exit code: $result"
-    if ($result -eq 3010) {
-        $message = "Windows muss neu gestartet werden, um das Update abzuschließen.`n`nProtokoll: $msiLog"
-    } elseif ($result -ne 0) {
-        $message = "Das Update konnte nicht installiert werden (Windows Installer: $result).`n`nProtokoll: $msiLog"
+    if ($installer) {
+        $result = $installer.ExitCode
+        Add-Content -LiteralPath $updateLog -Value "Windows Installer exit code: $result"
+        if ($result -eq 3010) {
+            $message = "Windows muss neu gestartet werden, um das Update abzuschließen.`n`nProtokoll: $msiLog"
+        } elseif ($result -ne 0) {
+            $message = "Das Update konnte nicht installiert werden (Windows Installer: $result).`n`nProtokoll: $msiLog"
+        }
     }
 } catch {
     Add-Content -LiteralPath $updateLog -Value $_.Exception.Message -ErrorAction SilentlyContinue

@@ -57,7 +57,7 @@ fn handheld(app: &App) -> Element<'_, Message> {
         modifiers(calc),
         math_keys(calc),
         divider(TRIM),
-        letters(),
+        letters(calc),
     ]
     .spacing(9)
     .padding([13, 17]);
@@ -78,13 +78,29 @@ fn display(calc: &Calculator) -> Element<'_, Message> {
             .then(|| entry.values.last())
             .flatten()
     });
-    let preview = if let Some(value) = result {
-        math::display_parts(&value.parts, &value.text, 20)
-    } else if expression.is_empty() {
+    let preview = if expression.is_empty() {
         text("0").font(CODE).size(21).color(LCD_MUTE).into()
     } else {
-        math::display_parts(preview_parts, expression, 17)
+        math::scroll_formula(math::calculator_display(
+            preview_parts,
+            expression,
+            17,
+            LCD_INK,
+            true,
+            Some(calc.selection()),
+        ))
     };
+    let mut preview = column![preview].spacing(3);
+    if let Some(value) = result {
+        preview = preview.push(math::scroll_formula(math::calculator_display(
+            &value.parts,
+            &value.text,
+            20,
+            LCD_INK,
+            false,
+            None,
+        )));
+    }
     let mode = if calc.cancel.is_some() {
         "Rechnet …"
     } else if calc.ctrl && calc.shift {
@@ -106,7 +122,7 @@ fn display(calc: &Calculator) -> Element<'_, Message> {
         .padding([6, 8])
         .placeholder("Ausdruck eingeben")
         .wrapping(iced::widget::text::Wrapping::None)
-        .key_binding(calc_binding)
+        .key_binding(move |event| calc_binding(event, expression.contains(math::HOLE)))
         .on_action(|action| Message::Calculator(Calc::Input(action)))
         .style(|_, status| text_editor::Style {
             background: color!(0xeef2e7).into(),
@@ -151,7 +167,9 @@ fn display(calc: &Calculator) -> Element<'_, Message> {
     .align_y(Alignment::Center);
     let glass = column![
         status_bar,
-        container(preview).align_y(Alignment::Center).height(48),
+        container(preview)
+            .align_y(Alignment::Center)
+            .padding([4, 0]),
         field,
     ]
     .spacing(4)
@@ -170,10 +188,30 @@ fn display(calc: &Calculator) -> Element<'_, Message> {
         .into()
 }
 
-fn calc_binding(event: KeyPress) -> Option<Binding<Message>> {
+fn calc_binding(event: KeyPress, has_holes: bool) -> Option<Binding<Message>> {
     if matches!(event.status, text_editor::Status::Focused { .. }) {
-        if event.modifiers.command() && !event.modifiers.shift() && matches!(event.key, Key::Named(Named::Enter)) {
+        if event.modifiers.control() {
+            let action = match event.modified_key.as_ref() {
+                Key::Character("=") => Some(Calc::Palette(Palette::Relations)),
+                Key::Character("^") => Some(Calc::NthRoot),
+                Key::Character("/" | "÷") => Some(Calc::Fraction),
+                Key::Character("π" | "p") => Some(Calc::Palette(Palette::Constants)),
+                _ => None,
+            };
+            if let Some(action) = action {
+                return Some(Binding::Custom(Message::Calculator(action)));
+            }
+        }
+        if event.modifiers.command()
+            && !event.modifiers.shift()
+            && matches!(event.key, Key::Named(Named::Enter))
+        {
             return Some(Binding::Custom(Message::Calculator(Calc::RunApprox)));
+        }
+        if has_holes && !event.modifiers.command() && matches!(event.key, Key::Named(Named::Tab)) {
+            return Some(Binding::Custom(Message::Calculator(Calc::NextHole(
+                event.modifiers.shift(),
+            ))));
         }
         if !event.modifiers.command() && !event.modifiers.shift() {
             let action = match event.key {
@@ -211,7 +249,16 @@ fn navigation(app: &App) -> Element<'static, Message> {
             Cap::White,
             29,
         ),
-        cap("tab", Message::FocusNext(false), Cap::White, 29),
+        cap(
+            "tab",
+            if calc.preview_parts().0.contains(math::HOLE) {
+                Message::Calculator(Calc::NextHole(calc.shift))
+            } else {
+                Message::FocusNext(false)
+            },
+            Cap::White,
+            29
+        ),
     ]
     .spacing(8)
     .width(69);
@@ -310,7 +357,11 @@ fn math_keys(calc: &Calculator) -> Element<'static, Message> {
     column![
         row![
             group(
-                white("=", K("="), Some(("≠", K("≠")))),
+                white(
+                    "=",
+                    K("="),
+                    Some(("≤ ≥ ≠", Calc::Palette(Palette::Relations)))
+                ),
                 white("trig", Calc::Palette(Palette::Trig), None)
             ),
             digit("7", K("7"), None),
@@ -324,7 +375,7 @@ fn math_keys(calc: &Calculator) -> Element<'static, Message> {
         .spacing(7),
         row![
             group(
-                white("^", K("^"), None),
+                white("^", K("^"), Some(("ⁿ√", Calc::NthRoot))),
                 white("x²", K("^2"), Some(("√", K("sqrt("))))
             ),
             digit("4", K("4"), None),
@@ -332,7 +383,7 @@ fn math_keys(calc: &Calculator) -> Element<'static, Message> {
             digit("6", K("6"), None),
             group(
                 white("×", K("*"), None),
-                white("÷", K("/"), Some(("Bruch", K("/"))))
+                white("÷", K("/"), Some(("Bruch", Calc::Fraction)))
             ),
         ]
         .spacing(7),
@@ -363,7 +414,7 @@ fn math_keys(calc: &Calculator) -> Element<'static, Message> {
     .into()
 }
 
-fn letters() -> Element<'static, Message> {
+fn letters(calc: &Calculator) -> Element<'static, Message> {
     let mut keys = Column::new().spacing(5);
     for (first, letters, last) in [
         (
@@ -378,10 +429,35 @@ fn letters() -> Element<'static, Message> {
         ),
         ((",", Calc::Key(",")), "OPQRSTU", ("↵", Calc::Run)),
     ] {
-        let line = row![cap(first.0, Message::Calculator(first.1), Cap::Small, 27)]
-            .extend(letters.chars().map(letter))
-            .push(cap(last.0, Message::Calculator(last.1), Cap::Small, 27))
-            .spacing(5);
+        let constants_row = first.0 == "π";
+        let key = if constants_row {
+            legend_cap(
+                calc,
+                first.0,
+                first.1,
+                Some(("∞ ⅈ °", Calc::Palette(Palette::Constants))),
+                Cap::Small,
+                27,
+            )
+        } else {
+            cap(first.0, Message::Calculator(first.1), Cap::Small, 27)
+        };
+        let mut line = row![key];
+        for key in letters.chars().map(letter).chain(std::iter::once(cap(
+            last.0,
+            Message::Calculator(last.1),
+            Cap::Small,
+            27,
+        ))) {
+            line = line.push(if constants_row {
+                column![Space::new().height(16), key]
+                    .width(Length::Fill)
+                    .into()
+            } else {
+                key
+            });
+        }
+        let line = line.spacing(5);
         keys = keys.push(line);
     }
     keys.push(
@@ -453,13 +529,17 @@ fn cap_body(
     cap: Cap,
     height: u32,
 ) -> Element<'static, Message> {
-    button(container(body).center_x(Length::Fill))
-        .width(Length::Fill)
-        .height(height)
-        .padding([0, 1])
-        .on_press(action)
-        .style(move |_, status| cap_style(cap, status))
-        .into()
+    button(
+        container(body)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(height)
+    .padding([0, 1])
+    .on_press(action)
+    .style(move |_, status| cap_style(cap, status))
+    .into()
 }
 
 fn legend_cap(
@@ -477,13 +557,13 @@ fn legend_cap(
         default
     };
     column![
-        text(legend)
-            .font(SEMIBOLD)
-            .size(11)
-            .color(if calc.ctrl { Color::WHITE } else { LEGEND })
-            .align_x(Alignment::Center)
-            .width(Length::Fill)
-            .height(13),
+        container(text(legend).font(SEMIBOLD).size(11).color(if calc.ctrl {
+            Color::WHITE
+        } else {
+            LEGEND
+        }))
+        .center_x(Length::Fill)
+        .height(16),
         cap(label, Message::Calculator(action), appearance, height),
     ]
     .width(Length::Fill)
@@ -614,7 +694,11 @@ fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
         ]
         .spacing(7);
         for value in &entry.values {
-            result = result.push(math::display_parts(&value.parts, &value.text, 21));
+            result = result.push(math::scroll_formula(math::display_parts(
+                &value.parts,
+                &value.text,
+                21,
+            )));
         }
         history = history
             .push(
@@ -737,6 +821,30 @@ fn command_palette(app: &App, palette: Palette, p: UiPalette) -> Element<'_, Mes
                 ("!", "!"),
                 ("°", "°"),
                 ("▶Approx", "▶Approx"),
+            ],
+        ),
+        Palette::Relations => (
+            "Vergleiche und Bedingungen",
+            &[
+                ("=", "="),
+                ("≠", "≠"),
+                ("<", "<"),
+                ("≤", "≤"),
+                (">", ">"),
+                ("≥", "≥"),
+                ("|", " | "),
+            ],
+        ),
+        Palette::Constants => (
+            "Konstanten und Winkel",
+            &[
+                ("π", "π"),
+                ("ℯ", "ℯ"),
+                ("ⅈ", "ⅈ"),
+                ("∞", "∞"),
+                ("−∞", "−∞"),
+                ("°", "°"),
+                ("undef", "undef"),
             ],
         ),
         Palette::Structures => (

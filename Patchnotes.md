@@ -2,13 +2,20 @@
 
 This history summarizes the changes recorded in each beta version. The next version is still in development.
 
-## v0.5.1-BETA (Unreleased)
+## v0.5.2-BETA
+
+- Close the desktop MCP bridge on exit while keeping independently started CLI sessions available. Retry a Windows update after the CLI from that installation has exited.
+- Space the calculator's secondary key labels and add comparison operators, constants, angle degrees, and an nth-root template.
+- Display nested fractions with measured fraction bars. Edit the numerator and denominator separately and select a fraction before deleting it.
+- Run package builds on pushes to the main branch, on pull requests, and on manual dispatch. Release tags no longer start an additional build.
+
+## v0.5.1-BETA
 
 - Loaded non-program symbols from `.tns` documents (stored variables/string matrices such as `lib_strings_*` and one-line expression functions such as `dn_order`) into `ti-tns`, `LibraryCatalog`, and `LibrarySet` while keeping `.tns` saving byte-preserving.
 - Added support for TI-Nspire PUA integer symbol `\u{f042}` (`@n`), placeholder `?`, empty `Prgm`/`Func` definitions, string/mixed matrices across `rowDim`/`subMat`/`augment`/`^T`, `zeros` with a variable list, symbolic `nCr`/`nPr`, fourth `when` unknown branch, real power equations in `solve`, and `AUTO`-mode contagious float propagation.
 - Enforced strict TI-Nspire cross-document access rules so `LibPriv` definitions and library variables are only callable inside their own library (or open drafts), not via qualified calls from unrelated documents.
 
-## v0.5.0-BETA (Unreleased)
+## v0.5.0-BETA
 
 - Added a native pure-Rust Computer Algebra System (CAS) modeled after the TI-Nspire CX II-T CAS, supporting symbolic simplification, exact radicals, complex numbers, algebra (`solve`, `cSolve`, `zeros`, `cZeros`, `linSolve`, `nSolve`, `factor`, `cFactor`, `expand`, `propFrac`, `comDenom`, `completeSquare`, `tExpand`, `tCollect`), calculus (`derivative`, `integral`, `nDeriv`, `nInt`, `limit`, `taylor`, `∑`, `∏`, `impDif`, `tangentLine`, `normalLine`, `fMin`, `fMax`, `deSolve`), and symbolic linear algebra (`det`, `rref`, `simult`, `eigVl`, `eigVc`, `dotP`, `crossP`, `M - λ`, `M^-1`, `M^T`).
 - Upgraded the desktop calculator with persistent session variables and inline `Define`d functions, `RAD`/`DEG`/`GRAD`, `AUTO`/`EXACT`/`APPROX`, and `REAL`/`a+bi` mode toggles, `ctrl+enter` approximate evaluation, interactive `Request`/`RequestStr` prompts, and expanded CAS palettes.

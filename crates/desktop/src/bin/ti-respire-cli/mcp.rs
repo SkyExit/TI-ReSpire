@@ -5,25 +5,29 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use ti_basic::{
-    Access, AngleMode, CalcMode, CasSettings, ComplexFormat, Kind, Limits, Routine, RunOutcome,
-    Session, compile, name_key, run_in_session,
+    Access, AngleMode, CalcMode, ComplexFormat, Kind, Limits, Routine, RunOutcome, Session,
+    compile, name_key, run_in_session,
 };
 use ti_library::bridge::{
     self, BridgeRequest, BridgeResponse, RoutineSpec, execution_json_with_settings,
     validate_mcp_routine,
 };
 use ti_library::{AppData, Expected, Library, LibraryCatalog, OpenDocumentOverlay, fingerprint};
-use ti_tns::Document;
+use ti_tns::{Document, StoredSymbolKind};
+
+const CAS_RESOURCE_URI: &str = "ti-respire://docs/cas-reference";
+const MCP_CAS_GUIDE: &str = include_str!("../../../../../docs/MCP.md");
 
 pub fn run_stdio() -> Result<()> {
     let data = AppData::discover().context("AppData-Verzeichnis konnte nicht geöffnet werden")?;
+    let mut offline_session = Session::new();
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = io::BufReader::new(stdin.lock());
     let mut writer = io::BufWriter::new(stdout.lock());
 
     while let Some((msg, lsp_framed)) = read_message(&mut reader)? {
-        if let Some(reply) = handle_jsonrpc(&data, msg) {
+        if let Some(reply) = handle_jsonrpc(&data, &mut offline_session, msg) {
             write_message(&mut writer, &reply, lsp_framed)?;
         }
     }
@@ -94,7 +98,7 @@ fn write_message<W: Write>(writer: &mut W, value: &Value, lsp_framed: bool) -> R
     Ok(())
 }
 
-fn handle_jsonrpc(data: &AppData, msg: Value) -> Option<Value> {
+fn handle_jsonrpc(data: &AppData, offline_session: &mut Session, msg: Value) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(Value::as_str);
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
@@ -114,13 +118,14 @@ fn handle_jsonrpc(data: &AppData, msg: Value) -> Option<Value> {
             Ok(json!({
                 "protocolVersion": protocol,
                 "capabilities": {
-                    "tools": { "listChanged": false }
+                    "tools": { "listChanged": false },
+                    "resources": { "subscribe": false, "listChanged": false }
                 },
                 "serverInfo": {
                     "name": "ti-respire",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "Local TI-ReSpire MCP server for creating, reading, checking, testing, and editing TI-Nspire TI-Basic (.tns) documents with a native TI-Nspire CX II-T CAS engine. In live mode, create_document opens a named, unsaved draft by default. All saved library .tns documents and all open temporary drafts can be called directly in run_expression (e.g. 'lib\\fn(...)'). Use list_callable_programs to discover all callable functions/programs, and set use_session: true on run_expression to run in the live desktop calculator session. MCP variable names must start with a letter and contain 3 to 16 letters or digits, such as 'rad1', 'rad2', or 'vk1'."
+                "instructions": "Local TI-ReSpire MCP server with a built-in TI-Nspire CX II-T CAS engine for authoring, checking, and live-testing TI-Basic (.tns) documents and symbolic CAS expressions (identical on Windows and Linux). CAS capabilities in run_expression include: exact/approx/auto arithmetic & radicals, complex numbers (real/rectangular/polar), angles (radian/degree/gradian), algebra (expand, factor, cFactor, comDenom, propFrac, completeSquare, tExpand, tCollect, | substitution incl. matrix polynomials p(x)|x=M), solvers (solve, cSolve, zeros/cZeros incl. variable lists, linSolve, nSolve, deSolve, inequalities, real power equations), calculus (derivative/d, nDeriv, impDif, integral, nInt, arcLen, limit, taylor, ∑, ∏, fMin, fMax, tangentLine, normalLine), and linear algebra (det, ref, rref, simult, eigVl, eigVc, dotP, crossP, norm, trace, diag, subMat, augment, M^-1, M^T, M ± λ). All saved library .tns files (including stored string matrices & expression functions) and all open temporary drafts can be called directly (e.g. 'lib\\fn(...)'). LibPub is callable cross-document; LibPriv is allowed only within the same library or open drafts; Local is allowed in the active document or open drafts. Supply Request/RequestStr answers via ordered 'inputs', use 'list_callable_programs' to discover entry points, use 'use_session: true' for stateful testing (e.g. statics/ans/Define), and call 'reset_calculator' to clear session state. Variable naming rule: identifiers written into .tns documents (create_document/upsert_definition/patch_definition) must start with a letter and have 3 to 16 letters or digits (e.g. 'rad1', 'vk1'), whereas run_expression and check_syntax accept any valid TI-Basic/CAS name such as 'x' or 'y'. Read resource 'ti-respire://docs/cas-reference' for full examples and syntax details."
             }))
         }
         "ping" => Ok(json!({})),
@@ -131,7 +136,29 @@ fn handle_jsonrpc(data: &AppData, msg: Value) -> Option<Value> {
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            Ok(call_tool(data, name, args))
+            Ok(call_tool(data, offline_session, name, args))
+        }
+        "resources/list" => Ok(json!({
+            "resources": [{
+                "uri": CAS_RESOURCE_URI,
+                "name": "TI-ReSpire CAS & MCP Reference",
+                "description": "Complete reference for TI-Nspire CX II-T CAS commands, modes, visibility rules, stateful/interactive testing, and MCP tool usage.",
+                "mimeType": "text/markdown"
+            }]
+        })),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            if uri == CAS_RESOURCE_URI {
+                Ok(json!({
+                    "contents": [{
+                        "uri": CAS_RESOURCE_URI,
+                        "mimeType": "text/markdown",
+                        "text": MCP_CAS_GUIDE
+                    }]
+                }))
+            } else {
+                Err((-32602, format!("Unbekannte Ressource: {uri}")))
+            }
         }
         other => Err((-32601, format!("Unbekannte Methode: {other}"))),
     };
@@ -157,7 +184,7 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     })
 }
 
-fn call_tool(data: &AppData, name: &str, args: Value) -> Value {
+fn call_tool(data: &AppData, offline_session: &mut Session, name: &str, args: Value) -> Value {
     let request = match tool_to_request(name, &args) {
         Ok(req) => req,
         Err(err) => return mcp_tool_error(&err),
@@ -170,7 +197,7 @@ fn call_tool(data: &AppData, name: &str, args: Value) -> Value {
         };
     }
 
-    match execute_offline(data, request) {
+    match execute_offline(data, offline_session, request) {
         Ok(val) => response_to_mcp(BridgeResponse::ok(val), "offline"),
         Err(err) => mcp_tool_error(&err),
     }
@@ -440,7 +467,11 @@ fn tool_to_request(name: &str, args: &Value) -> Result<BridgeRequest, String> {
     }
 }
 
-fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, String> {
+fn execute_offline(
+    data: &AppData,
+    offline_session: &mut Session,
+    request: BridgeRequest,
+) -> Result<Value, String> {
     let library = data
         .library()
         .map_err(|e| e.to_string())?
@@ -448,12 +479,30 @@ fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, Stri
 
     match request {
         BridgeRequest::Ping => Ok(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") })),
-        BridgeRequest::WorkspaceStatus => Ok(json!({
-            "mode": "offline",
-            "version": env!("CARGO_PKG_VERSION"),
-            "library_root": library.as_ref().map(|l| l.root().display().to_string()),
-            "hint": "The TI-ReSpire desktop app is closed. File operations run directly on disk."
-        })),
+        BridgeRequest::WorkspaceStatus => {
+            let variables: Vec<_> = offline_session
+                .variables()
+                .into_iter()
+                .map(|(name, value)| json!({ "name": name, "value": value }))
+                .collect();
+            let user_routines: Vec<_> = offline_session
+                .routine_signatures()
+                .into_iter()
+                .map(|(name, signature)| json!({ "name": name, "signature": signature }))
+                .collect();
+            Ok(json!({
+                "mode": "offline",
+                "version": env!("CARGO_PKG_VERSION"),
+                "library_root": library.as_ref().map(|l| l.root().display().to_string()),
+                "open_documents": [],
+                "calculator": {
+                    "settings": offline_session.settings,
+                    "variables": variables,
+                    "user_routines": user_routines,
+                },
+                "hint": "The TI-ReSpire desktop app is closed. File operations run directly on disk with a persistent offline calculator session."
+            }))
+        }
         BridgeRequest::ListLibrary { subfolder } => {
             let lib = library.ok_or_else(|| "Keine lokale Bibliothek konfiguriert".to_owned())?;
             let dir = match subfolder.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -720,7 +769,7 @@ fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, Stri
             angle_mode,
             calc_mode,
             complex_format,
-            use_session: _,
+            use_session,
         } => {
             let mut catalog = LibraryCatalog::new();
             let lib_root = library.as_ref().map(|l| l.root().to_path_buf());
@@ -751,16 +800,28 @@ fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, Stri
             } else {
                 catalog.build_library_set(lib_root.as_deref(), None, 0, &[])
             };
-            let settings = CasSettings {
-                angle_mode: angle_mode.unwrap_or_default(),
-                calc_mode: calc_mode.unwrap_or_default(),
-                complex_format: complex_format.unwrap_or_default(),
+            let persist = use_session.unwrap_or(false);
+            let mut scratch;
+            let run_session = if persist {
+                offline_session
+            } else {
+                scratch = Session::with_settings(offline_session.settings);
+                &mut scratch
             };
-            let mut session = Session::with_settings(settings);
+            if let Some(am) = angle_mode {
+                run_session.settings.angle_mode = am;
+            }
+            if let Some(cm) = calc_mode {
+                run_session.settings.calc_mode = cm;
+            }
+            if let Some(cf) = complex_format {
+                run_session.settings.complex_format = cf;
+            }
+            let effective_settings = run_session.settings;
             let exec = match run_in_session(
                 &expression,
                 &libs,
-                &mut session,
+                run_session,
                 &inputs,
                 &AtomicBool::new(false),
                 Limits::default(),
@@ -778,7 +839,7 @@ fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, Stri
             Ok(execution_json_with_settings(
                 &expression,
                 exec,
-                Some(settings),
+                Some(effective_settings),
             ))
         }
         BridgeRequest::ListCallablePrograms => {
@@ -792,12 +853,17 @@ fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, Stri
             calc_mode,
             complex_format,
         } => {
-            let settings = CasSettings {
-                angle_mode: angle_mode.unwrap_or_default(),
-                calc_mode: calc_mode.unwrap_or_default(),
-                complex_format: complex_format.unwrap_or_default(),
-            };
-            Ok(json!({ "reset": true, "settings": settings }))
+            offline_session.reset();
+            if let Some(am) = angle_mode {
+                offline_session.settings.angle_mode = am;
+            }
+            if let Some(cm) = calc_mode {
+                offline_session.settings.calc_mode = cm;
+            }
+            if let Some(cf) = complex_format {
+                offline_session.settings.complex_format = cf;
+            }
+            Ok(json!({ "reset": true, "settings": offline_session.settings }))
         }
         BridgeRequest::SaveDocument { .. } => {
             Err("Offline edits are saved immediately".into())
@@ -954,11 +1020,30 @@ fn offline_doc_json(path: &Path, doc: &Document) -> Value {
                 .iter()
                 .map(|def| offline_def_json(prob.number, def))
                 .collect();
+            let symbols: Vec<_> = prob
+                .symbols
+                .iter()
+                .map(|sym| {
+                    let (kind, params) = match &sym.kind {
+                        StoredSymbolKind::Value => ("value", None),
+                        StoredSymbolKind::ExpressionFunction(p) => ("expression_function", Some(p)),
+                    };
+                    json!({
+                        "name": sym.name,
+                        "access": match sym.access { Access::Local => "local", Access::Private => "private", Access::Public => "public" },
+                        "kind": kind,
+                        "params": params,
+                        "read_only": true,
+                        "value": sym.value,
+                    })
+                })
+                .collect();
             json!({
                 "number": prob.number,
                 "title": prob.title,
                 "read_only": prob.read_only,
                 "definitions": defs,
+                "symbols": symbols,
             })
         })
         .collect();
@@ -973,7 +1058,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "get_workspace_status",
-            "description": "Reports whether the TI-ReSpire desktop app is running, which library folder is active, and which documents are open.",
+            "description": "Reports whether the TI-ReSpire desktop app is running (live vs. offline), which library folder is active, which documents are open, and the current calculator session state (settings, stored variables, and inline-defined user_routines).",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -1031,7 +1116,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "read_document",
-            "description": "Reads all problems and TI-Basic definitions from an open or specified .tns document.",
+            "description": "Reads all problems, TI-Basic definitions (functions/programs), and stored .tns symbols (variables/string matrices and one-line expression functions) from an open or specified .tns document.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1103,29 +1188,29 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "run_expression",
-            "description": "Evaluates a TI-Basic / CAS expression using all saved library .tns documents and open temporary drafts. Optional 'inputs' answer Request/RequestStr commands in execution order. Set use_session: true in live mode to run inside the interactive calculator session (persisting variables and showing output in the UI). Returns 'display', 'result', 'settings', and ordered 'transcript'.",
+            "description": "Evaluates any TI-Nspire CX II-T CAS expression, statement, or TI-Basic call using all saved library .tns documents (including stored tables and expression functions) and all open temporary drafts. Supports symbolic algebra (expand, factor, cFactor, comDenom, propFrac, completeSquare, tExpand, tCollect, | matrix/scalar substitution), solvers (solve, cSolve, zeros/cZeros incl. variable lists, linSolve, nSolve, polyRoots, deSolve, inequalities), calculus (derivative/d, nDeriv, impDif, integral, nInt, arcLen, limit, taylor, ∑, ∏, fMin, fMax, tangentLine, normalLine), linear algebra (det, ref, rref, simult, eigVl, eigVc, dotP, crossP, norm, trace, subMat, augment, M^-1, M^T, M±λ), exact/complex arithmetic, and control flow. Pass 'inputs' to answer Request/RequestStr prompts in execution order. Set use_session: true to persist globals, ans, and Define'd routines across calls (syncing to the desktop Calculator UI in live mode). Read resource 'ti-respire://docs/cas-reference' for full CAS syntax.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "document": { "type": "string", "description": "Document name or path. Optional in live mode." },
+                    "document": { "type": "string", "description": "Optional active document name or path (required to call Local or LibPriv routines of that document unqualified)." },
                     "problem": { "type": "integer", "minimum": 1, "description": "Optional one-based problem number." },
-                    "expression": { "type": "string", "description": "CAS expression, statement, or call such as 'solve(x^2=4,x)', 'mean2(2, 6)', or 'draft\\func(3)'." },
+                    "expression": { "type": "string", "description": "CAS expression, multi-statement sequence (separated by ':'), or routine call such as 'solve(x^2=4,x)', 'derivative(sin(x),x)', 'det([[1,2][3,4]]-λ)', or 'lib\\func(3)'." },
                     "inputs": {
                         "type": "array",
                         "description": "Optional answers to Request/RequestStr commands in execution order, for example [\"2\", \"3/2\", \"4\"].",
                         "items": { "type": "string" }
                     },
-                    "angle_mode": { "type": "string", "enum": ["radian", "degree", "gradian"] },
-                    "calc_mode": { "type": "string", "enum": ["auto", "exact", "approx"] },
-                    "complex_format": { "type": "string", "enum": ["real", "rectangular", "polar"] },
-                    "use_session": { "type": "boolean", "description": "In live mode, run in and update the persistent calculator session." }
+                    "angle_mode": { "type": "string", "enum": ["radian", "degree", "gradian"], "description": "Angle mode override (defaults to active calculator setting)." },
+                    "calc_mode": { "type": "string", "enum": ["auto", "exact", "approx"], "description": "Calculation mode override (auto propagates floats; exact keeps radicals/fractions; approx evaluates numerically)." },
+                    "complex_format": { "type": "string", "enum": ["real", "rectangular", "polar"], "description": "Complex result format (real, rectangular a+bi, or polar r∠θ)." },
+                    "use_session": { "type": "boolean", "description": "Run in and update the persistent calculator session (available in both live desktop and offline MCP modes)." }
                 },
                 "required": ["expression"]
             }
         },
         {
             "name": "list_callable_programs",
-            "description": "Lists all callable TI-Basic functions and programs across open temporary drafts and saved library .tns documents, including their qualified call syntax (e.g. 'lib\\func(a, b)').",
+            "description": "Lists all callable TI-Basic functions, programs, and stored one-line expression functions across open temporary drafts and saved library .tns documents, including their access level (public/private/local) and exact qualified call syntax (e.g. 'lib\\func(a, b)').",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -1133,7 +1218,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "reset_calculator",
-            "description": "Resets the calculator session variables/definitions in the running TI-ReSpire app and optionally sets angle, calculation, and complex modes.",
+            "description": "Resets persistent calculator session variables, ans, and inline-defined routines (in the running TI-ReSpire app in live mode or the offline MCP session), and optionally sets angle, calculation, and complex modes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1174,9 +1259,11 @@ mod tests {
         let lib = tempfile::tempdir().unwrap();
         let data = AppData::open(home.path().to_path_buf()).unwrap();
         data.set_library(lib.path()).unwrap();
+        let mut session = Session::new();
 
         let init = handle_jsonrpc(
             &data,
+            &mut session,
             json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -1190,11 +1277,15 @@ mod tests {
             init["result"]["serverInfo"]["version"],
             env!("CARGO_PKG_VERSION")
         );
+        assert!(init["result"]["capabilities"]["resources"].is_object());
+        let instr = init["result"]["instructions"].as_str().unwrap();
+        assert!(instr.contains("solve") && instr.contains("ti-respire://docs/cas-reference"));
 
         // Notifications without id must not emit a response.
         assert!(
             handle_jsonrpc(
                 &data,
+                &mut session,
                 json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
             )
             .is_none()
@@ -1202,6 +1293,7 @@ mod tests {
 
         let listed = handle_jsonrpc(
             &data,
+            &mut session,
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
         )
         .unwrap();
@@ -1209,6 +1301,7 @@ mod tests {
 
         let created = call_tool(
             &data,
+            &mut session,
             "create_document",
             json!({
                 "name": "mathe",
@@ -1227,6 +1320,7 @@ mod tests {
 
         let patched = call_tool(
             &data,
+            &mut session,
             "patch_definition",
             json!({
                 "document": "mathe.tns",
@@ -1239,6 +1333,7 @@ mod tests {
 
         let run_res = call_tool(
             &data,
+            &mut session,
             "run_expression",
             json!({
                 "document": "mathe",
@@ -1261,10 +1356,12 @@ mod tests {
         let external = tempfile::tempdir().unwrap();
         let data = AppData::open(home.path().to_path_buf()).unwrap();
         data.set_library(lib.path()).unwrap();
+        let mut session = Session::new();
 
         // 1. Offline save: false must still be rejected
         let draft_err = call_tool(
             &data,
+            &mut session,
             "create_document",
             json!({ "name": "entwurf", "save": false }),
         );
@@ -1274,6 +1371,7 @@ mod tests {
         let direct_path = external.path().join("physik_test.tns");
         let created = call_tool(
             &data,
+            &mut session,
             "create_document",
             json!({
                 "name": "physik_test",
@@ -1300,6 +1398,7 @@ mod tests {
 
         let read_back = call_tool(
             &data,
+            &mut session,
             "read_document",
             json!({ "document": direct_path.display().to_string() }),
         );
@@ -1309,6 +1408,7 @@ mod tests {
         let before = std::fs::read(&direct_path).unwrap();
         let overwrite_err = call_tool(
             &data,
+            &mut session,
             "create_document",
             json!({
                 "name": "physik_test",
@@ -1327,6 +1427,7 @@ mod tests {
         // 4. Interactive 3-Request run in offline mode
         let interactive = call_tool(
             &data,
+            &mut session,
             "run_expression",
             json!({
                 "document": direct_path.display().to_string(),
@@ -1354,6 +1455,7 @@ mod tests {
         // Too few inputs reports prompt and line number
         let too_few = call_tool(
             &data,
+            &mut session,
             "run_expression",
             json!({
                 "document": direct_path.display().to_string(),
@@ -1368,6 +1470,7 @@ mod tests {
         // Program/function without Request
         let no_req = call_tool(
             &data,
+            &mut session,
             "run_expression",
             json!({
                 "document": direct_path.display().to_string(),
@@ -1383,6 +1486,7 @@ mod tests {
         for bad in ["r1", "x", "1rad"] {
             let res = call_tool(
                 &data,
+                &mut session,
                 "upsert_definition",
                 json!({
                     "document": direct_path.display().to_string(),
@@ -1395,6 +1499,7 @@ mod tests {
         }
         let syntax = call_tool(
             &data,
+            &mut session,
             "check_syntax",
             json!({
                 "code": "Local r1,x\nr1:=x+1\nDisp r1",
@@ -1433,7 +1538,8 @@ mod tests {
             stream.write_all(&out).unwrap();
         });
 
-        let res = call_tool(&data, "get_workspace_status", json!({}));
+        let mut session = Session::new();
+        let res = call_tool(&data, &mut session, "get_workspace_status", json!({}));
         assert_eq!(res["isError"], false);
         let payload: Value =
             serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -1447,9 +1553,11 @@ mod tests {
         let lib = tempfile::tempdir().unwrap();
         let data = AppData::open(home.path().to_path_buf()).unwrap();
         data.set_library(lib.path()).unwrap();
+        let mut session = Session::new();
 
         let created = call_tool(
             &data,
+            &mut session,
             "create_document",
             json!({
                 "name": "helfer",
@@ -1465,7 +1573,7 @@ mod tests {
         );
         assert_eq!(created["isError"], false, "{created:?}");
 
-        let list_res = call_tool(&data, "list_callable_programs", json!({}));
+        let list_res = call_tool(&data, &mut session, "list_callable_programs", json!({}));
         assert_eq!(list_res["isError"], false);
         let list_json: Value =
             serde_json::from_str(list_res["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -1479,6 +1587,7 @@ mod tests {
 
         let cas_res = call_tool(
             &data,
+            &mut session,
             "run_expression",
             json!({
                 "expression": "derivative(helfer\\kubik(x), x) + sin(30)",
@@ -1490,5 +1599,89 @@ mod tests {
         let cas_json: Value =
             serde_json::from_str(cas_res["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(cas_json["result"], "3*x^2 + 1/2");
+    }
+
+    #[test]
+    fn mcp_resources_and_persistent_offline_session() {
+        let home = tempfile::tempdir().unwrap();
+        let lib = tempfile::tempdir().unwrap();
+        let data = AppData::open(home.path().to_path_buf()).unwrap();
+        data.set_library(lib.path()).unwrap();
+        let mut session = Session::new();
+
+        let res_list = handle_jsonrpc(
+            &data,
+            &mut session,
+            json!({ "jsonrpc": "2.0", "id": 10, "method": "resources/list" }),
+        )
+        .unwrap();
+        let resources = res_list["result"]["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0]["uri"], "ti-respire://docs/cas-reference");
+
+        let res_read = handle_jsonrpc(
+            &data,
+            &mut session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "resources/read",
+                "params": { "uri": "ti-respire://docs/cas-reference" }
+            }),
+        )
+        .unwrap();
+        let text = res_read["result"]["contents"][0]["text"].as_str().unwrap();
+        for kw in ["solve", "derivative", "integral", "use_session", "inputs", "list_callable_programs", "reset_calculator"] {
+            assert!(text.contains(kw), "CAS doc missing {kw}");
+        }
+
+        // Persist variable + inline Define in offline session
+        let s1 = call_tool(
+            &data,
+            &mut session,
+            "run_expression",
+            json!({
+                "expression": "myval:=10 : Define sq1(x)=Func : Return x^2 + myval : EndFunc : sq1(3)",
+                "use_session": true
+            }),
+        );
+        assert_eq!(s1["isError"], false, "{s1:?}");
+        let s1_json: Value = serde_json::from_str(s1["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(s1_json["result"], "19");
+
+        let status = call_tool(&data, &mut session, "get_workspace_status", json!({}));
+        let st_json: Value =
+            serde_json::from_str(status["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(st_json["calculator"]["settings"]["angle_mode"], "radian");
+        assert!(
+            st_json["calculator"]["variables"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["name"] == "myval" && v["value"] == "10")
+        );
+        assert!(
+            st_json["calculator"]["user_routines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["name"] == "sq1")
+        );
+
+        // Reset clears offline session state and sets degree mode
+        let reset = call_tool(
+            &data,
+            &mut session,
+            "reset_calculator",
+            json!({ "angle_mode": "degree", "calc_mode": "exact" }),
+        );
+        assert_eq!(reset["isError"], false);
+        let status_after = call_tool(&data, &mut session, "get_workspace_status", json!({}));
+        let st_after: Value =
+            serde_json::from_str(status_after["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(st_after["calculator"]["settings"]["angle_mode"], "degree");
+        assert_eq!(st_after["calculator"]["settings"]["calc_mode"], "exact");
+        assert!(st_after["calculator"]["variables"].as_array().unwrap().is_empty());
+        assert!(st_after["calculator"]["user_routines"].as_array().unwrap().is_empty());
     }
 }

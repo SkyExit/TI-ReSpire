@@ -59,6 +59,23 @@ fn cas_exact_arithmetic_radicals_and_complex() {
 }
 
 #[test]
+fn nth_root_supports_exact_and_approximate_modes() {
+    assert_eq!(evaluate("root(81,4)").unwrap().to_string(), "3");
+    assert_eq!(evaluate("root(49)").unwrap().to_string(), "7");
+    assert!(evaluate("root(8,0)").is_err());
+    for mode in [CalcMode::Exact, CalcMode::Approx] {
+        assert_eq!(
+            eval_with_mode("root(-8,3)", AngleMode::Radian, mode, ComplexFormat::Real),
+            if mode == CalcMode::Approx {
+                "-2."
+            } else {
+                "-2"
+            }
+        );
+    }
+}
+
+#[test]
 fn cas_angle_and_calc_modes() {
     assert_eq!(
         eval_with_mode("sin(π/6)", AngleMode::Radian, CalcMode::Exact, ComplexFormat::Real),

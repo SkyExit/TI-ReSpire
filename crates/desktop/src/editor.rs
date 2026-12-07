@@ -70,6 +70,7 @@ pub struct Editor {
     pub params: String,
     pub selected_line: usize,
     pub field: Option<Field>,
+    pub selected_fraction: Option<Range<usize>>,
     pub diagnostic: Option<Diagnostic>,
     pub checked: bool,
     pub revision: u64,
@@ -105,6 +106,7 @@ impl Editor {
             params: String::new(),
             selected_line: 0,
             field: None,
+            selected_fraction: None,
             diagnostic: None,
             checked: false,
             revision: 0,
@@ -247,6 +249,7 @@ impl Editor {
     }
 
     fn refresh_body_view(&mut self) {
+        self.selected_fraction = None;
         self.reindex_lines();
         self.lines_dirty = false;
         self.source = if self.mode == Mode::Source {
@@ -471,6 +474,7 @@ impl Editor {
             return;
         };
         let old = std::mem::replace(&mut routine.body, body);
+        self.selected_fraction = None;
         if !coalesce {
             push_history(&mut self.undo, old);
         }
@@ -502,6 +506,7 @@ impl Editor {
             self.ensure_lines_indexed();
         }
         self.field = None;
+        self.selected_fraction = None;
     }
 
     pub fn copy_text(&self) -> Option<String> {
@@ -511,10 +516,23 @@ impl Editor {
                 .filter(|s| !s.is_empty())
                 .or_else(|| self.routine().map(|r| r.body.clone()))
         } else {
+            if let Some(fraction) = &self.selected_fraction {
+                let line = self.line_range(self.selected_line)?;
+                return self
+                    .routine()?
+                    .body
+                    .get(line.start + fraction.start..line.start + fraction.end)
+                    .map(str::to_owned);
+            }
             self.field
                 .as_ref()
-                .and_then(|field| self.routine()?.body.get(field.range.clone()).map(str::to_owned))
-                .filter(|s| !s.is_empty() && s != "□")
+                .and_then(|field| {
+                    self.routine()?
+                        .body
+                        .get(field.range.clone())
+                        .map(str::to_owned)
+                })
+                .filter(|s| !math::is_hole(s))
                 .or_else(|| self.routine().map(|r| r.body.clone()))
         }
     }
@@ -526,6 +544,8 @@ impl Editor {
         let clean = normalize_newlines(text);
         if self.mode == Mode::Source {
             self.edit_source(Action::Edit(Edit::Paste(Arc::new(clean))));
+        } else if let Some(fraction) = self.selected_fraction.clone() {
+            self.replace_fraction(fraction, &clean);
         } else if let Some(field) = self.field.clone() {
             self.edit_field(field, &clean);
         } else {
@@ -605,7 +625,7 @@ impl Editor {
             return;
         }
         let field_value = if value.is_empty() && field.operand {
-            "□".into()
+            math::HOLE.into()
         } else if field.wrap
             && !value.is_empty()
             && value
@@ -619,11 +639,68 @@ impl Editor {
         let mut body = routine.body.clone();
         body.replace_range(field.range.clone(), &field_value);
         self.selected_line = field.line;
-        self.field = Some(Field {
-            range: field.range.start..field.range.start + field_value.len(),
-            ..field
-        });
         self.replace_body(body, false, true);
+        if let Some(line) = self.line_range(field.line)
+            && let Some(routine) = self.routine()
+        {
+            let column = field.range.start - line.start;
+            let caret = if math::is_hole(&field_value) {
+                column
+            } else {
+                column + field_value.len()
+            };
+            self.field = math::field_at(&routine.body[line.clone()], field.line, line.start, caret);
+        }
+    }
+
+    pub fn select_fraction(&mut self, line: usize, range: Range<usize>) {
+        if self.mode == Mode::Inline
+            && self.writable()
+            && let Some(source) = self
+                .line_range(line)
+                .and_then(|line| self.routine()?.body.get(line))
+            && math::is_fraction(self.formula(line, source), &range)
+        {
+            self.selected_line = line;
+            self.field = None;
+            self.selected_fraction = Some(range);
+        }
+    }
+
+    fn replace_fraction(&mut self, range: Range<usize>, value: &str) {
+        if self.mode != Mode::Inline || !self.writable() {
+            return;
+        }
+        let Some(line) = self.line_range(self.selected_line) else {
+            return;
+        };
+        let Some(routine) = self.routine() else {
+            return;
+        };
+        let source = &routine.body[line.clone()];
+        if !math::is_fraction(self.formula(self.selected_line, source), &range) {
+            return;
+        }
+        let value = if value.is_empty()
+            && (!source[..range.start].trim().is_empty() || !source[range.end..].trim().is_empty())
+        {
+            math::HOLE
+        } else {
+            value
+        };
+        if routine.body.len() - range.len() + value.len() > 256 * 1024 {
+            return;
+        }
+        let mut body = routine.body.clone();
+        body.replace_range(line.start + range.start..line.start + range.end, value);
+        self.field = None;
+        self.replace_body(body, false, false);
+    }
+
+    pub fn delete_fraction(&mut self) {
+        if let Some(range) = self.selected_fraction.take() {
+            self.replace_fraction(range, "");
+        }
     }
 
     pub fn add_line(&mut self, line: usize) {
@@ -683,34 +760,35 @@ impl Editor {
             self.ensure_lines_indexed();
             let routine = self.routine()?;
             let line = self.line_range(self.selected_line)?;
-            let range = match &self.field {
-                Some(field) if field.line == self.selected_line => field.range.clone(),
-                _ => line.end..line.end,
-            };
+            let selected = self
+                .selected_fraction
+                .as_ref()
+                .map(|range| line.start + range.start..line.start + range.end)
+                .or_else(|| {
+                    self.field
+                        .as_ref()
+                        .filter(|field| field.line == self.selected_line)
+                        .map(|field| field.range.clone())
+                });
             let fallback = ti_basic::expression_layout(&routine.body[line.clone()])
                 .pop()
                 .map(|expr| line.start + expr.span.start..line.start + expr.span.end);
-            let range = if routine
-                .body
-                .get(range.clone())
-                .is_some_and(|s| ti_basic::parse_expression(s).is_ok())
-            {
-                range
-            } else {
-                fallback.unwrap_or(line.end..line.end)
-            };
+            let range = selected
+                .filter(|range| {
+                    routine
+                        .body
+                        .get(range.clone())
+                        .is_some_and(|s| math::is_hole(s) || is_template_operand(s))
+                })
+                .or(fallback)
+                .unwrap_or(line.end..line.end);
             let selection = routine.body.get(range.clone()).filter(|source| {
-                !source.is_empty()
+                !math::is_hole(source)
                     && !source.contains(['\n', '\r'])
-                    && ti_basic::parse_expression(source).is_ok()
+                    && is_template_operand(source)
             });
             let term = template.render(selection);
             let mut body = routine.body.clone();
-            let range = if selection.is_none() {
-                line.end..line.end
-            } else {
-                range
-            };
             let hole = term
                 .find('□')
                 .map(|col| (self.selected_line, range.start - line.start + col));
@@ -753,6 +831,7 @@ impl Editor {
     pub fn goto(&mut self, line: usize, byte_column: usize) {
         self.selected_line = line;
         self.field = None;
+        self.selected_fraction = None;
         if self.mode == Mode::Source {
             self.source.move_to(Cursor {
                 position: Position {
@@ -823,6 +902,11 @@ pub fn stem(path: &Path) -> String {
 
 fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn is_template_operand(text: &str) -> bool {
+    let text = text.trim();
+    matches!(ti_basic::expression_layout(text).as_slice(), [expr] if expr.span == (0..text.len()))
 }
 
 fn push_history(history: &mut VecDeque<String>, snapshot: String) {
@@ -914,6 +998,30 @@ mod tests {
         assert_eq!(editor.routine().unwrap().body, "Local x\nx:=42\nDisp x");
         assert_eq!(editor.line_count(), 3);
         assert_eq!(editor.selected_line, 2);
+    }
+
+    #[test]
+    fn inline_template_replaces_a_slot_and_deletes_only_the_marked_fraction() {
+        let mut editor = Editor::open("doc".into(), Document::new(), DraftOrigin::New);
+        editor.add_routine().unwrap();
+        editor.mode(Mode::Inline);
+        editor.set_body_live("Return (1)/(□)".into());
+
+        let source = editor.routine().unwrap().body.clone();
+        editor.field = math::field_at(&source, 0, 0, source.find(math::HOLE).unwrap());
+        assert!(editor.template(Template::Fraction).is_some());
+        assert_eq!(editor.routine().unwrap().body, "Return (1)/((□)/(□))");
+        editor.delete_fraction();
+        assert_eq!(editor.routine().unwrap().body, "Return (1)/((□)/(□))");
+
+        let source = &editor.routine().unwrap().body;
+        let inner = source.find("((□)").unwrap() + 1..source.len() - 1;
+        editor.select_fraction(0, inner);
+        assert_eq!(editor.copy_text().as_deref(), Some("(□)/(□)"));
+        editor.delete_fraction();
+        assert_eq!(editor.routine().unwrap().body, "Return (1)/(□)");
+        editor.undo(false);
+        assert_eq!(editor.routine().unwrap().body, "Return (1)/((□)/(□))");
     }
 
     #[test]

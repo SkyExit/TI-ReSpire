@@ -1300,7 +1300,7 @@ fn dialog(modal: &Modal, p: Palette) -> Element<'_, Message> {
                 .size(23)
                 .color(p.text),
             text(status_label).size(13).color(p.green),
-            text("Trage diese Konfiguration in Claude Desktop, Gemini CLI / Antigravity oder ChatGPT Desktop ein. Alle Änderungen erscheinen sofort live im Editor.")
+            text("Trage diese Konfiguration in Claude Desktop, Gemini CLI / Antigravity oder ChatGPT Desktop ein. LLMs können damit .tns-Dateien und Entwürfe live bearbeiten sowie Programme und das CAS-System direkt im Rechner testen.")
                 .size(13)
                 .color(p.muted),
             container(text(config).font(CODE).size(12).color(p.text))

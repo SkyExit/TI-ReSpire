@@ -238,6 +238,39 @@ impl LibraryCatalog {
                         ),
                     });
                 }
+                for sym in &prob.symbols {
+                    if let StoredSymbolKind::ExpressionFunction(params) = &sym.kind {
+                        if !overlay.is_draft && p_idx > 0 && !is_active {
+                            continue;
+                        }
+                        if !overlay.is_draft && !is_active && sym.access != Access::Public {
+                            continue;
+                        }
+                        let r = Routine {
+                            name: sym.name.clone(),
+                            params: params.clone(),
+                            kind: Kind::Function,
+                            access: sym.access,
+                            body: format!("Return {}", sym.value),
+                        };
+                        out.push(CallableProgramInfo {
+                            document: format!("{}.tns", overlay.name),
+                            library: overlay.name.to_owned(),
+                            origin: overlay.origin.to_owned(),
+                            path: overlay.path.map(|p| p.display().to_string()),
+                            problem: p_idx + 1,
+                            name: r.name.clone(),
+                            signature: r.signature(),
+                            kind: kind_str(r.kind).to_owned(),
+                            access: access_str(r.access).to_owned(),
+                            call: format_call(
+                                overlay.name,
+                                &r,
+                                is_active && p_idx == overlay.problem_index,
+                            ),
+                        });
+                    }
+                }
             }
         }
 

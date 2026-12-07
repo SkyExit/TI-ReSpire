@@ -66,6 +66,8 @@ pub enum EditorAction {
     GotoLine(usize),
     ScrollCodeTo(f32),
     FocusField(Field),
+    SelectFraction(usize, std::ops::Range<usize>),
+    DeleteFraction,
     AddLine(usize),
     DeleteLine,
     Template(Template),
@@ -158,6 +160,7 @@ pub struct App {
     pub modal: Option<Modal>,
     pub new_release: Option<updates::Release>,
     pub bridge_active: bool,
+    bridge_shutdown: mcp_bridge::Shutdown,
     pub ai_activity: Option<AiActivity>,
     pub perf: perf::Tracker,
     autosave_dirty_ids: HashSet<String>,
@@ -221,6 +224,7 @@ impl App {
             modal: None,
             new_release: None,
             bridge_active: false,
+            bridge_shutdown: mcp_bridge::Shutdown::default(),
             ai_activity: None,
             perf: perf::Tracker::default(),
             autosave_dirty_ids: HashSet::new(),
@@ -346,9 +350,7 @@ impl App {
             }
             Message::CloseRequested(window_id) => {
                 self.save_all_sync();
-                if let Some(data) = &self.data {
-                    data.remove_bridge_if_pid(std::process::id());
-                }
+                self.bridge_shutdown.stop(self.data.as_ref());
                 iced::window::close(window_id)
             }
             Message::AutosaveTick => {
@@ -558,7 +560,10 @@ impl App {
                     Ok(package) => {
                         self.save_all_sync();
                         match updates::install_and_restart(&package) {
-                            Ok(()) => iced::exit(),
+                            Ok(()) => {
+                                self.bridge_shutdown.stop(self.data.as_ref());
+                                iced::exit()
+                            }
                             Err(error) => {
                                 self.modal = Some(Modal::Update {
                                     release,
@@ -628,7 +633,9 @@ impl App {
             }));
         }
         if let Some(data) = &self.data {
-            subscriptions.push(mcp_bridge::subscription(data).map(Message::BridgeEvent));
+            subscriptions.push(
+                mcp_bridge::subscription(data, &self.bridge_shutdown).map(Message::BridgeEvent),
+            );
         }
         Subscription::batch(subscriptions)
     }
@@ -742,7 +749,9 @@ impl App {
         if self.file_busy || self.modal.is_some() {
             return Task::none();
         }
-        if matches!(action, EditorAction::Undo(_)) && self.page != Page::Editor {
+        if matches!(action, EditorAction::Undo(_) | EditorAction::DeleteFraction)
+            && self.page != Page::Editor
+        {
             return Task::none();
         }
         let Some(editor) = self.editor_mut() else {
@@ -802,12 +811,19 @@ impl App {
             }
             EditorAction::PasteText(None) => Ok(()),
             EditorAction::Field(field, text) => {
+                let previous_index = field.index;
                 editor.edit_field(field, &text);
+                if let Some(field) = &editor.field
+                    && previous_index != field.index
+                {
+                    task = iced::widget::operation::focus(field.id());
+                }
                 Ok(())
             }
             EditorAction::Line(line) => {
                 editor.selected_line = line;
                 editor.field = None;
+                editor.selected_fraction = None;
                 task = iced::widget::operation::focus(format!("code-{line}-0"));
                 Ok(())
             }
@@ -830,6 +846,15 @@ impl App {
                 editor.selected_line = field.line;
                 task = iced::widget::operation::focus(field.id());
                 editor.field = Some(field);
+                editor.selected_fraction = None;
+                Ok(())
+            }
+            EditorAction::SelectFraction(line, range) => {
+                editor.select_fraction(line, range);
+                Ok(())
+            }
+            EditorAction::DeleteFraction => {
+                editor.delete_fraction();
                 Ok(())
             }
             EditorAction::AddLine(line) => {
@@ -849,8 +874,12 @@ impl App {
                     && let Some(routine) = editor.routine()
                     && let Some(range) = editor.line_range(line)
                 {
-                    let field = math::diagnostic_field(&routine.body[range], col);
-                    task = iced::widget::operation::focus(format!("code-{line}-{field}"));
+                    if let Some(field) =
+                        math::field_at(&routine.body[range.clone()], line, range.start, col)
+                    {
+                        task = iced::widget::operation::focus(field.id());
+                        editor.field = Some(field);
+                    }
                 }
                 Ok(())
             }
@@ -1112,6 +1141,9 @@ fn shortcuts(
     }
     match (key, status) {
         (Key::Named(Named::Escape), _) => Some(Message::Files(FileAction::CloseModal)),
+        (Key::Named(Named::Backspace | Named::Delete), iced::event::Status::Ignored) => {
+            Some(Message::Editor(EditorAction::DeleteFraction))
+        }
         (Key::Named(Named::Tab), iced::event::Status::Ignored) => {
             Some(Message::FocusNext(modifiers.shift()))
         }
@@ -1155,6 +1187,7 @@ impl App {
             modal: None,
             new_release: None,
             bridge_active: false,
+            bridge_shutdown: mcp_bridge::Shutdown::default(),
             ai_activity: None,
             perf: perf::Tracker::default(),
             autosave_dirty_ids: HashSet::new(),

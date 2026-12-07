@@ -3,7 +3,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,7 +18,7 @@ use ti_library::bridge::{
     execution_json_with_settings, read_bounded_line, validate_mcp_routine,
 };
 use ti_library::{AppData, BridgeInfo, Draft, DraftOrigin, Expected, fingerprint};
-use ti_tns::Document;
+use ti_tns::{Document, StoredSymbolKind};
 
 use crate::app::{AiActivity, App, Message, Page};
 use crate::calculator::CalcValue;
@@ -57,24 +57,63 @@ impl LiveRequest {
 
 struct BridgeGuard {
     data: AppData,
-    pid: u32,
+    shutdown: Shutdown,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for BridgeGuard {
     fn drop(&mut self) {
-        self.data.remove_bridge_if_pid(self.pid);
+        self.shutdown.stop(Some(&self.data));
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
     }
 }
 
-pub fn subscription(data: &AppData) -> Subscription<BridgeEvent> {
-    Subscription::run_with(data.path().to_path_buf(), |path| stream_bridge(path.clone()))
+#[derive(Clone, Default)]
+pub struct Shutdown(Arc<AtomicBool>);
+
+impl Shutdown {
+    pub fn stop(&self, data: Option<&AppData>) {
+        self.0.store(true, Ordering::Release);
+        if let Some(data) = data {
+            data.remove_bridge_if_pid(std::process::id());
+        }
+    }
+
+    fn requested(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
-fn stream_bridge(data_path: PathBuf) -> impl iced::futures::Stream<Item = BridgeEvent> {
+#[derive(Clone)]
+struct BridgeSettings {
+    path: PathBuf,
+    shutdown: Shutdown,
+}
+
+impl std::hash::Hash for BridgeSettings {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.path, state);
+    }
+}
+
+pub fn subscription(data: &AppData, shutdown: &Shutdown) -> Subscription<BridgeEvent> {
+    Subscription::run_with(
+        BridgeSettings {
+            path: data.path().to_path_buf(),
+            shutdown: shutdown.clone(),
+        },
+        |settings| stream_bridge(settings.clone()),
+    )
+}
+
+fn stream_bridge(settings: BridgeSettings) -> impl iced::futures::Stream<Item = BridgeEvent> {
     iced::stream::channel(
         16,
         |mut out: iced::futures::channel::mpsc::Sender<BridgeEvent>| async move {
-            let Ok(data) = AppData::open(data_path) else {
+            let Ok(data) = AppData::open(settings.path) else {
                 let _ = out.send(BridgeEvent::Listening(false)).await;
                 std::future::pending::<()>().await;
                 return;
@@ -89,6 +128,11 @@ fn stream_bridge(data_path: PathBuf) -> impl iced::futures::Stream<Item = Bridge
                 std::future::pending::<()>().await;
                 return;
             };
+            if listener.set_nonblocking(true).is_err() || settings.shutdown.requested() {
+                let _ = out.send(BridgeEvent::Listening(false)).await;
+                std::future::pending::<()>().await;
+                return;
+            }
             let pid = std::process::id();
             let token = generate_token(pid, addr.port());
             if data
@@ -103,24 +147,49 @@ fn stream_bridge(data_path: PathBuf) -> impl iced::futures::Stream<Item = Bridge
                 std::future::pending::<()>().await;
                 return;
             }
-            let _guard = BridgeGuard { data, pid };
-            let _ = out.send(BridgeEvent::Listening(true)).await;
-
-            let _worker = thread::Builder::new()
+            let connection_out = out.clone();
+            let shutdown = settings.shutdown.clone();
+            let worker = thread::Builder::new()
                 .name("ti-respire-mcp-bridge".into())
                 .spawn(move || {
-                    for incoming in listener.incoming() {
-                        let Ok(stream) = incoming else {
-                            break;
+                    while !shutdown.requested() {
+                        let stream = match listener.accept() {
+                            Ok((stream, _)) => stream,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::park_timeout(Duration::from_millis(30));
+                                continue;
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                                continue;
+                            }
+                            Err(_) => break,
                         };
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
                         let token = token.clone();
-                        let mut out = out.clone();
+                        let mut out = connection_out.clone();
                         let _ = thread::Builder::new()
                             .name("ti-respire-mcp-conn".into())
                             .spawn(move || handle_connection(stream, &token, &mut out));
                     }
                 });
 
+            let Ok(worker) = worker else {
+                data.remove_bridge_if_pid(pid);
+                let _ = out.send(BridgeEvent::Listening(false)).await;
+                std::future::pending::<()>().await;
+                return;
+            };
+            let guard = BridgeGuard {
+                data,
+                shutdown: settings.shutdown,
+                worker: Some(worker),
+            };
+            if guard.shutdown.requested() {
+                return;
+            }
+            let _ = out.send(BridgeEvent::Listening(true)).await;
             std::future::pending::<()>().await;
         },
     )
@@ -293,6 +362,20 @@ impl App {
                         })
                     })
                     .collect();
+                let variables: Vec<_> = self
+                    .calculator
+                    .session
+                    .variables()
+                    .into_iter()
+                    .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
+                    .collect();
+                let user_routines: Vec<_> = self
+                    .calculator
+                    .session
+                    .routine_signatures()
+                    .into_iter()
+                    .map(|(name, signature)| serde_json::json!({ "name": name, "signature": signature }))
+                    .collect();
                 Ok((
                     serde_json::json!({
                         "mode": "live",
@@ -300,6 +383,11 @@ impl App {
                         "library_root": self.library.as_ref().map(|l| crate::editor::display_path(l.root())),
                         "current_folder": self.folder.as_ref().map(|p| crate::editor::display_path(p)),
                         "open_documents": open_documents,
+                        "calculator": {
+                            "settings": self.calculator.session.settings,
+                            "variables": variables,
+                            "user_routines": user_routines,
+                        },
                     }),
                     Task::none(),
                 ))
@@ -1133,11 +1221,30 @@ fn document_summary(editor: &Editor) -> serde_json::Value {
                 .iter()
                 .map(|def| definition_json(prob.number, def))
                 .collect();
+            let symbols: Vec<_> = prob
+                .symbols
+                .iter()
+                .map(|sym| {
+                    let (kind, params) = match &sym.kind {
+                        StoredSymbolKind::Value => ("value", None),
+                        StoredSymbolKind::ExpressionFunction(p) => ("expression_function", Some(p)),
+                    };
+                    serde_json::json!({
+                        "name": sym.name,
+                        "access": match sym.access { Access::Local => "local", Access::Private => "private", Access::Public => "public" },
+                        "kind": kind,
+                        "params": params,
+                        "read_only": true,
+                        "value": sym.value,
+                    })
+                })
+                .collect();
             serde_json::json!({
                 "number": prob.number,
                 "title": prob.title,
                 "read_only": prob.read_only,
                 "definitions": defs,
+                "symbols": symbols,
             })
         })
         .collect();

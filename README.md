@@ -6,7 +6,7 @@ TI-ReSpire edits TI-Nspire BASIC and manages `.tns` documents on your PC and on 
 
 1. Open **Neues Dokument** (New Document) and use **+ LibPub-Funktion** to add a public function to the first problem. Use the document tree to add more functions, private helpers, or additional problems.
 2. Enter the name, parameters, and TI-Basic code. **Formeln** lets you edit the numerator and denominator directly. **Quelltext** provides a continuous text editor. **Syntax prüfen** reports the line and column, and **Zur Stelle** focuses the field with the error.
-3. **Lokal testen** opens the calculator view. It runs definitions from the selected problem and supports exact fractions, loops, lists, matrices, and `simult`. The handheld may support additional calls.
+3. **Lokal testen** opens the integrated TI-Nspire CX II-T CAS calculator view. It runs all definitions from the selected problem, calls across saved library `.tns` documents and open drafts, and supports symbolic algebra, calculus (`derivative`, `integral`, `limit`, `taylor`, `deSolve`), solvers (`solve`, `cSolve`, `linSolve`, `nSolve`), symbolic linear algebra (`det`, `rref`, `simult`, `eigVl`, `eigVc`), complex numbers, `Request`/`RequestStr` prompts, and persistent session state (`RAD`/`DEG`/`GRAD`, `AUTO`/`EXACT`/`APPROX`, `REAL`/`a+bi`).
 4. Save the file or choose **Auf Gerät …** and select `/MyLib`. Refresh the libraries on the handheld. From another document, select public functions in the catalog or call them as `library\function(…)`. [TI guide to library objects](https://education.ti.com/html/webhelp/EG_TINspire/DE/content/m_libraries/lb_using_library_objects.HTML)
 
 **Lokale Bibliothek** shows a regular folder with its subfolders and modification dates. **Ordnen** moves or renames files. **Gerätebibliothek** opens the handheld's storage, and **Zuletzt übertragen** shows the transfer time in the current session. You can export read-only documents as unchanged TNS copies.
@@ -27,7 +27,7 @@ On Windows, TI-ReSpire uses the existing WinUSB binding. Close TI-Nspire Student
 
 ## MCP integration
 
-TI-ReSpire provides a local MCP server through `ti-respire-cli mcp`. In the desktop app, select **MCP-Connector** and copy the configuration into your MCP client. While TI-ReSpire is running, the server can open and edit documents live. New documents open as unsaved drafts by default in live mode. Use `save_document` or create with `save: true` to write the document to disk.
+TI-ReSpire provides a local MCP server through `ti-respire-cli mcp`. In the desktop app, select **MCP-Connector** and copy the configuration into your MCP client. While TI-ReSpire is running, the server opens and edits documents live (creating unsaved drafts by default unless `save: true` or `save_document` is called) and lets LLMs live-test all saved `.tns` libraries, stored tables/expression functions, open temporary drafts, interactive `Request`/`RequestStr` programs (`inputs`), and persistent CAS calculator sessions (`run_expression` with `use_session: true`, `list_callable_programs`, `reset_calculator`). When the desktop app is closed, all file, CAS, and session tools continue to work offline. The server also exposes the complete CAS & testing documentation as the MCP resource `ti-respire://docs/cas-reference` — see [MCP & CAS reference](docs/MCP.md).
 
 ## Development and testing
 

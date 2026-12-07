@@ -1148,6 +1148,11 @@ fn inline<'a>(
                 editable,
                 selected,
                 error: bad_line == Some(index + 1),
+                fraction: if selected {
+                    editor.selected_fraction.clone()
+                } else {
+                    None
+                },
             },
             p,
         )
@@ -1186,6 +1191,16 @@ fn inline<'a>(
         Space::new().width(Length::Fill),
     ]
     .spacing(5);
+    let nav = if editable && editor.selected_fraction.is_some() {
+        nav.push(action(
+            "Bruch entfernen",
+            Message::Editor(Edit::DeleteFraction),
+            false,
+            p,
+        ))
+    } else {
+        nav
+    };
     let nav = if count > LINES_PER_PAGE {
         nav.push(action_if(
             "‹ Zeilen",
@@ -1221,6 +1236,7 @@ struct LineFlags {
     editable: bool,
     selected: bool,
     error: bool,
+    fraction: Option<std::ops::Range<usize>>,
 }
 
 fn inline_line(
@@ -1257,6 +1273,7 @@ fn inline_line(
         flags.editable,
         flags.selected,
         flags.error,
+        flags.fraction,
     );
     let row = row![number, formula]
         .align_y(Alignment::Center)

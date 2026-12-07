@@ -850,6 +850,32 @@ pub(crate) fn eval_builtin(
     let err = |msg: String| make_diag(source, span, msg);
     let settings = rt.session.settings;
 
+    if name == "root" {
+        return match args.as_slice() {
+            [radicand] => apply_elementwise_unary("sqrt", radicand.clone(), settings).map_err(err),
+            [radicand, degree] => {
+                let radicand = to_sym_arg(radicand.clone(), source, span)?;
+                let degree = to_sym_arg(degree.clone(), source, span)?;
+                if degree.is_zero() {
+                    return Err(err("Der Wurzelexponent darf nicht null sein".into()));
+                }
+                let odd = match &degree {
+                    SymExpr::Rat(n) if n.is_integer() => (n.numer().magnitude() % 2u32).is_one(),
+                    SymExpr::Float(n) => (n % 2.0).abs() == 1.0,
+                    _ => false,
+                };
+                let exponent = SymExpr::div(SymExpr::one(), degree);
+                let power = if odd && radicand.eval_real(settings).is_some_and(|x| x < 0.0) {
+                    SymExpr::pow(radicand.neg_expr(), exponent).neg_expr()
+                } else {
+                    SymExpr::pow(radicand, exponent)
+                };
+                simplify(power, settings).map(Value::from_sym).map_err(err)
+            }
+            _ => Err(err("root erwartet ein oder zwei Argumente".into())),
+        };
+    }
+
     // 1. Symbolic/numeric 1-arg math & CAS functions
     if args.len() == 1 {
         let arg = &args[0];

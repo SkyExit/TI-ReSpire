@@ -7,6 +7,7 @@
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="TiRespireIcon.ico" SourceFile="$(var.SourceDir)\crates\desktop\assets\ti-respire.ico" />
     <Property Id="ARPPRODUCTICON" Value="TiRespireIcon.ico" />
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="DisableShutdown" />
 
     <Property Id="ApplicationFolderName" Value="TI-ReSpire" />
     <Property Id="WixAppFolder" Value="WixPerUserFolder" />

@@ -1,0 +1,146 @@
+# TI-ReSpire MCP & CAS Reference
+
+TI-ReSpire exposes a local **Model Context Protocol (MCP)** server (`ti-respire-cli mcp`) backed by a pure-Rust **TI-Nspire CX II-T CAS** runtime. It is designed so an LLM can author, inspect, syntax-check, and **live-test** TI-Basic programs, functions, and symbolic CAS math identically on Windows and Linux.
+
+---
+
+## 1. Live vs. Offline Execution
+
+- **Live mode** (`mode: "live"`): When the TI-ReSpire desktop app is running, MCP connects to it over the local bridge.
+  - `create_document` opens an **unsaved temporary draft** by default (`save: false`).
+  - Edits via `upsert_definition` and `patch_definition` appear immediately in the GUI editor (undoable) and are saved only when `save: true` or `save_document` is called.
+  - `run_expression` sees **all saved `.tns` documents in the local library AND all open unsaved drafts** in the editor.
+- **Offline mode** (`mode: "offline"`): When the desktop app is closed, MCP operates directly on disk and maintains an in-process calculator session for the lifetime of the MCP process (`run_expression` with `use_session: true`, `reset_calculator`, and `get_workspace_status`).
+  - `create_document` requires `save` to be `true` or omitted.
+
+---
+
+## 2. Calculator Sessions & Modes
+
+Inspect the current calculator state at any time with **`get_workspace_status`**, which returns `calculator`:
+- `settings`: `{ "angle_mode", "calc_mode", "complex_format" }`
+- `variables`: session globals (including `ans` / numeric/symbolic variables)
+- `user_routines`: session-local `Define`d functions/programs
+
+### Stateful vs. Isolated `run_expression`
+- **`use_session: true`**: Executes inside the persistent calculator session (visible in the desktop Calculator UI in live mode; persists globals, `ans`, mode changes, and inline `Define`d routines across calls). Also required when testing stateful TI-Nspire programs (such as `statik_v2.tns`: run `assemblierung()`, then `kraftvektor_s()`).
+- **`use_session: false` (default)**: Clones the current calculator settings and runs isolated without mutating the persistent session.
+- **`reset_calculator`**: Clears persistent session variables, `ans`, and inline routines, and optionally sets `angle_mode`, `calc_mode`, and `complex_format`.
+
+### CAS Modes (`run_expression` / `reset_calculator`)
+| Parameter | Values | Physical TI-Nspire Equivalent |
+| --- | --- | --- |
+| `angle_mode` | `"radian"` (default), `"degree"`, `"gradian"` | `RAD` / `DEG` / `GRAD` |
+| `calc_mode` | `"auto"` (default), `"exact"`, `"approx"` | `AUTO` / `EXACT` / `APPROX` |
+| `complex_format` | `"real"` (default), `"rectangular"`, `"polar"` | `REAL` / `a+bi` / `r∠θ` |
+
+- In `auto` mode, exact inputs stay exact (`1/2 + 1/3 -> 5/6`, `sqrt(8) + sqrt(18) -> 5*sqrt(2)`), while any floating-point value propagates through constant subexpressions (`88888.8888889 * ln(24/19)` evaluates to a float).
+
+---
+
+## 3. Native TI-Nspire CX II-T CAS Capabilities
+
+All of the following run natively via `run_expression` (and inside `.tns` functions/programs):
+
+### Constants, Operators & Syntax
+- Constants: `π`, `ℯ` (`\u{f03f}`), `𝐢` / `ⅈ` (`\u{f02f}` / `\u{f03e}`), `∞`, `undef`, `ans`, `errCode`.
+- Placeholders / CAS symbols: `\u{f042}1` (`@n1` integer parameter), `?` (anonymous substitution variable).
+- Postfix & operators: `!`, `^-1`, `^T` (or `ᵀ` / `\u{f002}`), `°`, `%`, `'`, `:=` / `→`, `| expr_or_eq` (constraint / substitution, including **matrix polynomial substitution** `p(x) | x = M`), `&` (string concatenation), `=`/`≠`/`!=`/`<`/`<=`/`≤`/`>`/`>=`/`≥`, chained comparisons (`0<=x<=5`), `and`/`or`/`xor`/`not`.
+- Element-wise list/matrix operators: `.+`, `.-`, `.*`, `./`, `.^`.
+- TI-Nspire matrix semantics:
+  - Nested equal-length lists `{{1, 2}, {3, 4}}` automatically evaluate to a matrix `[[1, 2][3, 4]]`.
+  - Single-index row selection `mat[i]` returns a `1×N` row matrix (compatible with `mat▶list(mat[i])`).
+  - String and mixed-value matrices work with `rowDim`, `colDim`, `subMat`, `augment`, `rowSwap`, `^T`, and `[i, j]` indexing.
+  - Scalar addition/subtraction on square matrices applies to the diagonal: `det([[1, 2][3, 4]] - λ)` returns `λ^2 - 5*λ - 2`.
+
+### Algebra & Transformations
+`expand`, `factor`, `cFactor`, `comDenom`, `propFrac`, `getNum`, `getDenom`, `completeSquare`, `tExpand`, `tCollect`, `left`, `right`, `▶approx` / `approx`, `▶frac` / `exact`, `▶rect`, `▶polar`, `real`, `imag`, `conj`, `angle`.
+
+### Equations, Inequalities & Solvers
+`solve`, `cSolve`, `zeros`, `cZeros` (single variable **or variable list** `zeros(expr, {v1, v2})`), `linSolve`, `nSolve` (with optional guess or `{a, b}` bounds), `polyRoots`, `cPolyRoots`, `deSolve` (1st/2nd order ODEs), systems (`and` / list `{eq1, eq2}`), real power equations (`b(x)^p = c`), and inequalities (`-2<x and x<2`).
+
+### Calculus
+`derivative` / `d` (alias or symbol `\u{f008}`), `nDeriv`, `impDif`, `integral` / `∫`, `nInt`, `arcLen`, `limit` (finite, `∞`, `-∞`, directional), `taylor`, `∑` / `sum`, `∏` / `product`, `fMin`, `fMax`, `tangentLine`, `normalLine`.
+
+### Linear Algebra & Matrices
+`det`, `ref`, `rref`, `simult`, `eigVl`, `eigVc`, `dotP`, `crossP`, `norm`, `unitV`, `trace`, `rowNorm`, `colNorm`, `diag`, `identity`, `newMat`, `constructMat`, `subMat`, `augment`, `mRow`, `rowSwap`, `rowAdd`, `mRowAdd`, `dim`, `rowDim`, `colDim`, `mat▶list`, `list▶mat`.
+
+### TI-Basic Control Flow, Lists, Strings & Built-ins
+- Program constructs: `Local`, `Return`, `Disp`, `DispAt`, `Text`, `Request`, `RequestStr`, `Input`, `DelVar`, `If..Then..ElseIf..Else..EndIf`, `For..EndFor`, `While..EndWhile`, `Loop..EndLoop`, `Exit`, `Cycle`, `Stop`, `Try..Else..EndTry`, `ClrErr`, `PassErr`, `Lbl`, `Goto`, `Define`, empty `Prgm`/`Func` bodies.
+- Functions: `when(cond, trueVal, falseVal, unknownVal)`, `seq`, `newList`, `sortA`, `sortD`, `min`, `max`, `sum`, `product`, `mean`, `median`, `stdDevSamp`, `stdDevPop`, `varSamp`, `varPop`, `nCr`, `nPr` (integer and symbolic), `isPrime`, `gcd`, `lcm`, `mod`, `remain`, `int`, `floor`, `ceiling`, `iPart`, `fPart`, `round`, `sign`, `abs`, `sqrt`, `sin`/`cos`/`tan`/`sec`/`csc`/`cot` & inverses & hyperbolics, `exp`/`ln`/`log`, `string`, `expr`, `inString`, `left`, `right`, `mid`, `ord`, `char`, `getType`, `part`, `getMode`, `setMode`, `getLangInfo`.
+
+---
+
+## 4. Testing Programs & Libraries via MCP
+
+1. **Discover available routines and stored symbols**:
+   - Call **`list_callable_programs`** to list every callable function and program across open temporary drafts and saved library `.tns` documents, along with exact call syntax (`lib\func(a, b)`).
+   - Call **`read_document`** to inspect a `.tns` document's `definitions` (programs/functions) AND `symbols` (stored variables/string matrices like `lib_strings_ge`, and one-line expression functions like `dn_order(m)`).
+2. **Visibility & Access Rules** (matching TI-Nspire CX II):
+   - **`public` (`LibPub`)**: Callable from anywhere via `library\name(...)`, or unqualified when that document is active.
+   - **`private` (`LibPriv`)**: Callable inside the same library (including by its own `LibPub` routines and stored `LibPriv` tables), NOT via qualified calls from unrelated documents.
+   - **`local`**: Callable when that document is active in `run_expression`, or across documents if the document is an open **temporary draft** (`save: false` in live mode).
+3. **Interactive `Request` / `RequestStr` Testing**:
+   - Supply answers in execution order via **`inputs: ["2", "3/2", "4"]`**.
+   - Check the returned **`transcript`** (`request` prompts, parsed values, `disp` lines) and **`display`** rows. If an input is missing, MCP reports the exact prompt string and line number.
+
+---
+
+## 5. Variable Naming Rules (Important!)
+
+- **Inside `.tns` edits (`create_document`, `upsert_definition`, `patch_definition`)**:
+  All MCP-authored parameter names, `Local`/`For`/`Request`/`DelVar` targets, and stored variable names must start with a letter and consist of **3 to 16 letters or digits** (no underscores), e.g. `rad1`, `rad2`, `vk1`, `hoehe1`, `summe2`.
+- **Inside `run_expression` & `check_syntax`**:
+  Standard TI-Basic / CAS names of any valid length are accepted freely (such as `x`, `y`, `t`, `λ`, `r1`, `x_0`).
+
+---
+
+## 6. MCP Tools Quick Reference
+
+| Tool | Purpose |
+| --- | --- |
+| `get_workspace_status` | Shows mode (`live`/`offline`), `library_root`, `open_documents`, and `calculator` (`settings`, `variables`, `user_routines`). |
+| `list_library_files` | Lists folders and `.tns` files in the local library. |
+| `list_callable_programs` | Lists all callable routines (saved libraries + open temporary drafts) with exact call signatures. |
+| `open_document` | Opens a `.tns` file in the desktop editor (live mode) or reads it (offline). |
+| `read_document` | Reads problems, TI-Basic `definitions`, and stored `.tns` `symbols` (variables & expression functions). |
+| `get_definition` | Reads metadata and body of one routine. |
+| `create_document` | Creates a new `.tns` document (unsaved draft by default in live mode; never overwrites existing files). |
+| `upsert_definition` | Adds or replaces a TI-Basic routine in a problem. |
+| `patch_definition` | Replaces a unique text span in an existing routine body. |
+| `check_syntax` | Validates TI-Basic / CAS syntax for a standalone snippet (`code`) or stored routine (`document` + `name`). |
+| `run_expression` | Evaluates any CAS expression, session command, library routine, or interactive `Request` program (`inputs`, `angle_mode`, `calc_mode`, `complex_format`, `use_session`). |
+| `reset_calculator` | Clears persistent calculator session state and optionally sets CAS modes. |
+| `save_document` | Compiles and saves an unsaved/modified draft in live mode (never overwrites a different existing file). |
+
+### Examples
+
+```json
+// 1. Symbolic CAS + mode override + degree trigonometry
+{
+  "name": "run_expression",
+  "arguments": {
+    "expression": "solve(x^2 - 5*x + 6 = 0, x)",
+    "calc_mode": "exact"
+  }
+}
+
+// 2. Test a saved library function interactively with Request inputs
+{
+  "name": "run_expression",
+  "arguments": {
+    "document": "interpolation.tns",
+    "expression": "interpol()",
+    "inputs": ["2", "8", "0", "3", "1"]
+  }
+}
+
+// 3. Multi-step stateful CAS session
+{
+  "name": "run_expression",
+  "arguments": {
+    "expression": "f(x) := x^3 - 2*x : derivative(f(x), x)",
+    "use_session": true
+  }
+}
+```

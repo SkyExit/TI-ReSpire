@@ -350,6 +350,7 @@ fn validate_mcp_expr(expr: &Expr) -> Result<(), String> {
                 key.as_str(),
                 "true"
                     | "false"
+                    | "?"
                     | "π"
                     | "\u{f03f}"
                     | "ℯ"
@@ -360,7 +361,8 @@ fn validate_mcp_expr(expr: &Expr) -> Result<(), String> {
                     | "∞"
                     | "undef"
                     | "ans"
-            ) {
+            ) || key.starts_with('\u{f042}')
+            {
                 return Ok(());
             }
             let target = name.split_once('\\').map_or(name.as_str(), |(_, sym)| sym);

@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -59,6 +60,8 @@ pub enum Palette {
     Definitions,
     Trig,
     Symbols,
+    Relations,
+    Constants,
     Structures,
 }
 
@@ -67,6 +70,11 @@ pub enum Action {
     Input(text_editor::Action),
     Key(&'static str),
     Insert(String),
+    Fraction,
+    NthRoot,
+    FocusOperand(Range<usize>),
+    SelectFraction(Range<usize>),
+    NextHole(bool),
     Letter(char),
     Move(Motion),
     History(bool),
@@ -137,14 +145,11 @@ impl Calculator {
         self.replace(expression);
         self.history = None;
         self.palette = None;
-        if let Some(column) = expression.find('□') {
-            self.input.move_to(text_editor::Cursor {
-                position: text_editor::Position {
-                    line: 0,
-                    column: column + '□'.len_utf8(),
-                },
-                selection: Some(text_editor::Position { line: 0, column }),
-            });
+        if let Some((column, hole)) = expression
+            .char_indices()
+            .find(|&(_, ch)| matches!(ch, '□' | '?'))
+        {
+            self.select(column..column + hole.len_utf8());
         }
     }
 
@@ -172,6 +177,11 @@ impl Calculator {
             self.history = None;
             self.ctrl = false;
             self.shift = false;
+            if let text_editor::Action::Edit(Edit::Backspace | Edit::Delete) = action
+                && self.delete_math(matches!(action, text_editor::Action::Edit(Edit::Backspace)))
+            {
+                return;
+            }
         }
         self.input.perform(action);
         if is_edit {
@@ -181,6 +191,137 @@ impl Calculator {
 
     fn insert(&mut self, value: String) {
         self.edit(text_editor::Action::Edit(Edit::Paste(Arc::new(value))));
+    }
+
+    pub fn selection(&self) -> Range<usize> {
+        let cursor = self.input.cursor();
+        let end = cursor.position.column;
+        let start = cursor.selection.map_or(end, |position| position.column);
+        start.min(end)..start.max(end)
+    }
+
+    fn select(&mut self, range: Range<usize>) {
+        let position = |column| text_editor::Position { line: 0, column };
+        self.input.move_to(text_editor::Cursor {
+            position: position(range.end),
+            selection: (!range.is_empty()).then(|| position(range.start)),
+        });
+    }
+
+    fn focus_operand(&mut self, range: Range<usize>) {
+        let source = self.expression();
+        if let Some(value) = source.get(range.clone()) {
+            self.select(if math::is_hole(value) {
+                range
+            } else {
+                range.end..range.end
+            });
+        }
+    }
+
+    fn delete_math(&mut self, backward: bool) -> bool {
+        let source = self.expression();
+        let selection = self.selection();
+        let explicit = !selection.is_empty();
+        let at = selection.start;
+        let deleted = if explicit {
+            selection
+        } else if backward {
+            let Some(ch) = source
+                .get(..at)
+                .and_then(|before| before.chars().next_back())
+            else {
+                return false;
+            };
+            at - ch.len_utf8()..at
+        } else {
+            let Some(ch) = source.get(at..).and_then(|after| after.chars().next()) else {
+                return false;
+            };
+            at..at + ch.len_utf8()
+        };
+        if let Some(fraction) =
+            math::protected_fraction(&self.preview_parts, deleted.clone(), explicit)
+        {
+            self.select(fraction);
+            return true;
+        }
+        let whole_fraction = explicit && math::is_fraction(&self.preview_parts, &deleted);
+        let whole_operand =
+            math::operand_at(&self.preview_parts, &deleted).as_ref() == Some(&deleted);
+        if whole_fraction || whole_operand {
+            if deleted.len() == source.len() {
+                self.replace("");
+            } else {
+                self.select(deleted.clone());
+                self.insert(math::HOLE.to_owned());
+                self.select(deleted.start..deleted.start + math::HOLE.len());
+            }
+            return true;
+        }
+        false
+    }
+
+    fn insert_template(&mut self, root: bool) {
+        let source = self.expression();
+        let mut range = self.selection();
+        if range.is_empty() {
+            let stop = range.start;
+            let start =
+                math::operand_at(&self.preview_parts, &range).map_or(0, |operand| operand.start);
+            if let Some(prefix) = source.get(start..stop)
+                && let Some(expr) = ti_basic::expression_layout(prefix).pop()
+                && expr.span.end == prefix.trim_end().len()
+                && !expr.span.is_empty()
+            {
+                range = start + expr.span.start..stop;
+            }
+        }
+        let Some(value) = source.get(range.clone()) else {
+            return;
+        };
+        let term = if math::is_hole(value) {
+            math::HOLE
+        } else {
+            value
+        };
+        let template = if root {
+            format!("root({term},{})", math::HOLE)
+        } else {
+            format!("({term})/({})", math::HOLE)
+        };
+        let hole = if math::is_hole(term) {
+            template.find(math::HOLE)
+        } else {
+            template.rfind(math::HOLE)
+        }
+        .expect("templates contain a placeholder");
+        self.select(range.clone());
+        self.insert(template);
+        self.select(range.start + hole..range.start + hole + math::HOLE.len());
+    }
+
+    fn next_hole(&mut self, backward: bool) {
+        let selected = self.selection();
+        let source = self.expression();
+        let holes = || {
+            source
+                .match_indices(math::HOLE)
+                .map(|(start, hole)| start..start + hole.len())
+        };
+        let next = if backward {
+            holes()
+                .take_while(|hole| hole.end <= selected.start)
+                .last()
+                .or_else(|| holes().last())
+        } else {
+            holes()
+                .find(|hole| hole.start >= selected.end)
+                .or_else(|| holes().next())
+        };
+        if let Some(hole) = next {
+            self.select(hole);
+        }
     }
 
     fn browse_history(&mut self, older: bool) {
@@ -238,6 +379,16 @@ impl App {
                 calc.insert(value);
                 calc.palette = None;
             }
+            Action::Fraction | Action::NthRoot => {
+                calc.insert_template(matches!(action, Action::NthRoot));
+            }
+            Action::FocusOperand(range) => calc.focus_operand(range),
+            Action::NextHole(backward) => calc.next_hole(backward),
+            Action::SelectFraction(range) => {
+                if math::is_fraction(&calc.preview_parts, &range) {
+                    calc.select(range);
+                }
+            }
             Action::Reuse(source) => {
                 calc.replace(&source);
                 calc.history = None;
@@ -258,7 +409,17 @@ impl App {
                 };
                 calc.edit(action);
             }
-            Action::History(older) => calc.browse_history(older),
+            Action::History(older) => {
+                if let Some(range) = math::fraction_operand(
+                    &calc.preview_parts,
+                    calc.input.cursor().position.column,
+                    older,
+                ) {
+                    calc.focus_operand(range);
+                } else {
+                    calc.browse_history(older);
+                }
+            }
             Action::Palette(palette) => {
                 calc.palette = (calc.palette != Some(palette)).then_some(palette);
                 calc.ctrl = false;
@@ -288,6 +449,8 @@ impl App {
                 calc.ctrl = false;
                 calc.shift = false;
                 calc.pending_request = None;
+                let at = calc.selection().end;
+                calc.select(at..at);
             }
             Action::Escape | Action::Stop => {
                 if let Some(cancel) = &calc.cancel {
@@ -453,5 +616,65 @@ impl App {
             }),
             |message| message,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_both_levels_and_selects_nested_fraction_before_removing_it() {
+        let mut calc = Calculator::default();
+        calc.insert_template(false);
+        assert_eq!(calc.expression(), "(□)/(□)");
+        calc.insert("1".into());
+        calc.next_hole(false);
+        calc.insert_template(false);
+        calc.insert("2".into());
+        calc.next_hole(false);
+        calc.insert("3".into());
+        assert_eq!(calc.expression(), "(1)/((2)/(3))");
+
+        let source = calc.expression();
+        let inner = source.find("(2)").unwrap()..source.len() - 1;
+        calc.select(inner.end..inner.end);
+        let backspace = || text_editor::Action::Edit(Edit::Backspace);
+        calc.edit(backspace());
+        assert_eq!(calc.expression(), source);
+        assert_eq!(calc.selection(), inner);
+        calc.edit(backspace());
+        assert_eq!(calc.expression(), "(1)/(□)");
+        calc.insert("4".into());
+        assert_eq!(
+            ti_basic::evaluate(&calc.expression()).unwrap().to_string(),
+            "1/4"
+        );
+    }
+
+    #[test]
+    fn tracks_utf8_slots_and_protects_the_fraction_bar() {
+        let mut calc = Calculator::default();
+        calc.replace("(π)/(2)");
+        let at = calc.expression().find('/').unwrap();
+        calc.select(at..at);
+        calc.edit(text_editor::Action::Edit(Edit::Delete));
+        assert_eq!(calc.expression().get(calc.selection()), Some("(π)/(2)"));
+        calc.edit(text_editor::Action::Edit(Edit::Delete));
+        assert_eq!(calc.expression(), "");
+    }
+
+    #[test]
+    fn nth_root_template_has_two_editable_slots() {
+        let mut calc = Calculator::default();
+        calc.insert_template(true);
+        calc.insert("-8".into());
+        calc.next_hole(false);
+        calc.insert("3".into());
+        assert_eq!(calc.expression(), "root(-8,3)");
+        assert_eq!(
+            ti_basic::evaluate(&calc.expression()).unwrap().to_string(),
+            "-2"
+        );
     }
 }
