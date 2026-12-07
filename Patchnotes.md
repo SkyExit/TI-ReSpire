@@ -2,10 +2,17 @@
 
 This history summarizes the changes recorded in each beta version. The next version is still in development.
 
-## v0.4.3-BETA (Unreleased)
+## v0.5.0-BETA (Unreleased)
+
+- Added a native pure-Rust Computer Algebra System (CAS) modeled after the TI-Nspire CX II-T CAS, supporting symbolic simplification, exact radicals, complex numbers, algebra (`solve`, `cSolve`, `zeros`, `cZeros`, `linSolve`, `nSolve`, `factor`, `cFactor`, `expand`, `propFrac`, `comDenom`, `completeSquare`, `tExpand`, `tCollect`), calculus (`derivative`, `integral`, `nDeriv`, `nInt`, `limit`, `taylor`, `∑`, `∏`, `impDif`, `tangentLine`, `normalLine`, `fMin`, `fMax`, `deSolve`), and symbolic linear algebra (`det`, `rref`, `simult`, `eigVl`, `eigVc`, `dotP`, `crossP`, `M - λ`, `M^-1`, `M^T`).
+- Upgraded the desktop calculator with persistent session variables and inline `Define`d functions, `RAD`/`DEG`/`GRAD`, `AUTO`/`EXACT`/`APPROX`, and `REAL`/`a+bi` mode toggles, `ctrl+enter` approximate evaluation, interactive `Request`/`RequestStr` prompts, and expanded CAS palettes.
+- Both the desktop calculator and MCP tools (`run_expression`, `list_callable_programs`, `reset_calculator`) can now call functions and programs across all saved library `.tns` documents and all open temporary drafts, with identical deterministic behavior on Windows and Linux.
+
+## v0.4.3-BETA
 
 - Windows updates preserve the existing installation scope and directory, provide an installation log, and recover from failed installation attempts.
 - Public documentation and MCP instructions are available in English.
+- Added automated release checksums (`SHA256SUMS`), GitHub Build Provenance Attestations, SignPath Windows code-signing support, optional Linux GPG release signing, and published the code signing and privacy policies.
 - If the built-in updater closes v0.4.1-BETA or v0.4.2-BETA before starting the installer, run the v0.4.3-BETA Windows MSI and select the scope and folder of your existing installation.
 
 ## v0.4.2-BETA

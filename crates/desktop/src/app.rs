@@ -6,12 +6,12 @@ use std::time::{Duration, Instant};
 use iced::futures::{SinkExt, StreamExt};
 use iced::widget::text_editor;
 use iced::{Subscription, Task};
-use ti_basic::{Access, Diagnostic, Kind};
+use ti_basic::{Access, Kind};
 use ti_library::{AppData, DraftOrigin, DraftWriter, Library, Session};
 use ti_tns::Document;
 use ti_usb::{Device, DeviceId, DevicePath};
 
-use crate::calculator::{self, CalcEntry, CalcValue, Calculator};
+use crate::calculator::{self, CalcOutput, Calculator, PROMPT_INPUT_ID};
 use crate::editor::{Editor, Field, Mode, Template, stem};
 use crate::files::{FileAction, FileResult, Modal};
 use crate::listing::{DeviceEntry, Listing, LocalEntry};
@@ -92,7 +92,7 @@ pub enum Message {
     SelectDevice(DeviceId),
     SelectDeviceIndex(usize),
     UsbWatch(String),
-    Output(u64, String, Vec<CalcValue>, Option<String>, Option<Diagnostic>),
+    Output(CalcOutput),
     Dismiss,
     FocusNext(bool),
     ReleaseChecked(Option<updates::Release>),
@@ -132,6 +132,7 @@ pub struct App {
     pub data: Option<AppData>,
     pub drafts: Option<DraftWriter>,
     pub library: Option<Library>,
+    pub catalog: ti_library::LibraryCatalog,
     pub folder: Option<PathBuf>,
     pub local_files: Listing<LocalEntry>,
     pub local_scanning: bool,
@@ -194,6 +195,7 @@ impl App {
             data,
             drafts,
             library,
+            catalog: ti_library::LibraryCatalog::new(),
             folder,
             local_files: Listing::default(),
             local_scanning: false,
@@ -247,6 +249,81 @@ impl App {
     pub fn editor_mut(&mut self) -> Option<&mut Editor> {
         self.active_editor
             .and_then(|index| self.editors.get_mut(index))
+    }
+
+    pub fn overlays(&self) -> Vec<ti_library::OpenDocumentOverlay<'_>> {
+        self.editors
+            .iter()
+            .map(|ed| {
+                let (path, origin, is_draft) = match &ed.origin {
+                    DraftOrigin::New => (None, "draft", true),
+                    DraftOrigin::Local(p) => (Some(p.as_path()), "local", ed.dirty),
+                    DraftOrigin::Device { .. } => (None, "device", true),
+                };
+                ti_library::OpenDocumentOverlay {
+                    name: &ed.name,
+                    path,
+                    origin,
+                    is_draft,
+                    problem_index: ed.problem,
+                    document: &ed.document,
+                }
+            })
+            .collect()
+    }
+
+    pub fn build_library_set(
+        &mut self,
+        active_idx: Option<usize>,
+        problem_override: Option<usize>,
+    ) -> ti_basic::LibrarySet {
+        let root = self.library.as_ref().map(|l| l.root().to_path_buf());
+        let active_library = active_idx
+            .and_then(|i| self.editors.get(i))
+            .map(|ed| ed.name.clone());
+        let active_problem = active_idx
+            .and_then(|i| self.editors.get(i))
+            .map_or(0, |ed| problem_override.unwrap_or(ed.problem));
+        let overlays: Vec<_> = self
+            .editors
+            .iter()
+            .map(|ed| {
+                let (path, origin, is_draft) = match &ed.origin {
+                    DraftOrigin::New => (None, "draft", true),
+                    DraftOrigin::Local(p) => (Some(p.as_path()), "local", ed.dirty),
+                    DraftOrigin::Device { .. } => (None, "device", true),
+                };
+                ti_library::OpenDocumentOverlay {
+                    name: &ed.name,
+                    path,
+                    origin,
+                    is_draft,
+                    problem_index: ed.problem,
+                    document: &ed.document,
+                }
+            })
+            .collect();
+        self.catalog.build_library_set(
+            root.as_deref(),
+            active_library.as_deref(),
+            active_problem,
+            &overlays,
+        )
+    }
+
+    pub fn list_callable_programs(&mut self) -> Vec<ti_library::CallableProgramInfo> {
+        let root = self.library.as_ref().map(|l| l.root().to_path_buf());
+        if let Some(root) = root.as_deref() {
+            self.catalog.scan_root(root);
+        }
+        self.cached_callable_programs()
+    }
+
+    pub fn cached_callable_programs(&self) -> Vec<ti_library::CallableProgramInfo> {
+        let active_library = self.editor().map(|ed| ed.name.as_str());
+        let overlays = self.overlays();
+        self.catalog
+            .list_callable_cached(active_library, &overlays)
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -305,7 +382,12 @@ impl App {
                     {
                         self.refresh_device()
                     }
-                    Page::Calculator => iced::widget::operation::focus(calculator::INPUT_ID),
+                    Page::Calculator => {
+                        if let Some(root) = self.library.as_ref().map(|l| l.root().to_path_buf()) {
+                            self.catalog.scan_root(&root);
+                        }
+                        iced::widget::operation::focus(calculator::INPUT_ID)
+                    }
                     _ => Task::none(),
                 };
                 Task::batch([scroll, task])
@@ -400,25 +482,20 @@ impl App {
                 self.error(error);
                 Task::none()
             }
-            Message::Output(generation, input, results, answer, error) => {
-                if generation == self.calculator.generation {
+            Message::Output(out) => {
+                if out.generation == self.calculator.generation {
                     self.calculator.cancel = None;
-                    if self.calculator.expression() == input {
-                        self.calculator.error = error;
+                    if let Some(session) = out.session {
+                        self.calculator.session = session;
                     }
-                    if let Some(answer) = answer {
-                        self.calculator.answer = Some(answer);
+                    if let Some(req) = out.need_input {
+                        self.calculator.pending_request = Some(req);
+                        return iced::widget::operation::focus(PROMPT_INPUT_ID);
                     }
-                    if !results.is_empty() {
-                        self.calculator.results.insert(
-                            0,
-                            CalcEntry {
-                                input,
-                                values: results,
-                            },
-                        );
-                        self.calculator.results.truncate(24);
+                    if self.calculator.expression() == out.input {
+                        self.calculator.error = out.error;
                     }
+                    self.calculator.push_entry(out.input, out.rows, out.answer);
                 }
                 Task::none()
             }
@@ -807,6 +884,9 @@ impl App {
                     self.calculator.test_expression(&expression);
                 }
                 self.page = Page::Calculator;
+                if let Some(root) = self.library.as_ref().map(|l| l.root().to_path_buf()) {
+                    self.catalog.scan_root(&root);
+                }
                 self.save_session();
                 return iced::widget::operation::focus(calculator::INPUT_ID);
             }
@@ -1049,6 +1129,7 @@ impl App {
             data: None,
             drafts: None,
             library: Some(library),
+            catalog: ti_library::LibraryCatalog::new(),
             folder: Some(folder),
             local_files: Listing::default(),
             local_scanning: false,

@@ -1,12 +1,12 @@
 use iced::keyboard::{Key, key::Named};
 use iced::widget::{
-    Column, Row, Space, button, column, container, row, scrollable, text, text_editor,
+    Column, Row, Space, button, column, container, row, scrollable, text, text_editor, text_input,
 };
 use iced::{Alignment, Border, Color, Element, Length, color};
 use text_editor::{Binding, KeyPress, Motion};
 
 use crate::app::{App, Message, Page};
-use crate::calculator::{Action as Calc, Calculator, INPUT_ID, Palette};
+use crate::calculator::{Action as Calc, Calculator, INPUT_ID, PROMPT_INPUT_ID, Palette};
 use crate::icon::{self, Icon};
 use crate::math;
 use crate::ui::{
@@ -118,13 +118,40 @@ fn display(calc: &Calculator) -> Element<'_, Message> {
             value: LCD_INK,
             selection: color!(0xbccfba),
         });
+    let settings = calc.session.settings;
+    let badge = |label: &'static str, msg: Calc| {
+        button(text(label).font(SEMIBOLD).size(10).color(LCD_INK))
+            .on_press(Message::Calculator(msg))
+            .padding([2, 5])
+            .style(|_, status| button::Style {
+                background: Some(
+                    if status == button::Status::Active {
+                        color!(0xcdd8c4)
+                    } else {
+                        color!(0xbac8b5)
+                    }
+                    .into(),
+                ),
+                text_color: LCD_INK,
+                border: Border::default()
+                    .color(color!(0x8ea08e))
+                    .width(1)
+                    .rounded(4),
+                ..Default::default()
+            })
+    };
+    let status_bar = row![
+        text(mode).font(SEMIBOLD).size(11).color(LCD_MUTE),
+        Space::new().width(Length::Fill),
+        badge(settings.angle_mode.label(), Calc::CycleAngleMode),
+        badge(settings.calc_mode.label(), Calc::CycleCalcMode),
+        badge(settings.complex_format.label(), Calc::CycleComplexFormat),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center);
     let glass = column![
-        row![
-            container(preview).align_y(Alignment::Center).height(54),
-            Space::new().width(Length::Fill),
-            text(mode).font(SEMIBOLD).size(12).color(LCD_MUTE),
-        ]
-        .align_y(Alignment::Start),
+        status_bar,
+        container(preview).align_y(Alignment::Center).height(48),
         field,
     ]
     .spacing(4)
@@ -144,19 +171,21 @@ fn display(calc: &Calculator) -> Element<'_, Message> {
 }
 
 fn calc_binding(event: KeyPress) -> Option<Binding<Message>> {
-    if matches!(event.status, text_editor::Status::Focused { .. })
-        && !event.modifiers.command()
-        && !event.modifiers.shift()
-    {
-        let action = match event.key {
-            Key::Named(Named::Enter) => Some(Calc::Run),
-            Key::Named(Named::Escape) => Some(Calc::Escape),
-            Key::Named(Named::ArrowUp) => Some(Calc::History(true)),
-            Key::Named(Named::ArrowDown) => Some(Calc::History(false)),
-            _ => None,
-        };
-        if let Some(action) = action {
-            return Some(Binding::Custom(Message::Calculator(action)));
+    if matches!(event.status, text_editor::Status::Focused { .. }) {
+        if event.modifiers.command() && !event.modifiers.shift() && matches!(event.key, Key::Named(Named::Enter)) {
+            return Some(Binding::Custom(Message::Calculator(Calc::RunApprox)));
+        }
+        if !event.modifiers.command() && !event.modifiers.shift() {
+            let action = match event.key {
+                Key::Named(Named::Enter) => Some(Calc::Run),
+                Key::Named(Named::Escape) => Some(Calc::Escape),
+                Key::Named(Named::ArrowUp) => Some(Calc::History(true)),
+                Key::Named(Named::ArrowDown) => Some(Calc::History(false)),
+                _ => None,
+            };
+            if let Some(action) = action {
+                return Some(Binding::Custom(Message::Calculator(action)));
+            }
         }
     }
     Binding::from_key_press(event)
@@ -255,7 +284,7 @@ fn modifiers(calc: &Calculator) -> Element<'static, Message> {
             calc,
             "var",
             Calc::Palette(Palette::Definitions),
-            None,
+            Some((":=", Calc::Key(":="))),
             Cap::White,
             30
         ),
@@ -326,7 +355,7 @@ fn math_keys(calc: &Calculator) -> Element<'static, Message> {
             digit("0", K("0"), None),
             digit("·", K("."), None),
             digit("(−)", K("-"), Some(("ans", Calc::Answer))),
-            white("enter", Calc::Run, None),
+            white("enter", Calc::Run, Some(("≈", Calc::RunApprox))),
         ]
         .spacing(7),
     ]
@@ -494,6 +523,43 @@ fn cap_style(cap: Cap, status: button::Status) -> button::Style {
 fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
     let calc = &app.calculator;
     let mut history = column![].width(Length::Fill);
+    if let Some(req) = &calc.pending_request {
+        let kind_hint = if req.is_string {
+            format!("Zeichenkette → {}", req.variable)
+        } else {
+            format!("Ausdruck → {}", req.variable)
+        };
+        let prompt_box = column![
+            row![
+                text(&req.prompt).font(SEMIBOLD).size(15).color(p.text),
+                Space::new().width(Length::Fill),
+                text(kind_hint).font(CODE).size(12).color(p.muted),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                text_input("Wert eingeben", &req.answer_input)
+                    .id(PROMPT_INPUT_ID)
+                    .font(CODE)
+                    .size(14)
+                    .padding([6, 10])
+                    .on_input(|s| Message::Calculator(Calc::PromptChanged(s)))
+                    .on_submit(Message::Calculator(Calc::PromptSubmit)),
+                action("OK", Message::Calculator(Calc::PromptSubmit), true, p),
+                quiet_action("Abbrechen", Message::Calculator(Calc::PromptCancel), p),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8)
+        .padding([12, 17]);
+        history = history
+            .push(
+                container(prompt_box)
+                    .width(Length::Fill)
+                    .style(move |_| container::background(p.tint)),
+            )
+            .push(divider(p.border));
+    }
     if let Some(palette) = calc.palette {
         history = history.push(command_palette(app, palette, p));
     }
@@ -504,7 +570,7 @@ fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
                 .padding([12, 16]),
         );
     }
-    if calc.results.is_empty() && calc.palette.is_none() {
+    if calc.results.is_empty() && calc.palette.is_none() && calc.pending_request.is_none() {
         history = history.push(
             column![
                 text("Noch keine Berechnung")
@@ -512,15 +578,28 @@ fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
                     .size(20)
                     .color(p.text),
                 text(
-                    "Gib einen Ausdruck ein oder ruf eine Funktion aus dem geöffneten Dokument auf."
+                    "Gib einen Ausdruck ein (z. B. solve(x^2=4,x)), definiere Funktionen oder ruf Programme aus Bibliothek und Entwürfen auf."
                 )
                 .size(15)
                 .color(p.muted),
-                quiet_action(
-                    "Beispiel  1/2 + 1/4",
-                    Message::Calculator(Calc::Reuse("1/2 + 1/4".into())),
-                    p,
-                ),
+                row![
+                    quiet_action(
+                        "Beispiel  1/2 + 1/4",
+                        Message::Calculator(Calc::Reuse("1/2 + 1/4".into())),
+                        p,
+                    ),
+                    quiet_action(
+                        "CAS  solve(x^2-5*x+6=0,x)",
+                        Message::Calculator(Calc::Reuse("solve(x^2-5*x+6=0,x)".into())),
+                        p,
+                    ),
+                    quiet_action(
+                        "Integral  ∫(x^2,x,0,3)",
+                        Message::Calculator(Calc::Reuse("integral(x^2,x,0,3)".into())),
+                        p,
+                    ),
+                ]
+                .spacing(8),
             ]
             .spacing(8)
             .padding(17),
@@ -548,6 +627,9 @@ fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
             )
             .push(divider(p.border));
     }
+    let has_session_state = !calc.session.globals.is_empty()
+        || !calc.session.user_routines.is_empty()
+        || calc.answer.is_some();
     let title = row![
         text("Verlauf")
             .font(SEMIBOLD)
@@ -556,10 +638,18 @@ fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
             .width(Length::Fill),
     ]
     .extend(
+        has_session_state.then(|| quiet_action("Zurücksetzen", Message::Calculator(Calc::ResetSession), p)),
+    )
+    .extend(
+        (!calc.results.is_empty())
+            .then(|| quiet_action("Leeren", Message::Calculator(Calc::ClearHistory), p)),
+    )
+    .extend(
         calc.cancel
             .as_ref()
             .map(|_| quiet_action("Abbrechen", Message::Calculator(Calc::Stop), p)),
     )
+    .spacing(6)
     .align_y(Alignment::Center)
     .padding([10, 17]);
     panel(
@@ -579,33 +669,74 @@ fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
 }
 
 fn command_palette(app: &App, palette: Palette, p: UiPalette) -> Element<'_, Message> {
+    let trig_title = match app.calculator.session.settings.angle_mode {
+        ti_basic::AngleMode::Radian => "Trigonometrie (RAD)",
+        ti_basic::AngleMode::Degree => "Trigonometrie (DEG)",
+        ti_basic::AngleMode::Gradian => "Trigonometrie (GRAD)",
+    };
     let (title, items): (_, &[(&str, &str)]) = match palette {
         Palette::Commands => (
-            "Befehle",
+            "CAS-Befehle",
             &[
-                ("√", "sqrt("),
-                ("Betrag", "abs("),
-                ("Summe", "sum("),
-                ("Dimension", "dim("),
+                ("solve", "solve("),
+                ("cSolve", "cSolve("),
+                ("factor", "factor("),
+                ("cFactor", "cFactor("),
+                ("expand", "expand("),
+                ("zeros", "zeros("),
+                ("linSolve", "linSolve("),
+                ("nSolve", "nSolve("),
+                ("propFrac", "propFrac("),
+                ("comDenom", "comDenom("),
+                ("d/dx", "derivative("),
+                ("∫", "integral("),
+                ("limit", "limit("),
+                ("taylor", "taylor("),
+                ("∑", "∑("),
+                ("∏", "∏("),
+                ("det", "det("),
+                ("rref", "rref("),
                 ("simult", "simult("),
-                ("Transponieren", "transpose("),
+                ("eigVl", "eigVl("),
+                ("dotP", "dotP("),
+                ("crossP", "crossP("),
+                ("exact", "exact("),
+                ("approx", "approx("),
             ],
         ),
-        Palette::Definitions => ("Definitionen im Problem", &[]),
+        Palette::Definitions => ("Variablen, Entwürfe & Bibliothek", &[]),
         Palette::Trig => (
-            "Trigonometrie im Bogenmaß",
-            &[("sin", "sin("), ("cos", "cos("), ("tan", "tan(")],
+            trig_title,
+            &[
+                ("sin", "sin("),
+                ("cos", "cos("),
+                ("tan", "tan("),
+                ("arcsin", "arcsin("),
+                ("arccos", "arccos("),
+                ("arctan", "arctan("),
+                ("sinh", "sinh("),
+                ("cosh", "cosh("),
+                ("tanh", "tanh("),
+            ],
         ),
         Palette::Symbols => (
-            "Zeichen",
+            "CAS-Zeichen & Operatoren",
             &[
                 ("π", "π"),
+                ("ℯ", "ℯ"),
+                ("𝐢", "𝐢"),
+                ("∞", "∞"),
+                ("|", " | "),
+                (":=", ":="),
+                ("→", "→"),
                 ("≤", "≤"),
                 ("≥", "≥"),
                 ("≠", "≠"),
                 ("<", "<"),
                 (">", ">"),
                 ("!", "!"),
+                ("°", "°"),
+                ("▶Approx", "▶Approx"),
             ],
         ),
         Palette::Structures => (
@@ -617,6 +748,9 @@ fn command_palette(app: &App, palette: Palette, p: UiPalette) -> Element<'_, Mes
                 ("]", "]"),
                 (",", ","),
                 (";", ";"),
+                ("transpose", "transpose("),
+                ("identity", "identity("),
+                ("newMat", "newMat("),
             ],
         ),
     };
@@ -632,29 +766,58 @@ fn command_palette(app: &App, palette: Palette, p: UiPalette) -> Element<'_, Mes
     .align_y(Alignment::Center);
     let mut commands = column![title].spacing(9).padding([9, 14]);
     if palette == Palette::Definitions {
-        let mut definitions = app
-            .editor()
-            .and_then(|editor| editor.document.problems.get(editor.problem))
-            .into_iter()
-            .flat_map(|problem| &problem.definitions)
-            .peekable();
-        if definitions.peek().is_none() {
+        let mut any = false;
+        let vars = app.calculator.session.variables();
+        let inline_routines = app.calculator.session.routine_signatures();
+        if !vars.is_empty() || !inline_routines.is_empty() {
+            any = true;
+            commands = commands.push(text("Sitzung").font(SEMIBOLD).size(13).color(p.muted));
+            for (vname, vval) in vars {
+                commands = commands.push(quiet_action(
+                    format!("{vname} = {vval}"),
+                    Message::Calculator(Calc::Insert(vname)),
+                    p,
+                ));
+            }
+            for (rname, rsig) in inline_routines {
+                commands = commands.push(quiet_action(
+                    rsig,
+                    Message::Calculator(Calc::Insert(format!("{rname}("))),
+                    p,
+                ));
+            }
+        }
+        let callable = app.cached_callable_programs();
+        if !callable.is_empty() {
+            any = true;
             commands = commands.push(
-                text("Öffne eine TNS-Datei mit Funktionen, um sie hier einzufügen.")
+                text("Dokumente & Bibliothek")
+                    .font(SEMIBOLD)
+                    .size(13)
+                    .color(p.muted),
+            );
+            for item in callable {
+                let insert_prefix = item
+                    .call
+                    .split_once('(')
+                    .map_or_else(|| format!("{}(", item.name), |(head, _)| format!("{head}("));
+                let label = format!("{}  —  {}", item.call, item.document);
+                commands = commands.push(quiet_action(
+                    label,
+                    Message::Calculator(Calc::Insert(insert_prefix)),
+                    p,
+                ));
+            }
+        }
+        if !any {
+            commands = commands.push(
+                text("Öffne eine TNS-Datei oder definiere Funktionen mit Define f(x)=... oder f(x):=...")
                     .size(14)
                     .color(p.muted),
             );
         }
-        for definition in definitions {
-            let routine = &definition.routine;
-            commands = commands.push(quiet_action(
-                routine.signature(),
-                Message::Calculator(Calc::Insert(format!("{}(", routine.name))),
-                p,
-            ));
-        }
     } else {
-        for line in items.chunks(3) {
+        for line in items.chunks(4) {
             commands = commands.push(
                 Row::with_children(line.iter().map(|(label, value)| {
                     action(

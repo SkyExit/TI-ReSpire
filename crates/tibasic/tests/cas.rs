@@ -1,0 +1,334 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
+
+use ti_basic::{
+    Access, AngleMode, CalcMode, ComplexFormat, Kind, Limits, LibrarySet, Routine, RunOutcome,
+    Session, compile, evaluate, parse_definition, run_in_session,
+};
+
+fn eval_with_mode(
+    expr: &str,
+    angle: AngleMode,
+    calc: CalcMode,
+    complex: ComplexFormat,
+) -> String {
+    let mut session = Session::new();
+    session.settings.angle_mode = angle;
+    session.settings.calc_mode = calc;
+    session.settings.complex_format = complex;
+    let libs = LibrarySet::empty();
+    let outcome = run_in_session(
+        expr,
+        &libs,
+        &mut session,
+        &[],
+        &AtomicBool::new(false),
+        Limits::default(),
+    )
+    .unwrap();
+    match outcome {
+        RunOutcome::Completed(exec) => exec.result.map(|v| v.to_string()).unwrap_or_default(),
+        RunOutcome::NeedsInput { .. } => panic!("unexpected prompt"),
+    }
+}
+
+#[test]
+fn cas_exact_arithmetic_radicals_and_complex() {
+    assert_eq!(evaluate("sqrt(8) + sqrt(18)").unwrap().to_string(), "5*sqrt(2)");
+    assert_eq!(evaluate("1/sqrt(2)").unwrap().to_string(), "sqrt(2)/2");
+    assert_eq!(evaluate("a + a + 3*a").unwrap().to_string(), "5*a");
+    assert_eq!(evaluate("2*x + 3*y - x + y").unwrap().to_string(), "x + 4*y");
+    assert_eq!(evaluate("(6*x)/(4*x)").unwrap().to_string(), "3/2");
+    assert_eq!(evaluate("𝐢^2").unwrap().to_string(), "-1");
+    assert_eq!(evaluate("𝐢^3").unwrap().to_string(), "-𝐢");
+    assert_eq!(
+        eval_with_mode("sqrt(-9)", AngleMode::Radian, CalcMode::Auto, ComplexFormat::Rectangular),
+        "3*𝐢"
+    );
+    assert_eq!(
+        eval_with_mode("(1+𝐢)*(1-𝐢)", AngleMode::Radian, CalcMode::Auto, ComplexFormat::Rectangular),
+        "2"
+    );
+    assert_eq!(
+        eval_with_mode("1/(1+𝐢)", AngleMode::Radian, CalcMode::Auto, ComplexFormat::Rectangular),
+        "1/2 - 𝐢/2"
+    );
+    assert_eq!(evaluate("ℯ^ln(7)").unwrap().to_string(), "7");
+    assert_eq!(evaluate("ln(ℯ^3)").unwrap().to_string(), "3");
+    assert_eq!(evaluate("ℯ^(𝐢*π) + 1").unwrap().to_string(), "0");
+}
+
+#[test]
+fn cas_angle_and_calc_modes() {
+    assert_eq!(
+        eval_with_mode("sin(π/6)", AngleMode::Radian, CalcMode::Exact, ComplexFormat::Real),
+        "1/2"
+    );
+    assert_eq!(
+        eval_with_mode("sin(30)", AngleMode::Degree, CalcMode::Exact, ComplexFormat::Real),
+        "1/2"
+    );
+    assert_eq!(
+        eval_with_mode("cos(45°)", AngleMode::Radian, CalcMode::Exact, ComplexFormat::Real),
+        "sqrt(2)/2"
+    );
+    assert_eq!(
+        eval_with_mode("cos(50)", AngleMode::Gradian, CalcMode::Exact, ComplexFormat::Real),
+        "sqrt(2)/2"
+    );
+    assert_eq!(
+        eval_with_mode("arctan(1)", AngleMode::Degree, CalcMode::Exact, ComplexFormat::Real),
+        "45"
+    );
+    let approx = eval_with_mode("1/2", AngleMode::Radian, CalcMode::Approx, ComplexFormat::Real);
+    assert_eq!(approx, "0.5");
+}
+
+#[test]
+fn cas_algebra_expand_factor_and_fractions() {
+    assert_eq!(
+        evaluate("expand((x+1)^3)").unwrap().to_string(),
+        "x^3 + 3*x^2 + 3*x + 1"
+    );
+    assert_eq!(
+        evaluate("factor(x^2 - 1)").unwrap().to_string(),
+        "(x - 1)*(x + 1)"
+    );
+    assert_eq!(
+        evaluate("factor(x^3 - 6*x^2 + 11*x - 6)").unwrap().to_string(),
+        "(x - 3)*(x - 2)*(x - 1)"
+    );
+    assert_eq!(
+        evaluate("factor(360)").unwrap().to_string(),
+        "2^3*3^2*5"
+    );
+    assert_eq!(
+        evaluate("cFactor(x^2 + 1, x)").unwrap().to_string(),
+        "(x - 𝐢)*(x + 𝐢)"
+    );
+    assert_eq!(
+        evaluate("comDenom(1/x + 1/(x+1))").unwrap().to_string(),
+        "(2*x + 1)/(x^2 + x)"
+    );
+    assert_eq!(
+        evaluate("completeSquare(x^2 + 6*x + 5, x)").unwrap().to_string(),
+        "(x + 3)^2 - 4"
+    );
+    assert_eq!(evaluate("getNum((x+1)/(x-1))").unwrap().to_string(), "x + 1");
+    assert_eq!(evaluate("getDenom((x+1)/(x-1))").unwrap().to_string(), "x - 1");
+    assert_eq!(evaluate("(x + y) | x=2 and y=3").unwrap().to_string(), "5");
+}
+
+#[test]
+fn cas_solve_zeros_linsolve_and_inequalities() {
+    assert_eq!(
+        evaluate("solve(x^2 - 5*x + 6 = 0, x)").unwrap().to_string(),
+        "x=2 or x=3"
+    );
+    assert_eq!(
+        evaluate("solve(x^2 = 4, x) | x > 0").unwrap().to_string(),
+        "x=2"
+    );
+    assert_eq!(
+        evaluate("cSolve(x^2 + 1 = 0, x)").unwrap().to_string(),
+        "x=-𝐢 or x=𝐢"
+    );
+    assert_eq!(
+        evaluate("zeros(x^2 - 9, x)").unwrap().to_string(),
+        "{-3, 3}"
+    );
+    assert_eq!(
+        evaluate("solve(a*x + b = 0, x)").unwrap().to_string(),
+        "x=-b/a"
+    );
+    assert_eq!(
+        evaluate("linSolve({x + y = 5, x - y = 1}, {x, y})").unwrap().to_string(),
+        "{3, 2}"
+    );
+    assert_eq!(
+        evaluate("solve(x + y = 5 and x*y = 6, {x, y})").unwrap().to_string(),
+        "x=2 and y=3 or x=3 and y=2"
+    );
+    assert_eq!(
+        evaluate("solve(x^2 - 4 < 0, x)").unwrap().to_string(),
+        "-2<x and x<2"
+    );
+    assert_eq!(evaluate("solve(0 <= 2 and 2 <= 5, x)").unwrap().to_string(), "true");
+    assert_eq!(evaluate("solve(0 > 2, x)").unwrap().to_string(), "false");
+    assert_eq!(evaluate("0 <= 2 <= 5").unwrap().to_string(), "true");
+    assert_eq!(evaluate("sqrt(x + 1) = 3").unwrap().to_string(), "sqrt(x + 1)=3");
+    assert_eq!(evaluate("solve(sqrt(x + 1) = 3, x)").unwrap().to_string(), "x=8");
+    let ns = evaluate("nSolve(cos(x) = x, x, {0, 1})").unwrap();
+    let f: f64 = ns.to_string().parse().unwrap();
+    assert!((f - 0.739085133215).abs() < 1e-6);
+}
+
+#[test]
+fn cas_calculus_diff_int_limit_taylor_and_ode() {
+    assert_eq!(
+        evaluate("derivative(x^3 + sin(x), x)").unwrap().to_string(),
+        "3*x^2 + cos(x)"
+    );
+    assert_eq!(
+        evaluate("derivative(x^4, x, 2)").unwrap().to_string(),
+        "12*x^2"
+    );
+    assert_eq!(
+        evaluate("integral(3*x^2, x)").unwrap().to_string(),
+        "x^3"
+    );
+    assert_eq!(
+        evaluate("integral(x^2, x, 0, 3)").unwrap().to_string(),
+        "9"
+    );
+    assert_eq!(
+        evaluate("integral(x*ℯ^x, x)").unwrap().to_string(),
+        "x*ℯ^x - ℯ^x"
+    );
+    assert_eq!(
+        evaluate("limit(sin(x)/x, x, 0)").unwrap().to_string(),
+        "1"
+    );
+    assert_eq!(
+        evaluate("limit((x^2 - 1)/(x - 1), x, 1)").unwrap().to_string(),
+        "2"
+    );
+    assert_eq!(
+        evaluate("limit((3*x^2 + 1)/(x^2 + 5), x, ∞)").unwrap().to_string(),
+        "3"
+    );
+    assert_eq!(
+        evaluate("taylor(ℯ^x, x, 3)").unwrap().to_string(),
+        "x^3/6 + x^2/2 + x + 1"
+    );
+    assert_eq!(evaluate("∑(k^2, k, 1, 5)").unwrap().to_string(), "55");
+    assert_eq!(evaluate("∏(k, k, 1, 5)").unwrap().to_string(), "120");
+    assert_eq!(
+        evaluate("tangentLine(x^2, x, 2)").unwrap().to_string(),
+        "4*x - 4"
+    );
+    assert_eq!(
+        evaluate("deSolve(y' = 2*y, x, y)").unwrap().to_string(),
+        "y=c1*ℯ^(2*x)"
+    );
+}
+
+#[test]
+fn cas_symbolic_linear_algebra() {
+    assert_eq!(
+        evaluate("det([[a, b][c, d]])").unwrap().to_string(),
+        "a*d - b*c"
+    );
+    assert_eq!(
+        evaluate("det([[1, 2][3, 4]] - λ)").unwrap().to_string(),
+        "λ^2 - 5*λ - 2"
+    );
+    assert_eq!(
+        evaluate("[[1, 2][3, 4]]^-1").unwrap().to_string(),
+        "[[-2, 1][3/2, -1/2]]"
+    );
+    assert_eq!(
+        evaluate("[[1, 2][3, 4]]^T").unwrap().to_string(),
+        "[[1, 3][2, 4]]"
+    );
+    assert_eq!(
+        evaluate("eigVl([[2, 0][0, 5]])").unwrap().to_string(),
+        "{2, 5}"
+    );
+    assert_eq!(evaluate("dotP({1, 2, 3}, {4, 5, 6})").unwrap().to_string(), "32");
+    assert_eq!(
+        evaluate("crossP({1, 0, 0}, {0, 1, 0})").unwrap().to_string(),
+        "{0, 0, 1}"
+    );
+    assert_eq!(evaluate("trace([[3, 1][4, 7]])").unwrap().to_string(), "10");
+}
+
+#[test]
+fn cas_session_persistence_statements_and_multi_library_calls() {
+    let mut session = Session::new();
+    let math_fn = parse_definition("Define LibPub sqr(v)=Func\nReturn v^2\nEndFunc").unwrap();
+    let draft_fn = parse_definition("Define helper(v)=Func\nReturn v + 10\nEndFunc").unwrap();
+
+    let mut libraries = HashMap::new();
+    libraries.insert("mathlib".to_owned(), vec![compile(&math_fn).unwrap()]);
+    libraries.insert("tempdraft".to_owned(), vec![compile(&draft_fn).unwrap()]);
+    let mut draft_libraries = HashSet::new();
+    draft_libraries.insert("tempdraft".to_owned());
+
+    let libs = LibrarySet::with_libraries(None, Vec::new(), libraries, draft_libraries);
+    let cancel = AtomicBool::new(false);
+
+    // 1. Define function + assign variable + mutate matrix + Try/Else + Lbl/Goto in session
+    let RunOutcome::Completed(_) = run_in_session(
+        "f(x) := x^2 + 1 : m := [[1, 2][3, 4]] : m[1, 2] := 99",
+        &libs,
+        &mut session,
+        &[],
+        &cancel,
+        Limits::default(),
+    )
+    .unwrap() else {
+        panic!("expected completed");
+    };
+
+    let RunOutcome::Completed(res) = run_in_session(
+        "f(4) + m[1, 2] + mathlib\\sqr(3) + tempdraft\\helper(5)",
+        &libs,
+        &mut session,
+        &[],
+        &cancel,
+        Limits::default(),
+    )
+    .unwrap() else {
+        panic!("expected completed");
+    };
+    // 17 + 99 + 9 + 15 = 140
+    assert_eq!(res.result.unwrap().to_string(), "140");
+
+    // 2. Try / Else / EndTry catches runtime error
+    let RunOutcome::Completed(try_res) = run_in_session(
+        "Try : x := 1/0 : Else : x := 42 : EndTry : x",
+        &libs,
+        &mut session,
+        &[],
+        &cancel,
+        Limits::default(),
+    )
+    .unwrap() else {
+        panic!("expected completed");
+    };
+    assert_eq!(try_res.result.unwrap().to_string(), "42");
+
+    // 3. RequestStr pauses cleanly when no input is provided, then completes when input supplied
+    let req_prog = Routine {
+        name: "greet".into(),
+        params: Vec::new(),
+        kind: Kind::Program,
+        access: Access::Public,
+        body: "Local nm\nRequestStr \"Name?\",nm\nDisp \"Hallo \"&nm".into(),
+    };
+    let req_libs = LibrarySet::single(None, vec![compile(&req_prog).unwrap()]);
+    let outcome = run_in_session(
+        "greet()",
+        &req_libs,
+        &mut session,
+        &[],
+        &cancel,
+        Limits::default(),
+    )
+    .unwrap();
+    assert!(matches!(outcome, RunOutcome::NeedsInput { .. }));
+
+    let RunOutcome::Completed(done) = run_in_session(
+        "greet()",
+        &req_libs,
+        &mut session,
+        &["Ada".into()],
+        &cancel,
+        Limits::default(),
+    )
+    .unwrap() else {
+        panic!("expected completed");
+    };
+    assert_eq!(done.display[0][0].to_string(), "\"Hallo Ada\"");
+}

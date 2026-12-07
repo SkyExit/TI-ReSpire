@@ -85,18 +85,54 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Token>, Diagnostic> {
                         .replace('−', "-"),
                 )
             }
+            '.' if chars.peek().is_some_and(|&(_, c)| {
+                matches!(c, '+' | '-' | '−' | '*' | '·' | '×' | '/' | '÷' | '^')
+            }) =>
+            {
+                let (_, op) = chars.next().expect("peeked operator");
+                match op {
+                    '+' => Symbol(".+"),
+                    '-' | '−' => Symbol(".-"),
+                    '*' | '·' | '×' => Symbol(".*"),
+                    '/' | '÷' => Symbol("./"),
+                    '^' => Symbol(".^"),
+                    _ => unreachable!(),
+                }
+            }
             c if c.is_alphabetic() || c == '_' => {
-                while chars
-                    .next_if(|&(_, c)| {
-                        c.is_alphanumeric() || matches!(c, '_' | '\\' | '.' | '\u{f005}')
-                    })
-                    .is_some()
-                {}
+                while let Some(&(_, next)) = chars.peek() {
+                    if next.is_alphanumeric() || matches!(next, '_' | '\\' | '.' | '\u{f005}') {
+                        chars.next();
+                    } else if next == '▶' {
+                        let mut look = chars.clone();
+                        look.next();
+                        let rest: std::string::String =
+                            look.take(4).map(|(_, ch)| ch.to_ascii_lowercase()).collect();
+                        if rest.starts_with("list") || rest.starts_with("mat") {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
                 let end = chars.peek().map_or(source.len(), |&(offset, _)| offset);
                 Name(source[start..end].to_owned())
             }
-            '\u{f03e}' | '\u{f03f}' => Name(ch.to_string()),
+            '\u{f03e}' | '\u{f03f}' | '\u{f02f}' | 'ℯ' | 'ⅈ' | '𝐢' | '∞' => {
+                Name(ch.to_string())
+            }
+            '\u{f008}' => Name("derivative".into()),
+            '∫' => Name("integral".into()),
+            '∑' => Name("∑".into()),
+            '∏' => Name("∏".into()),
             '\u{f005}' => Symbol("^-1"),
+            '\u{f002}' | 'ᵀ' => Symbol("^T"),
+            '▶' => Symbol("▶"),
+            '°' => Symbol("°"),
+            '%' => Symbol("%"),
+            '\'' => Symbol("'"),
             ':' if chars.next_if(|&(_, c)| c == '=').is_some() => Symbol(":="),
             ':' => Separator,
             '<' if chars.next_if(|&(_, c)| c == '=').is_some() => Symbol("<="),
@@ -114,7 +150,7 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Token>, Diagnostic> {
             '√' => Name("sqrt".into()),
             '□' => Hole,
             '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '+' | '-' | '*' | '/' | '^' | '='
-            | '<' | '>' | '!' | '|' | '&' => Punctuation(ch),
+            | '<' | '>' | '!' | '|' | '&' | '#' => Punctuation(ch),
             other => Unsupported(other),
         };
         let end = chars.peek().map_or(source.len(), |&(offset, _)| offset);

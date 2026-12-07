@@ -36,7 +36,8 @@ fn calculator_key_functions_have_local_numeric_results() {
     ] {
         assert_eq!(evaluate(input).unwrap().to_string(), expected);
     }
-    assert!(evaluate("ln(0)").is_err());
+    assert_eq!(evaluate("ln(0)").unwrap().to_string(), "-∞");
+    assert!(evaluate("ln(-1)").is_err());
 }
 
 #[test]
@@ -230,7 +231,7 @@ fn interactive_request_evaluates_inputs_in_execution_order() {
         ]
     );
 
-    // Conditional skip: rad1=0 skips the third Request in execution order
+    // Conditional skip: rad1=0 skips the third Request, so hoehe1 stays symbolic and 0*5*hoehe1 = 0
     let skipped = run_with_inputs(
         "kreis()",
         &code,
@@ -238,8 +239,19 @@ fn interactive_request_evaluates_inputs_in_execution_order() {
         &["0".into(), "5".into()],
         &AtomicBool::new(false),
         Limits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        skipped.display,
+        vec![
+            vec![Value::Text("Start".into())],
+            vec![
+                Value::Text("Volumen".into()),
+                Value::Number(num_rational::BigRational::from_integer(0.into())),
+                Value::Text("cm^3".into()),
+            ],
+        ]
     );
-    assert!(skipped.is_err()); // hoehe1 has no value locally when skipped
 
     // Missing input error must include prompt text and line number
     let err = run_with_inputs(

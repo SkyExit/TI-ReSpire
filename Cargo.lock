@@ -3424,7 +3424,7 @@ dependencies = [
 
 [[package]]
 name = "ti-basic"
-version = "0.4.3-BETA"
+version = "0.5.0-BETA"
 dependencies = [
  "num-bigint",
  "num-rational",
@@ -3435,7 +3435,7 @@ dependencies = [
 
 [[package]]
 name = "ti-library"
-version = "0.4.3-BETA"
+version = "0.5.0-BETA"
 dependencies = [
  "directories",
  "notify",
@@ -3445,11 +3445,12 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "ti-basic",
+ "ti-tns",
 ]
 
 [[package]]
 name = "ti-respire"
-version = "0.4.3-BETA"
+version = "0.5.0-BETA"
 dependencies = [
  "anyhow",
  "blocking",
@@ -3471,7 +3472,7 @@ dependencies = [
 
 [[package]]
 name = "ti-tns"
-version = "0.4.3-BETA"
+version = "0.5.0-BETA"
 dependencies = [
  "crc32fast",
  "des",
@@ -3483,7 +3484,7 @@ dependencies = [
 
 [[package]]
 name = "ti-usb"
-version = "0.4.3-BETA"
+version = "0.5.0-BETA"
 dependencies = [
  "nusb",
  "sha2",

@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use ti_basic::{
-    Access, Block, CompiledRoutine, Execution, Expr, ExprKind, Kind, OutputEvent, Routine,
-    Statement, StatementKind,
+    Access, AngleMode, Block, CalcMode, CasSettings, CompiledRoutine, ComplexFormat, Execution,
+    Expr, ExprKind, Kind, OutputEvent, Routine, Statement, StatementKind,
 };
 
 use crate::AppData;
@@ -82,9 +82,28 @@ pub enum BridgeRequest {
     },
     RunExpression {
         document: Option<String>,
+        #[serde(default)]
+        problem: Option<usize>,
         expression: String,
         #[serde(default)]
         inputs: Vec<String>,
+        #[serde(default)]
+        angle_mode: Option<AngleMode>,
+        #[serde(default)]
+        calc_mode: Option<CalcMode>,
+        #[serde(default)]
+        complex_format: Option<ComplexFormat>,
+        #[serde(default)]
+        use_session: Option<bool>,
+    },
+    ListCallablePrograms,
+    ResetCalculator {
+        #[serde(default)]
+        angle_mode: Option<AngleMode>,
+        #[serde(default)]
+        calc_mode: Option<CalcMode>,
+        #[serde(default)]
+        complex_format: Option<ComplexFormat>,
     },
     SaveDocument {
         document: Option<String>,
@@ -125,6 +144,14 @@ impl BridgeResponse {
 }
 
 pub fn execution_json(expression: &str, exec: Execution) -> serde_json::Value {
+    execution_json_with_settings(expression, exec, None)
+}
+
+pub fn execution_json_with_settings(
+    expression: &str,
+    exec: Execution,
+    settings: Option<CasSettings>,
+) -> serde_json::Value {
     let display: Vec<Vec<String>> = exec
         .display
         .into_iter()
@@ -152,12 +179,18 @@ pub fn execution_json(expression: &str, exec: Execution) -> serde_json::Value {
             }),
         })
         .collect();
-    serde_json::json!({
+    let mut obj = serde_json::json!({
         "expression": expression,
         "display": display,
         "result": exec.result.map(|v| v.to_string()),
         "transcript": transcript,
-    })
+    });
+    if let Some(s) = settings
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert("settings".into(), serde_json::json!(s));
+    }
+    obj
 }
 
 pub fn is_valid_mcp_variable_name(name: &str) -> bool {
@@ -209,6 +242,20 @@ fn validate_mcp_statement(source: &str, stmt: &Statement) -> Result<(), String> 
             validate_mcp_variable_name(name)?;
             validate_mcp_expr(expr)?;
         }
+        StatementKind::StoreIndex(name, indices, expr) => {
+            validate_mcp_variable_name(name)?;
+            for idx in indices {
+                validate_mcp_expr(idx)?;
+            }
+            validate_mcp_expr(expr)?;
+        }
+        StatementKind::Define(compiled) => {
+            validate_mcp_variable_name(&compiled.routine.name)?;
+            for param in &compiled.routine.params {
+                validate_mcp_variable_name(param)?;
+            }
+            validate_mcp_block(&compiled.routine.body, &compiled.code)?;
+        }
         StatementKind::Return(expr) => {
             if let Some(expr) = expr {
                 validate_mcp_expr(expr)?;
@@ -243,6 +290,11 @@ fn validate_mcp_statement(source: &str, stmt: &Statement) -> Result<(), String> 
             validate_mcp_block(source, block)?;
         }
         StatementKind::Loop(block) => validate_mcp_block(source, block)?,
+        StatementKind::Try { body, handler } => {
+            validate_mcp_block(source, body)?;
+            validate_mcp_block(source, handler)?;
+        }
+        StatementKind::Lbl(_) | StatementKind::Goto(_) => {}
         StatementKind::Exit | StatementKind::Cycle | StatementKind::Stop => {}
         StatementKind::Expression(expr) => validate_mcp_expr(expr)?,
         StatementKind::Command(cmd, args) => {
@@ -294,7 +346,21 @@ fn validate_mcp_expr(expr: &Expr) -> Result<(), String> {
         ExprKind::Number(_) | ExprKind::Text(_) | ExprKind::Hole => {}
         ExprKind::Name(name) => {
             let key = ti_basic::name_key(name);
-            if matches!(key.as_str(), "true" | "false" | "π" | "\u{f03f}") {
+            if matches!(
+                key.as_str(),
+                "true"
+                    | "false"
+                    | "π"
+                    | "\u{f03f}"
+                    | "ℯ"
+                    | "\u{f02f}"
+                    | "\u{f03e}"
+                    | "ⅈ"
+                    | "𝐢"
+                    | "∞"
+                    | "undef"
+                    | "ans"
+            ) {
                 return Ok(());
             }
             let target = name.split_once('\\').map_or(name.as_str(), |(_, sym)| sym);

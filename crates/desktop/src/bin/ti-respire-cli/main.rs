@@ -5,8 +5,10 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail};
-use ti_basic::{Limits, compile, parse_definition, run};
-use ti_library::Expected;
+use ti_basic::{
+    Limits, RunOutcome, Session as CalcSession, compile, parse_definition, run_in_session,
+};
+use ti_library::{Expected, LibraryCatalog, OpenDocumentOverlay};
 use ti_tns::Document;
 use ti_usb::{DevicePath, Session};
 
@@ -75,23 +77,40 @@ fn main() -> Result<()> {
             io::stdout().write_all(&open(file)?.entry(entry)?)?;
         }
         ["run", file, expression] => {
+            let file_path = Path::new(file);
             let document = open(file)?;
-            let name = Path::new(file).file_stem().and_then(|name| name.to_str());
-            let routines = document
-                .problems
-                .first()
-                .context("Problem fehlt")?
-                .definitions
-                .iter()
-                .map(|definition| compile(&definition.routine))
-                .collect::<Result<Vec<_>, _>>()?;
-            let execution = run(
-                expression,
-                &routines,
+            let name = file_path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .context("Dateiname fehlt")?;
+            let mut catalog = LibraryCatalog::new();
+            let overlay = OpenDocumentOverlay {
                 name,
+                path: Some(file_path),
+                origin: "local",
+                is_draft: false,
+                problem_index: 0,
+                document: &document,
+            };
+            let libs = catalog.build_library_set(file_path.parent(), Some(name), 0, &[overlay]);
+            let mut session = CalcSession::new();
+            let execution = match run_in_session(
+                expression,
+                &libs,
+                &mut session,
+                &[],
                 &AtomicBool::new(false),
                 Limits::default(),
-            )?;
+            )? {
+                RunOutcome::Completed(exec) => exec,
+                RunOutcome::NeedsInput { prompt, .. } => {
+                    bail!(
+                        "Fehlende Eingabe für Request \"{}\" (Zeile {})",
+                        prompt.prompt,
+                        prompt.line
+                    )
+                }
+            };
             for line in execution.display {
                 println!(
                     "{}",

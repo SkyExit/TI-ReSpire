@@ -34,6 +34,8 @@ pub type Block = Vec<Statement>;
 pub enum StatementKind {
     Local(Vec<String>),
     Store(String, Expr),
+    StoreIndex(String, Vec<Expr>, Expr),
+    Define(CompiledRoutine),
     Return(Option<Expr>),
     Disp(Vec<Expr>),
     If {
@@ -43,6 +45,12 @@ pub enum StatementKind {
     For(String, Expr, Expr, Option<Expr>, Block),
     While(Expr, Block),
     Loop(Block),
+    Try {
+        body: Block,
+        handler: Block,
+    },
+    Lbl(String),
+    Goto(String),
     Exit,
     Cycle,
     Stop,
@@ -248,9 +256,14 @@ impl<'a> Parser<'a> {
                 kind: Hole,
                 span: token.span,
             },
-            TokenKind::Punctuation(c @ ('-' | '+')) => {
-                let rhs = self.expression(9)?;
-                let op = if c == '-' { "-" } else { "+" };
+            TokenKind::Punctuation(c @ ('-' | '+' | '#')) => {
+                let rhs = self.expression(10)?;
+                let op = match c {
+                    '-' => "-",
+                    '+' => "+",
+                    '#' => "#",
+                    _ => unreachable!(),
+                };
                 Expr {
                     span: start..rhs.span.end,
                     kind: Unary(op, Box::new(rhs)),
@@ -287,7 +300,7 @@ impl<'a> Parser<'a> {
             if operators > 256 {
                 return Err(self.error("Ausdruck ist zu lang"));
             }
-            if min <= 13 && self.at_punct('(') && matches!(left.kind, Name(_)) {
+            if min <= 14 && self.at_punct('(') && matches!(left.kind, Name(_)) {
                 self.bump();
                 let args = self.delimited(')')?;
                 left = Expr {
@@ -296,7 +309,7 @@ impl<'a> Parser<'a> {
                 };
                 continue;
             }
-            if min <= 13 && self.eat_punct('[') {
+            if min <= 14 && self.eat_punct('[') {
                 let args = self.delimited(']')?;
                 left = Expr {
                     span: left.span.start..self.end(),
@@ -304,30 +317,68 @@ impl<'a> Parser<'a> {
                 };
                 continue;
             }
-            if min <= 13 && self.eat_punct('!') {
+            if min <= 14 && self.eat_punct('!') {
                 left = Expr {
                     span: left.span.start..self.end(),
                     kind: Unary("!", Box::new(left)),
                 };
                 continue;
             }
-            if min <= 13 && self.at_symbol("^-1") {
+            if min <= 14
+                && let Some(sym) = ["^-1", "^T", "°", "%", "'"]
+                    .into_iter()
+                    .find(|sym| self.at_symbol(sym))
+            {
                 self.bump();
                 left = Expr {
                     span: left.span.start..self.end(),
-                    kind: Unary("^-1", Box::new(left)),
+                    kind: Unary(sym, Box::new(left)),
                 };
                 continue;
             }
-            let implicit = matches!(left.kind, Number(_) | Group(_))
-                && matches!(
-                    self.current().kind,
-                    TokenKind::Name(_) | TokenKind::Punctuation('(')
-                )
+            if min <= 14 && self.at_symbol("▶") {
+                self.bump();
+                let conv = match &self.current().kind {
+                    TokenKind::Name(conv) => format!("▶{conv}"),
+                    _ => return Err(self.error("Umwandlungsziel nach ▶ erwartet")),
+                };
+                let conv_span = self.bump().span;
+                left = Expr {
+                    span: left.span.start..conv_span.end,
+                    kind: Apply(
+                        Box::new(Expr {
+                            kind: Name(conv),
+                            span: conv_span,
+                        }),
+                        vec![left],
+                    ),
+                };
+                continue;
+            }
+            let is_keyword_or_infix = matches!(
+                &self.current().kind,
+                TokenKind::Name(word)
+                    if [
+                        "and", "or", "xor", "then", "else", "elseif", "endif", "endfor",
+                        "endwhile", "endloop", "endfunc", "endprgm", "endtry",
+                    ]
+                    .iter()
+                    .any(|kw| word.eq_ignore_ascii_case(kw))
+            );
+            let implicit = matches!(
+                left.kind,
+                Number(_)
+                    | Group(_)
+                    | Apply(_, _)
+                    | Unary("!" | "^-1" | "^T" | "°" | "%", _)
+            ) && matches!(
+                self.current().kind,
+                TokenKind::Name(_) | TokenKind::Punctuation('(')
+            ) && !is_keyword_or_infix
                 && self.start() == left.span.end
                 && self.infix().is_none();
             let operation = if implicit {
-                Some(("*", 7, 8))
+                Some(("*", 8, 9))
             } else {
                 self.infix()
             };
@@ -341,10 +392,38 @@ impl<'a> Parser<'a> {
                 self.bump();
             }
             let right = self.expression(rbp)?;
-            left = Expr {
-                span: left.span.start..right.span.end,
-                kind: Binary(op, Box::new(left), Box::new(right)),
-            };
+            if matches!(op, "<" | "<=" | ">" | ">=")
+                && matches!(
+                    self.infix(),
+                    Some(("<" | "<=" | ">" | ">=", _, _))
+                )
+            {
+                let mut prev = right;
+                let mut combined = Expr {
+                    span: left.span.start..prev.span.end,
+                    kind: Binary(op, Box::new(left), Box::new(prev.clone())),
+                };
+                while let Some((next_op @ ("<" | "<=" | ">" | ">="), _, next_rbp)) = self.infix()
+                {
+                    self.bump();
+                    let next_right = self.expression(next_rbp)?;
+                    let step = Expr {
+                        span: prev.span.start..next_right.span.end,
+                        kind: Binary(next_op, Box::new(prev), Box::new(next_right.clone())),
+                    };
+                    combined = Expr {
+                        span: combined.span.start..step.span.end,
+                        kind: Binary("and", Box::new(combined), Box::new(step)),
+                    };
+                    prev = next_right;
+                }
+                left = combined;
+            } else {
+                left = Expr {
+                    span: left.span.start..right.span.end,
+                    kind: Binary(op, Box::new(left), Box::new(right)),
+                };
+            }
         }
         Ok(left)
     }
@@ -352,20 +431,23 @@ impl<'a> Parser<'a> {
     fn infix(&self) -> Option<(&'static str, u8, u8)> {
         use TokenKind::*;
         let (op, power) = match &self.current().kind {
-            Name(word) if word.eq_ignore_ascii_case("or") => ("or", 1),
-            Name(word) if word.eq_ignore_ascii_case("xor") => ("xor", 1),
-            Name(word) if word.eq_ignore_ascii_case("and") => ("and", 2),
-            Punctuation('=') => ("=", 4),
-            Punctuation('<') => ("<", 4),
-            Punctuation('>') => (">", 4),
-            Symbol(op @ ("!=" | "<=" | ">=")) => (*op, 4),
-            Punctuation('|') => ("|", 3),
-            Punctuation('&') => ("&", 5),
-            Punctuation('+') => ("+", 5),
-            Punctuation('-') => ("-", 5),
-            Punctuation('*') => ("*", 7),
-            Punctuation('/') => ("/", 7),
-            Punctuation('^') => return Some(("^", 11, 10)),
+            Punctuation('|') => ("|", 1),
+            Name(word) if word.eq_ignore_ascii_case("or") => ("or", 2),
+            Name(word) if word.eq_ignore_ascii_case("xor") => ("xor", 2),
+            Name(word) if word.eq_ignore_ascii_case("and") => ("and", 3),
+            Punctuation('=') => ("=", 5),
+            Punctuation('<') => ("<", 5),
+            Punctuation('>') => (">", 5),
+            Symbol(op @ ("!=" | "<=" | ">=")) => (*op, 5),
+            Punctuation('&') => ("&", 6),
+            Punctuation('+') => ("+", 6),
+            Punctuation('-') => ("-", 6),
+            Symbol(op @ (".+" | ".-")) => (*op, 6),
+            Punctuation('*') => ("*", 8),
+            Punctuation('/') => ("/", 8),
+            Symbol(op @ (".*" | "./")) => (*op, 8),
+            Punctuation('^') => return Some(("^", 12, 11)),
+            Symbol(".^") => return Some((".^", 12, 11)),
             _ => return None,
         };
         Some((op, power, power + 1))
@@ -479,17 +561,30 @@ impl<'a> Parser<'a> {
             Cycle
         } else if self.eat_word("Stop") {
             Stop
+        } else if self.eat_word("Try") {
+            self.end_statement()?;
+            let body = self.block(&["Else", "EndTry"])?;
+            let handler = if self.eat_word("Else") {
+                self.end_statement()?;
+                self.block(&["EndTry"])?
+            } else {
+                Vec::new()
+            };
+            self.word("EndTry")?;
+            Try { body, handler }
+        } else if self.eat_word("Lbl") {
+            Lbl(self.label_name()?)
+        } else if self.eat_word("Goto") {
+            Goto(self.label_name()?)
+        } else if self.eat_word("Define") {
+            self.define_statement()?
         } else if let Some(name) = [
             "Request",
             "RequestStr",
             "Input",
             "DelVar",
-            "Try",
-            "EndTry",
             "ClrErr",
             "PassErr",
-            "Lbl",
-            "Goto",
             "Pause",
             "DispAt",
             "Text",
@@ -521,7 +616,7 @@ impl<'a> Parser<'a> {
         } else {
             for keyword in [
                 "Then", "Else", "ElseIf", "EndIf", "EndFor", "EndWhile", "EndLoop", "EndFunc",
-                "EndPrgm",
+                "EndPrgm", "EndTry",
             ] {
                 if self.at_word(keyword) {
                     return Err(self.error(format!("{keyword} ohne passenden Anfang")));
@@ -529,14 +624,66 @@ impl<'a> Parser<'a> {
             }
             let left = self.expression(0)?;
             if self.at_symbol(":=") {
-                let ExprKind::Name(name) = left.kind else {
-                    return Err(self.error("Links von := muss ein Variablenname stehen"));
-                };
                 self.bump();
-                Store(name, self.expression(0)?)
+                match left.kind {
+                    ExprKind::Name(name) => Store(name, self.expression(0)?),
+                    ExprKind::Index(target, indices) => {
+                        let ExprKind::Name(name) = target.kind else {
+                            return Err(self.error("Links von := muss eine Variable stehen"));
+                        };
+                        StoreIndex(name, indices, self.expression(0)?)
+                    }
+                    ExprKind::Apply(target, params) => {
+                        let ExprKind::Name(name) = target.kind else {
+                            return Err(self.error("Links von := muss ein Funktionsname stehen"));
+                        };
+                        let param_names = params
+                            .into_iter()
+                            .map(|p| match p.kind {
+                                ExprKind::Name(n) if valid_name(&n) => Ok(n),
+                                _ => Err(Diagnostic::at(
+                                    self.source,
+                                    p.span,
+                                    "Parametername erwartet",
+                                )),
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let rhs_start = self.start();
+                        let rhs_expr = self.expression(0)?;
+                        let rhs_end = self.end();
+                        let body = self
+                            .source
+                            .get(rhs_start..rhs_end)
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
+                        let routine = Routine {
+                            name,
+                            params: param_names,
+                            kind: Kind::Function,
+                            access: Access::Local,
+                            body,
+                        };
+                        let span = rhs_expr.span.clone();
+                        Define(CompiledRoutine {
+                            routine,
+                            code: vec![Statement {
+                                kind: Return(Some(rhs_expr)),
+                                span,
+                            }],
+                        })
+                    }
+                    _ => return Err(self.error("Links von := muss ein Variablenname stehen")),
+                }
             } else if self.at_symbol("→") {
                 self.bump();
-                Store(self.name()?, left)
+                let name = self.name()?;
+                if self.eat_punct('[') {
+                    let indices = self.delimited(']')?;
+                    StoreIndex(name, indices, left)
+                } else {
+                    Store(name, left)
+                }
             } else {
                 Expression(left)
             }
@@ -591,6 +738,104 @@ impl<'a> Parser<'a> {
         self.word(close)?;
         Ok(body)
     }
+
+    fn label_name(&mut self) -> Result<String, Diagnostic> {
+        if let TokenKind::Name(name) = &self.current().kind {
+            let name = name.clone();
+            self.bump();
+            return Ok(name);
+        }
+        Err(self.error("Sprungmarke erwartet"))
+    }
+
+    fn define_statement(&mut self) -> Result<StatementKind, Diagnostic> {
+        let access = if self.eat_word("LibPub") {
+            Access::Public
+        } else if self.eat_word("LibPriv") {
+            Access::Private
+        } else {
+            Access::Local
+        };
+        let name = self.name()?;
+        if !self.eat_punct('(') {
+            self.punct('=')?;
+            let expr = self.expression(0)?;
+            return Ok(StatementKind::Store(name, expr));
+        }
+        let mut params = Vec::new();
+        if !self.eat_punct(')') {
+            params.push(self.name()?);
+            while self.eat_punct(',') {
+                params.push(self.name()?);
+            }
+            self.punct(')')?;
+        }
+        self.punct('=')?;
+        self.separators();
+        let saved_kind = self.kind;
+        let (kind, body, code) = if self.eat_word("Func") {
+            let body_start = self.end();
+            self.end_statement()?;
+            self.kind = Kind::Function;
+            let code = self.block(&["EndFunc"]);
+            self.kind = saved_kind;
+            let code = code?;
+            let body_end = self.start();
+            self.word("EndFunc")?;
+            let body = self
+                .source
+                .get(body_start..body_end)
+                .unwrap_or("")
+                .trim_matches(['\r', '\n', ':'])
+                .to_owned();
+            (Kind::Function, body, code)
+        } else if self.eat_word("Prgm") {
+            let body_start = self.end();
+            self.end_statement()?;
+            self.kind = Kind::Program;
+            let code = self.block(&["EndPrgm"]);
+            self.kind = saved_kind;
+            let code = code?;
+            let body_end = self.start();
+            self.word("EndPrgm")?;
+            let body = self
+                .source
+                .get(body_start..body_end)
+                .unwrap_or("")
+                .trim_matches(['\r', '\n', ':'])
+                .to_owned();
+            (Kind::Program, body, code)
+        } else {
+            let rhs_start = self.start();
+            let expr = self.expression(0)?;
+            let rhs_end = self.end();
+            let span = expr.span.clone();
+            let body = self
+                .source
+                .get(rhs_start..rhs_end)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            (
+                Kind::Function,
+                body,
+                vec![Statement {
+                    kind: StatementKind::Return(Some(expr)),
+                    span,
+                }],
+            )
+        };
+        Ok(StatementKind::Define(CompiledRoutine {
+            routine: Routine {
+                name,
+                params,
+                kind,
+                access,
+                body,
+            },
+            code,
+        }))
+    }
 }
 
 pub fn parse_expression(source: &str) -> Result<Expr, Diagnostic> {
@@ -601,6 +846,17 @@ pub fn parse_expression(source: &str) -> Result<Expr, Diagnostic> {
         return Err(parser.error("Ende des Ausdrucks erwartet"));
     }
     Ok(value)
+}
+
+pub fn parse_input(source: &str) -> Result<Block, Diagnostic> {
+    let mut parser = Parser::new(source)?;
+    parser.kind = Kind::Program;
+    let code = parser.block(&[])?;
+    parser.separators();
+    if !parser.at_end() {
+        return Err(parser.error("Ende der Anweisung erwartet"));
+    }
+    Ok(code)
 }
 
 pub(crate) fn compile(routine: &Routine) -> Result<CompiledRoutine, Diagnostic> {
@@ -714,12 +970,35 @@ fn equivalent_statement(a: &Statement, b: &Statement) -> bool {
         (Store(na, ea), Store(nb, eb)) => {
             crate::name_key(na) == crate::name_key(nb) && equivalent_expr(ea, eb)
         }
+        (StoreIndex(na, ia, ea), StoreIndex(nb, ib, eb)) => {
+            crate::name_key(na) == crate::name_key(nb)
+                && exprs_eq(ia, ib)
+                && equivalent_expr(ea, eb)
+        }
+        (Define(ra), Define(rb)) => {
+            crate::name_key(&ra.routine.name) == crate::name_key(&rb.routine.name)
+                && names_eq(&ra.routine.params, &rb.routine.params)
+                && ra.routine.kind == rb.routine.kind
+                && ra.routine.access == rb.routine.access
+                && equivalent_blocks(&ra.code, &rb.code)
+        }
         (Return(a), Return(b)) => match (a, b) {
             (Some(a), Some(b)) => equivalent_expr(a, b),
             (None, None) => true,
             _ => false,
         },
         (Disp(a), Disp(b)) => exprs_eq(a, b),
+        (
+            Try {
+                body: ba,
+                handler: ha,
+            },
+            Try {
+                body: bb,
+                handler: hb,
+            },
+        ) => equivalent_blocks(ba, bb) && equivalent_blocks(ha, hb),
+        (Lbl(a), Lbl(b)) | (Goto(a), Goto(b)) => crate::name_key(a) == crate::name_key(b),
         (
             If {
                 branches: ba,

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Reference SignPath Artifact Configuration for TI-ReSpire Windows MSI packages
+  uploaded via actions/upload-artifact@v4 (which wraps the .msi in a .zip).
+
+  When configuring the "windows-msi" Artifact Configuration in SignPath:
+  - You can paste this XML directly to sign the outer MSI package, OR
+  - Upload a sample unsigned TI-ReSpire-*-windows-x64.msi in the SignPath UI
+    and let SignPath auto-generate the exact nested <pe-file> paths for
+    ti-respire.exe and ti-respire-cli.exe inside the embedded CAB so both the
+    executables and the MSI installer are deep-signed.
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <msi-file path="TI-ReSpire-*.msi">
+      <authenticode-sign />
+    </msi-file>
+  </zip-file>
+</artifact-configuration>

@@ -4,11 +4,15 @@ use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use ti_basic::{Access, Kind, Limits, Routine, compile, name_key, run_with_inputs};
-use ti_library::bridge::{
-    self, BridgeRequest, BridgeResponse, RoutineSpec, execution_json, validate_mcp_routine,
+use ti_basic::{
+    Access, AngleMode, CalcMode, CasSettings, ComplexFormat, Kind, Limits, Routine, RunOutcome,
+    Session, compile, name_key, run_in_session,
 };
-use ti_library::{AppData, Expected, Library, fingerprint};
+use ti_library::bridge::{
+    self, BridgeRequest, BridgeResponse, RoutineSpec, execution_json_with_settings,
+    validate_mcp_routine,
+};
+use ti_library::{AppData, Expected, Library, LibraryCatalog, OpenDocumentOverlay, fingerprint};
 use ti_tns::Document;
 
 pub fn run_stdio() -> Result<()> {
@@ -116,7 +120,7 @@ fn handle_jsonrpc(data: &AppData, msg: Value) -> Option<Value> {
                     "name": "ti-respire",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "Local TI-ReSpire MCP server for creating, reading, checking, testing, and editing TI-Nspire TI-Basic (.tns) documents. In live mode, create_document opens a named, unsaved draft by default. Set save to true to save the draft. The destination defaults to the active local library and can be set with path. Use upsert_definition and patch_definition to edit existing documents. Creating a document never replaces an existing file. MCP variable names must start with a letter and contain 3 to 16 letters or digits, such as 'rad1', 'rad2', or 'vk1'."
+                "instructions": "Local TI-ReSpire MCP server for creating, reading, checking, testing, and editing TI-Nspire TI-Basic (.tns) documents with a native TI-Nspire CX II-T CAS engine. In live mode, create_document opens a named, unsaved draft by default. All saved library .tns documents and all open temporary drafts can be called directly in run_expression (e.g. 'lib\\fn(...)'). Use list_callable_programs to discover all callable functions/programs, and set use_session: true on run_expression to run in the live desktop calculator session. MCP variable names must start with a letter and contain 3 to 16 letters or digits, such as 'rad1', 'rad2', or 'vk1'."
             }))
         }
         "ping" => Ok(json!({})),
@@ -235,6 +239,49 @@ fn tool_to_request(name: &str, args: &Value) -> Result<BridgeRequest, String> {
             }
             Some(other) => Err(format!(
                 "Ungültiger Zugriff '{other}' (erwartet local, private oder public)"
+            )),
+        }
+    };
+    let angle_opt = |key: &str| -> Result<Option<AngleMode>, String> {
+        match args.get(key).and_then(Value::as_str) {
+            None => Ok(None),
+            Some(s) if s.eq_ignore_ascii_case("radian") || s.eq_ignore_ascii_case("rad") => {
+                Ok(Some(AngleMode::Radian))
+            }
+            Some(s) if s.eq_ignore_ascii_case("degree") || s.eq_ignore_ascii_case("deg") => {
+                Ok(Some(AngleMode::Degree))
+            }
+            Some(s) if s.eq_ignore_ascii_case("gradian") || s.eq_ignore_ascii_case("grad") => {
+                Ok(Some(AngleMode::Gradian))
+            }
+            Some(other) => Err(format!(
+                "Ungültiger Winkelmodus '{other}' (erwartet radian, degree oder gradian)"
+            )),
+        }
+    };
+    let calc_opt = |key: &str| -> Result<Option<CalcMode>, String> {
+        match args.get(key).and_then(Value::as_str) {
+            None => Ok(None),
+            Some(s) if s.eq_ignore_ascii_case("auto") => Ok(Some(CalcMode::Auto)),
+            Some(s) if s.eq_ignore_ascii_case("exact") => Ok(Some(CalcMode::Exact)),
+            Some(s) if s.eq_ignore_ascii_case("approx") => Ok(Some(CalcMode::Approx)),
+            Some(other) => Err(format!(
+                "Ungültiger Rechenmodus '{other}' (erwartet auto, exact oder approx)"
+            )),
+        }
+    };
+    let complex_opt = |key: &str| -> Result<Option<ComplexFormat>, String> {
+        match args.get(key).and_then(Value::as_str) {
+            None => Ok(None),
+            Some(s) if s.eq_ignore_ascii_case("real") => Ok(Some(ComplexFormat::Real)),
+            Some(s)
+                if s.eq_ignore_ascii_case("rectangular") || s.eq_ignore_ascii_case("a+bi") =>
+            {
+                Ok(Some(ComplexFormat::Rectangular))
+            }
+            Some(s) if s.eq_ignore_ascii_case("polar") => Ok(Some(ComplexFormat::Polar)),
+            Some(other) => Err(format!(
+                "Ungültiges Komplexformat '{other}' (erwartet real, rectangular oder polar)"
             )),
         }
     };
@@ -371,8 +418,19 @@ fn tool_to_request(name: &str, args: &Value) -> Result<BridgeRequest, String> {
         }),
         "run_expression" => Ok(BridgeRequest::RunExpression {
             document: str_opt("document"),
+            problem: usize_opt("problem"),
             expression: str_req("expression")?,
             inputs: inputs_opt("inputs")?,
+            angle_mode: angle_opt("angle_mode")?,
+            calc_mode: calc_opt("calc_mode")?,
+            complex_format: complex_opt("complex_format")?,
+            use_session: bool_opt("use_session"),
+        }),
+        "list_callable_programs" => Ok(BridgeRequest::ListCallablePrograms),
+        "reset_calculator" => Ok(BridgeRequest::ResetCalculator {
+            angle_mode: angle_opt("angle_mode")?,
+            calc_mode: calc_opt("calc_mode")?,
+            complex_format: complex_opt("complex_format")?,
         }),
         "save_document" => Ok(BridgeRequest::SaveDocument {
             document: str_opt("document"),
@@ -656,39 +714,90 @@ fn execute_offline(data: &AppData, request: BridgeRequest) -> Result<Value, Stri
         }
         BridgeRequest::RunExpression {
             document,
+            problem,
             expression,
             inputs,
+            angle_mode,
+            calc_mode,
+            complex_format,
+            use_session: _,
         } => {
-            let (routines, lib_name) = if let Some(doc_ref) = document.as_deref() {
+            let mut catalog = LibraryCatalog::new();
+            let lib_root = library.as_ref().map(|l| l.root().to_path_buf());
+            let loaded_doc = if let Some(doc_ref) = document.as_deref() {
                 let path = resolve_offline_path(library.as_ref(), doc_ref, None)?;
                 let doc = open_doc(&path)?;
                 let stem = doc_stem(&path)?;
-                let compiled = doc
-                    .problems
-                    .first()
-                    .map(|p| {
-                        p.definitions
-                            .iter()
-                            .map(|d| compile(&d.routine))
-                            .collect::<Result<Vec<_>, _>>()
-                    })
-                    .transpose()
-                    .map_err(|e| e.to_string())?
-                    .unwrap_or_default();
-                (compiled, Some(stem))
+                if let Some(p) = problem
+                    && (p == 0 || p > doc.problems.len())
+                {
+                    return Err(format!("Problem {p} existiert nicht"));
+                }
+                Some((stem, path, doc))
             } else {
-                (Vec::new(), None)
+                None
             };
-            let exec = run_with_inputs(
+            let p_idx = problem.map_or(0, |p| p.saturating_sub(1));
+            let libs = if let Some((ref stem, ref path, ref doc)) = loaded_doc {
+                let overlay = OpenDocumentOverlay {
+                    name: stem,
+                    path: Some(path.as_path()),
+                    origin: "local",
+                    is_draft: false,
+                    problem_index: p_idx,
+                    document: doc,
+                };
+                catalog.build_library_set(lib_root.as_deref(), Some(stem), p_idx, &[overlay])
+            } else {
+                catalog.build_library_set(lib_root.as_deref(), None, 0, &[])
+            };
+            let settings = CasSettings {
+                angle_mode: angle_mode.unwrap_or_default(),
+                calc_mode: calc_mode.unwrap_or_default(),
+                complex_format: complex_format.unwrap_or_default(),
+            };
+            let mut session = Session::with_settings(settings);
+            let exec = match run_in_session(
                 &expression,
-                &routines,
-                lib_name.as_deref(),
+                &libs,
+                &mut session,
                 &inputs,
                 &AtomicBool::new(false),
                 Limits::default(),
             )
-            .map_err(|e| e.to_string())?;
-            Ok(execution_json(&expression, exec))
+            .map_err(|e| e.to_string())?
+            {
+                RunOutcome::Completed(exec) => exec,
+                RunOutcome::NeedsInput { prompt, .. } => {
+                    return Err(format!(
+                        "Fehlende Eingabe für Request \"{}\" (Zeile {})",
+                        prompt.prompt, prompt.line
+                    ));
+                }
+            };
+            Ok(execution_json_with_settings(
+                &expression,
+                exec,
+                Some(settings),
+            ))
+        }
+        BridgeRequest::ListCallablePrograms => {
+            let mut catalog = LibraryCatalog::new();
+            let lib_root = library.as_ref().map(|l| l.root().to_path_buf());
+            let programs = catalog.list_callable(lib_root.as_deref(), None, &[]);
+            Ok(json!({ "programs": programs }))
+        }
+        BridgeRequest::ResetCalculator {
+            angle_mode,
+            calc_mode,
+            complex_format,
+        } => {
+            let settings = CasSettings {
+                angle_mode: angle_mode.unwrap_or_default(),
+                calc_mode: calc_mode.unwrap_or_default(),
+                complex_format: complex_format.unwrap_or_default(),
+            };
+            Ok(json!({ "reset": true, "settings": settings }))
         }
         BridgeRequest::SaveDocument { .. } => {
             Err("Offline edits are saved immediately".into())
@@ -994,19 +1103,44 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "run_expression",
-            "description": "Evaluates a TI-Basic expression using the document's functions and programs. Optional 'inputs' answer Request commands in execution order. Returns 'display', 'result', and an ordered 'transcript' of prompts, answers, and Disp output.",
+            "description": "Evaluates a TI-Basic / CAS expression using all saved library .tns documents and open temporary drafts. Optional 'inputs' answer Request/RequestStr commands in execution order. Set use_session: true in live mode to run inside the interactive calculator session (persisting variables and showing output in the UI). Returns 'display', 'result', 'settings', and ordered 'transcript'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "document": { "type": "string", "description": "Document name or path. Optional in live mode." },
-                    "expression": { "type": "string", "description": "Call or expression, such as 'mean2(2, 6)' or 'volume()'." },
+                    "problem": { "type": "integer", "minimum": 1, "description": "Optional one-based problem number." },
+                    "expression": { "type": "string", "description": "CAS expression, statement, or call such as 'solve(x^2=4,x)', 'mean2(2, 6)', or 'draft\\func(3)'." },
                     "inputs": {
                         "type": "array",
-                        "description": "Optional answers to Request commands in execution order, evaluated as TI-Basic expressions. For example, [\"2\", \"3/2\", \"4\"].",
+                        "description": "Optional answers to Request/RequestStr commands in execution order, for example [\"2\", \"3/2\", \"4\"].",
                         "items": { "type": "string" }
-                    }
+                    },
+                    "angle_mode": { "type": "string", "enum": ["radian", "degree", "gradian"] },
+                    "calc_mode": { "type": "string", "enum": ["auto", "exact", "approx"] },
+                    "complex_format": { "type": "string", "enum": ["real", "rectangular", "polar"] },
+                    "use_session": { "type": "boolean", "description": "In live mode, run in and update the persistent calculator session." }
                 },
                 "required": ["expression"]
+            }
+        },
+        {
+            "name": "list_callable_programs",
+            "description": "Lists all callable TI-Basic functions and programs across open temporary drafts and saved library .tns documents, including their qualified call syntax (e.g. 'lib\\func(a, b)').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "reset_calculator",
+            "description": "Resets the calculator session variables/definitions in the running TI-ReSpire app and optionally sets angle, calculation, and complex modes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "angle_mode": { "type": "string", "enum": ["radian", "degree", "gradian"] },
+                    "calc_mode": { "type": "string", "enum": ["auto", "exact", "approx"] },
+                    "complex_format": { "type": "string", "enum": ["real", "rectangular", "polar"] }
+                }
             }
         },
         {
@@ -1071,7 +1205,7 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
         )
         .unwrap();
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 13);
 
         let created = call_tool(
             &data,
@@ -1305,5 +1439,56 @@ mod tests {
             serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(payload["mode"], "live");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn mcp_offline_cas_cross_library_and_callable_discovery() {
+        let home = tempfile::tempdir().unwrap();
+        let lib = tempfile::tempdir().unwrap();
+        let data = AppData::open(home.path().to_path_buf()).unwrap();
+        data.set_library(lib.path()).unwrap();
+
+        let created = call_tool(
+            &data,
+            "create_document",
+            json!({
+                "name": "helfer",
+                "save": true,
+                "definitions": [{
+                    "name": "kubik",
+                    "params": ["val1"],
+                    "kind": "function",
+                    "access": "public",
+                    "body": "Return val1^3"
+                }]
+            }),
+        );
+        assert_eq!(created["isError"], false, "{created:?}");
+
+        let list_res = call_tool(&data, "list_callable_programs", json!({}));
+        assert_eq!(list_res["isError"], false);
+        let list_json: Value =
+            serde_json::from_str(list_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(
+            list_json["programs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["document"] == "helfer.tns" && p["name"] == "kubik")
+        );
+
+        let cas_res = call_tool(
+            &data,
+            "run_expression",
+            json!({
+                "expression": "derivative(helfer\\kubik(x), x) + sin(30)",
+                "angle_mode": "degree",
+                "calc_mode": "exact"
+            }),
+        );
+        assert_eq!(cas_res["isError"], false, "{cas_res:?}");
+        let cas_json: Value =
+            serde_json::from_str(cas_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(cas_json["result"], "3*x^2 + 1/2");
     }
 }

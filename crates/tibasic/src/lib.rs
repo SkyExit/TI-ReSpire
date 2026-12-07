@@ -1,18 +1,23 @@
-//! Syntax and execution for TI-Nspire BASIC. All spans are UTF-8 byte ranges.
+//! Syntax, CAS, and execution for TI-Nspire BASIC. All spans are UTF-8 byte ranges.
 
+mod builtins;
+pub mod cas;
 mod eval;
 mod lexer;
 mod parser;
+pub mod session;
 mod value;
 
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-pub use eval::{Execution, Limits, OutputEvent, Value, evaluate, run, run_with_inputs};
+pub use cas::{AngleMode, CalcMode, CasSettings, ComplexFormat, SymExpr};
+pub use eval::{Execution, Limits, OutputEvent, Value, evaluate, run, run_in_session, run_with_inputs};
 pub use parser::{
-    Block, CompiledRoutine, Expr, ExprKind, Statement, StatementKind, parse_expression,
+    Block, CompiledRoutine, Expr, ExprKind, Statement, StatementKind, parse_expression, parse_input,
 };
+pub use session::{LibrarySet, PromptRequest, RunOutcome, Session};
 
 pub type Span = Range<usize>;
 
@@ -106,7 +111,8 @@ pub fn valid_name(name: &str) -> bool {
         && ![
             "define", "func", "endfunc", "prgm", "endprgm", "if", "then", "else", "elseif",
             "endif", "for", "endfor", "while", "endwhile", "loop", "endloop", "local", "return",
-            "exit", "cycle", "stop", "disp", "and", "or", "xor", "not", "true", "false",
+            "exit", "cycle", "stop", "disp", "try", "endtry", "lbl", "goto", "and", "or", "xor",
+            "not", "true", "false",
         ]
         .iter()
         .any(|reserved| name.eq_ignore_ascii_case(reserved))

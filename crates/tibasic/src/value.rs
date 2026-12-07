@@ -2,7 +2,13 @@ use std::fmt;
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{One, Signed, ToPrimitive, Zero};
+use num_traits::{One, ToPrimitive, Zero};
+
+use crate::cas::expr::{CasSettings, LogicOp, MathConst, RelOp, SymExpr, format_float};
+use crate::cas::linalg::{
+    mat_add, mat_add_scalar, mat_elem, mat_mul, mat_pow, mat_scale, mat_sub, transpose,
+};
+use crate::cas::simplify::{apply_with, eval_const_cmp, simplify};
 
 pub(crate) type Number = BigRational;
 pub(crate) type Failure = String;
@@ -11,10 +17,12 @@ pub(crate) const MAX_CELLS: usize = 4096;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Number(Number),
+    Float(f64),
+    Expr(SymExpr),
     Boolean(bool),
     Text(String),
     List(Vec<Value>),
-    Matrix(Vec<Vec<Number>>),
+    Matrix(Vec<Vec<Value>>),
     Empty,
 }
 
@@ -22,6 +30,8 @@ impl fmt::Display for Value {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Number(n) => write!(out, "{n}"),
+            Self::Float(f) => out.write_str(&format_float(*f)),
+            Self::Expr(e) => write!(out, "{e}"),
             Self::Boolean(value) => out.write_str(if *value { "true" } else { "false" }),
             Self::Text(value) => write!(out, "\"{}\"", value.replace('"', "\"\"")),
             Self::Empty => Ok(()),
@@ -53,6 +63,56 @@ fn separated<T: fmt::Display>(out: &mut fmt::Formatter<'_>, items: &[T], sep: &s
     Ok(())
 }
 
+impl Value {
+    pub fn from_sym(expr: SymExpr) -> Self {
+        match expr {
+            SymExpr::Rat(r) => Self::Number(r),
+            SymExpr::Float(f) => Self::Float(f),
+            SymExpr::Var(ref s) if s.eq_ignore_ascii_case("true") => Self::Boolean(true),
+            SymExpr::Var(ref s) if s.eq_ignore_ascii_case("false") => Self::Boolean(false),
+            other => Self::Expr(other),
+        }
+    }
+
+    pub fn to_sym(&self) -> Option<SymExpr> {
+        match self {
+            Self::Number(r) => Some(SymExpr::Rat(r.clone())),
+            Self::Float(f) => Some(SymExpr::Float(*f)),
+            Self::Expr(e) => Some(e.clone()),
+            Self::Boolean(true) => Some(SymExpr::Var("true".into())),
+            Self::Boolean(false) => Some(SymExpr::Var("false".into())),
+            _ => None,
+        }
+    }
+
+    pub fn to_sym_matrix(&self) -> Option<Vec<Vec<SymExpr>>> {
+        match self {
+            Self::Matrix(rows) => rows
+                .iter()
+                .map(|row| row.iter().map(Self::to_sym).collect::<Option<Vec<_>>>())
+                .collect(),
+            _ => None,
+        }
+    }
+
+    pub fn from_sym_matrix(rows: Vec<Vec<SymExpr>>) -> Self {
+        Self::Matrix(
+            rows.into_iter()
+                .map(|row| row.into_iter().map(Self::from_sym).collect())
+                .collect(),
+        )
+    }
+
+    pub fn is_symbolic(&self) -> bool {
+        match self {
+            Self::Expr(e) => !e.free_vars().is_empty() || e.has_complex(),
+            Self::List(items) => items.iter().any(Self::is_symbolic),
+            Self::Matrix(rows) => rows.iter().flatten().any(Self::is_symbolic),
+            _ => false,
+        }
+    }
+}
+
 pub(crate) fn integer(n: i64) -> Number {
     Number::from_integer(n.into())
 }
@@ -64,7 +124,8 @@ pub(crate) fn checked(n: Number) -> Result<Number, Failure> {
     Ok(n)
 }
 
-pub(crate) fn number(source: &str) -> Result<Number, Failure> {
+pub(crate) fn number(source: &str, force_float: bool) -> Result<Value, Failure> {
+    let is_float = force_float || source.contains(['.', 'e', 'E']);
     let (mantissa, exponent) = match source.split_once(['e', 'E']) {
         Some((m, e)) => (m, e.parse::<i32>().map_err(|_| "Ungültiger Exponent")?),
         None => (source, 0),
@@ -73,6 +134,58 @@ pub(crate) fn number(source: &str) -> Result<Number, Failure> {
     if mantissa.len() > 4096 || exponent.unsigned_abs() > 4096 {
         return Err("Zahl überschreitet das Limit der lokalen Ausführung".into());
     }
+    if is_float {
+        let parsed = source
+            .parse::<f64>()
+            .map_err(|_| "Ungültige Gleitkommazahl".to_owned())?;
+        if !parsed.is_finite() {
+            return Ok(Value::Expr(SymExpr::Const(if parsed.is_sign_negative() {
+                MathConst::NegInf
+            } else {
+                MathConst::PosInf
+            })));
+        }
+        return Ok(Value::Float(parsed));
+    }
+    let digits = format!("{whole}{fractional}");
+    let coefficient = digits.parse::<BigInt>().map_err(|_| "Ungültige Zahl")?;
+    let scale = fractional.len() as i32 - exponent;
+    let factor = BigInt::from(10).pow(scale.unsigned_abs());
+    let rat = checked(if scale > 0 {
+        Number::new(coefficient, factor)
+    } else {
+        Number::from_integer(coefficient * factor)
+    })?;
+    Ok(Value::Number(rat))
+}
+
+pub(crate) fn scalar(value: Value) -> Result<Number, Failure> {
+    match value {
+        Value::Number(value) => Ok(value),
+        Value::Float(f) => approx_to_rat(f),
+        _ => Err("Zahl erwartet".into()),
+    }
+}
+
+pub(crate) fn scalar_f64(value: &Value, settings: CasSettings) -> Result<f64, Failure> {
+    match value {
+        Value::Number(n) => real(n),
+        Value::Float(f) => Ok(*f),
+        Value::Expr(e) => e
+            .eval_real(settings)
+            .ok_or_else(|| "Reelle Zahl erwartet".to_owned()),
+        _ => Err("Zahl erwartet".into()),
+    }
+}
+
+pub(crate) fn approx_to_rat(value: f64) -> Result<Number, Failure> {
+    if !value.is_finite() {
+        return Err("Reelles, endliches Ergebnis erwartet".into());
+    }
+    let s = format!("{value:.11e}");
+    let (mantissa, exp) = s.split_once('e').unwrap_or((&s, "0"));
+    let exponent: i32 = exp.parse().map_err(|_| "Ungültiger Exponent")?;
+    let (whole, fractional) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     let digits = format!("{whole}{fractional}");
     let coefficient = digits.parse::<BigInt>().map_err(|_| "Ungültige Zahl")?;
     let scale = fractional.len() as i32 - exponent;
@@ -84,48 +197,15 @@ pub(crate) fn number(source: &str) -> Result<Number, Failure> {
     })
 }
 
-pub(crate) fn scalar(value: Value) -> Result<Number, Failure> {
-    match value {
-        Value::Number(value) => Ok(value),
-        _ => Err("Zahl erwartet".into()),
-    }
-}
-
 pub(crate) fn truth(value: Value) -> Result<bool, Failure> {
     match value {
         Value::Boolean(value) => Ok(value),
         Value::Number(value) => Ok(!value.is_zero()),
+        Value::Float(f) => Ok(f != 0.0),
+        Value::Expr(SymExpr::Var(ref s)) if s.eq_ignore_ascii_case("true") => Ok(true),
+        Value::Expr(SymExpr::Var(ref s)) if s.eq_ignore_ascii_case("false") => Ok(false),
         _ => Err("Wahrheitswert erwartet".into()),
     }
-}
-
-pub(crate) fn numeric_op(op: &str, a: &Number, b: &Number) -> Result<Number, Failure> {
-    checked(match op {
-        "+" => a + b,
-        "-" => a - b,
-        "*" => a * b,
-        "/" if !b.is_zero() => a / b,
-        "/" => return Err("Division durch null".into()),
-        "^" => {
-            let exp = if b.is_integer() {
-                b.to_integer().to_i32()
-            } else {
-                None
-            };
-            if let Some(exp) = exp {
-                if u64::from(exp.unsigned_abs()) * a.numer().bits().max(a.denom().bits()) > 16_384 {
-                    return Err("Potenz überschreitet das Limit der lokalen Ausführung".into());
-                }
-                if exp < 0 && a.is_zero() {
-                    return Err("Division durch null".into());
-                }
-                a.pow(exp)
-            } else {
-                approx(real(a)?.powf(real(b)?))?
-            }
-        }
-        _ => return Err(format!("'{op}' kann lokal nicht ausgeführt werden")),
-    })
 }
 
 pub(crate) fn real(n: &Number) -> Result<f64, Failure> {
@@ -134,174 +214,267 @@ pub(crate) fn real(n: &Number) -> Result<f64, Failure> {
         .ok_or_else(|| "Zahl zu groß für die Näherungsrechnung".into())
 }
 
-pub(crate) fn approx(value: f64) -> Result<Number, Failure> {
-    if !value.is_finite() {
-        return Err("Reelles, endliches Ergebnis erwartet".into());
-    }
-    number(&format!("{value:.11e}"))
-}
-
-pub(crate) fn binary(op: &'static str, left: Value, right: Value) -> Result<Value, Failure> {
-    use Value::*;
-    match op {
-        "=" => return Ok(Boolean(left == right)),
-        "!=" => return Ok(Boolean(left != right)),
-        "and" => return Ok(Boolean(truth(left)? & truth(right)?)),
-        "or" => return Ok(Boolean(truth(left)? | truth(right)?)),
-        "xor" => return Ok(Boolean(truth(left)? ^ truth(right)?)),
-        _ => {}
-    }
-    match (left, right) {
-        (Number(a), Number(b)) => match op {
-            "<" => Ok(Boolean(a < b)),
-            ">" => Ok(Boolean(a > b)),
-            "<=" => Ok(Boolean(a <= b)),
-            ">=" => Ok(Boolean(a >= b)),
-            _ => numeric_op(op, &a, &b).map(Number),
-        },
-        (Text(a), Text(b)) if op == "&" => {
-            if a.len() + b.len() > 65_536 {
-                return Err("Zeichenkette ist zu lang".into());
-            }
-            Ok(Text(a + &b))
-        }
-        (List(a), List(b)) if a.len() == b.len() => a
-            .into_iter()
-            .zip(b)
-            .map(|(a, b)| binary(op, a, b))
-            .collect::<Result<_, _>>()
-            .map(List),
-        (List(values), n @ Number(_)) => values
-            .into_iter()
-            .map(|value| binary(op, value, n.clone()))
-            .collect::<Result<_, _>>()
-            .map(List),
-        (n @ Number(_), List(values)) => values
-            .into_iter()
-            .map(|value| binary(op, n.clone(), value))
-            .collect::<Result<_, _>>()
-            .map(List),
-        (Matrix(a), Matrix(b)) if op == "*" => matrix_product(&a, &b).map(Matrix),
-        (Matrix(a), Matrix(b))
-            if matches!(op, "+" | "-") && a.len() == b.len() && width(&a) == width(&b) =>
-        {
-            a.iter()
-                .zip(&b)
-                .map(|(a, b)| {
-                    a.iter()
-                        .zip(b)
-                        .map(|(a, b)| numeric_op(op, a, b))
-                        .collect::<Result<_, _>>()
-                })
-                .collect::<Result<_, _>>()
-                .map(Matrix)
-        }
-        (Matrix(a), Number(b)) if matches!(op, "*" | "/") => scaled(a, &b, op).map(Matrix),
-        (Number(b), Matrix(a)) if op == "*" => scaled(a, &b, op).map(Matrix),
-        (List(_), List(_)) | (Matrix(_), Matrix(_)) => Err("Unvereinbare Dimensionen".into()),
-        _ => Err(format!("Unpassende Werte für '{op}'")),
-    }
-}
-
-pub(crate) fn width(matrix: &[Vec<Number>]) -> usize {
+pub(crate) fn width<T>(matrix: &[Vec<T>]) -> usize {
     matrix.first().map_or(0, Vec::len)
 }
 
-fn scaled(
-    mut matrix: Vec<Vec<Number>>,
-    scalar: &Number,
-    op: &str,
-) -> Result<Vec<Vec<Number>>, Failure> {
-    for value in matrix.iter_mut().flatten() {
-        *value = numeric_op(op, value, scalar)?;
-    }
-    Ok(matrix)
-}
-
-fn matrix_product(a: &[Vec<Number>], b: &[Vec<Number>]) -> Result<Vec<Vec<Number>>, Failure> {
-    if width(a) != b.len()
-        || a.len() * width(b) > MAX_CELLS
-        || a.len() * width(b) * b.len() > 131_072
-    {
-        return Err("Unvereinbare oder für die Vorschau zu große Matrizen".into());
-    }
-    a.iter()
-        .map(|row| {
-            (0..width(b))
-                .map(|column| {
-                    row.iter()
-                        .zip(b)
-                        .try_fold(Number::zero(), |sum, (x, y)| checked(sum + x * &y[column]))
-                })
-                .collect()
-        })
-        .collect()
-}
-
-pub(crate) fn simult(
-    a: Vec<Vec<Number>>,
-    b: Vec<Vec<Number>>,
-    tol: Option<Number>,
+pub(crate) fn binary(
+    op: &'static str,
+    left: Value,
+    right: Value,
+    settings: CasSettings,
 ) -> Result<Value, Failure> {
-    let n = a.len();
-    let rhs = width(&b);
-    if n == 0 || n > 24 || width(&a) != n || b.len() != n || rhs == 0 || rhs > 24 {
-        return Err(
-            "simult erwartet eine quadratische Matrix und passende rechte Seiten (bis 24 Zeilen)"
-                .into(),
-        );
-    }
-    let tolerance = tol.unwrap_or_else(Number::zero);
-    if tolerance.is_negative() {
-        return Err("Die Toleranz muss positiv sein".into());
-    }
-    let mut system: Vec<Vec<Number>> = a
-        .into_iter()
-        .zip(b)
-        .map(|(mut left, right)| {
-            left.extend(right);
-            left
-        })
-        .collect();
+    use Value::*;
 
-    for column in 0..n {
-        let pivot_row = (column..n)
-            .max_by(|&a, &b| system[a][column].abs().cmp(&system[b][column].abs()))
-            .filter(|&row| system[row][column].abs() > tolerance)
-            .ok_or("Singuläre Matrix")?;
-        system.swap(column, pivot_row);
-        let divisor = system[column][column].clone();
-        for cell in &mut system[column][column..] {
-            *cell = checked(&*cell / &divisor)?;
-        }
-        let pivot = system[column].clone();
-        for (index, row) in system.iter_mut().enumerate() {
-            if index != column && !row[column].is_zero() {
-                let factor = row[column].clone();
-                for (cell, coefficient) in row[column..].iter_mut().zip(&pivot[column..]) {
-                    *cell = checked(&*cell - &factor * coefficient)?;
-                }
+    // Handle `|` (with / substitution / constraint)
+    if op == "|" {
+        let cond = right
+            .to_sym()
+            .ok_or_else(|| "Rechts von | wird eine Gleichung oder Bedingung erwartet".to_owned())?;
+        return match left {
+            List(items) => items
+                .into_iter()
+                .map(|item| binary("|", item, right.clone(), settings))
+                .collect::<Result<Vec<_>, _>>()
+                .map(List),
+            Matrix(rows) => rows
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(|cell| binary("|", cell, right.clone(), settings))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Matrix),
+            other => {
+                let sym = other
+                    .to_sym()
+                    .ok_or_else(|| "Links von | wird ein Ausdruck erwartet".to_owned())?;
+                apply_with(sym, cond, settings).map(Value::from_sym)
             }
+        };
+    }
+
+    // String concatenation
+    if op == "&" {
+        if let (Text(a), Text(b)) = (&left, &right) {
+            if a.len() + b.len() > 65_536 {
+                return Err("Zeichenkette ist zu lang".into());
+            }
+            return Ok(Text(format!("{a}{b}")));
         }
     }
-    Ok(Value::Matrix(
-        system
-            .into_iter()
-            .map(|row| row.into_iter().skip(n).collect())
-            .collect(),
-    ))
-}
 
-pub(crate) fn square_root(n: Number) -> Result<Number, Failure> {
-    if n.is_negative() {
-        return Err("Wurzel aus einer negativen Zahl".into());
+    // Comparisons and logic
+    if let Some(rel) = match op {
+        "=" => Some(RelOp::Eq),
+        "!=" => Some(RelOp::Neq),
+        "<" => Some(RelOp::Lt),
+        "<=" => Some(RelOp::Le),
+        ">" => Some(RelOp::Gt),
+        ">=" => Some(RelOp::Ge),
+        _ => None,
+    } {
+        if let (Some(ls), Some(rs)) = (left.to_sym(), right.to_sym()) {
+            // Check exact equality of pure booleans/constants or constant comparisons
+            if let Some(b) = eval_const_cmp(rel, &ls, &rs, settings) {
+                return Ok(Boolean(b));
+            }
+            if matches!(left, Number(_) | Float(_) | Boolean(_))
+                && matches!(right, Number(_) | Float(_) | Boolean(_))
+            {
+                return Ok(Boolean(match rel {
+                    RelOp::Eq => left == right,
+                    RelOp::Neq => left != right,
+                    _ => false,
+                }));
+            }
+            return Ok(Value::from_sym(SymExpr::Rel(
+                rel,
+                Box::new(ls),
+                Box::new(rs),
+            )));
+        }
+        return match rel {
+            RelOp::Eq => Ok(Boolean(left == right)),
+            RelOp::Neq => Ok(Boolean(left != right)),
+            _ => Err(format!("Unpassende Werte für '{op}'")),
+        };
     }
-    let numerator = n.numer().sqrt();
-    let denominator = n.denom().sqrt();
-    if &numerator * &numerator == *n.numer() && &denominator * &denominator == *n.denom() {
-        return Ok(Number::new(numerator, denominator));
+
+    if let Some(lop) = match op {
+        "and" => Some(LogicOp::And),
+        "or" => Some(LogicOp::Or),
+        "xor" => Some(LogicOp::Xor),
+        _ => None,
+    } {
+        if let (Ok(lb), Ok(rb)) = (truth(left.clone()), truth(right.clone())) {
+            return Ok(Boolean(match lop {
+                LogicOp::And => lb && rb,
+                LogicOp::Or => lb || rb,
+                LogicOp::Xor => lb ^ rb,
+                LogicOp::Not => unreachable!(),
+            }));
+        }
+        if let (Some(ls), Some(rs)) = (left.to_sym(), right.to_sym()) {
+            return simplify(SymExpr::Logic(lop, vec![ls, rs]), settings).map(Value::from_sym);
+        }
+        return Err(format!("Wahrheitswert erwartet für '{op}'"));
     }
-    approx(real(&n)?.sqrt())
+
+    // Lists
+    match (&left, &right) {
+        (List(a), List(b)) => {
+            if a.len() != b.len() {
+                return Err("Unvereinbare Dimensionen".into());
+            }
+            let base_op = op.strip_prefix('.').unwrap_or(op);
+            return a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| binary(base_op, x.clone(), y.clone(), settings))
+                .collect::<Result<Vec<_>, _>>()
+                .map(List);
+        }
+        (List(items), other) if !matches!(other, List(_) | Matrix(_)) => {
+            let base_op = op.strip_prefix('.').unwrap_or(op);
+            return items
+                .iter()
+                .map(|x| binary(base_op, x.clone(), other.clone(), settings))
+                .collect::<Result<Vec<_>, _>>()
+                .map(List);
+        }
+        (other, List(items)) if !matches!(other, List(_) | Matrix(_)) => {
+            let base_op = op.strip_prefix('.').unwrap_or(op);
+            return items
+                .iter()
+                .map(|y| binary(base_op, other.clone(), y.clone(), settings))
+                .collect::<Result<Vec<_>, _>>()
+                .map(List);
+        }
+        _ => {}
+    }
+
+    // Matrices
+    match (&left, &right) {
+        (Matrix(_), Matrix(_)) => {
+            let ma = left.to_sym_matrix().ok_or("Ungültige Matrix")?;
+            let mb = right.to_sym_matrix().ok_or("Ungültige Matrix")?;
+            let res = match op {
+                "+" => mat_add(&ma, &mb, settings)?,
+                "-" => mat_sub(&ma, &mb, settings)?,
+                "*" => mat_mul(&ma, &mb, settings)?,
+                ".+" | ".-" | ".*" | "./" | ".^" => mat_elem(op, &ma, &mb, settings)?,
+                _ => return Err(format!("Unpassende Matrixoperation '{op}'")),
+            };
+            return Ok(Value::from_sym_matrix(res));
+        }
+        (Matrix(_), scalar_val) => {
+            let ma = left.to_sym_matrix().ok_or("Ungültige Matrix")?;
+            let s = scalar_val
+                .to_sym()
+                .ok_or_else(|| format!("Unpassende Werte für '{op}'"))?;
+            let res = match op {
+                "*" | ".*" => mat_scale(&ma, &s, false, settings)?,
+                "/" | "./" => mat_scale(&ma, &s, true, settings)?,
+                "+" => mat_add_scalar(&ma, &s, false, settings)?,
+                "-" => mat_add_scalar(&ma, &s, true, settings)?,
+                ".+" | ".-" => {
+                    let sign_s = if op == ".-" { s.neg_expr() } else { s };
+                    ma.into_iter()
+                        .map(|row| {
+                            row.into_iter()
+                                .map(|c| simplify(SymExpr::add(c, sign_s.clone()), settings))
+                                .collect::<Result<Vec<_>, _>>()
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+                "^" => {
+                    if let Expr(SymExpr::Var(v)) = scalar_val
+                        && v.eq_ignore_ascii_case("t")
+                    {
+                        transpose(&ma)
+                    } else {
+                        let exp = scalar(scalar_val.clone())?
+                            .is_integer()
+                            .then(|| scalar(scalar_val.clone()).ok().and_then(|r| r.to_integer().to_i32()))
+                            .flatten()
+                            .ok_or_else(|| "Matrixexponent muss eine ganze Zahl sein".to_owned())?;
+                        mat_pow(&ma, exp, settings)?
+                    }
+                }
+                ".^" => ma
+                    .into_iter()
+                    .map(|row| {
+                        row.into_iter()
+                            .map(|c| simplify(SymExpr::pow(c, s.clone()), settings))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                _ => return Err(format!("Unpassende Matrixoperation '{op}'")),
+            };
+            return Ok(Value::from_sym_matrix(res));
+        }
+        (scalar_val, Matrix(_)) => {
+            let mb = right.to_sym_matrix().ok_or("Ungültige Matrix")?;
+            let s = scalar_val
+                .to_sym()
+                .ok_or_else(|| format!("Unpassende Werte für '{op}'"))?;
+            let res = match op {
+                "*" | ".*" => mat_scale(&mb, &s, false, settings)?,
+                "+" => mat_add_scalar(&mb, &s, false, settings)?,
+                "-" => {
+                    // s - M = -(M - s*I)
+                    let neg_m = mat_scale(&mb, &SymExpr::int(-1), false, settings)?;
+                    mat_add_scalar(&neg_m, &s, false, settings)?
+                }
+                ".+" => mb
+                    .into_iter()
+                    .map(|row| {
+                        row.into_iter()
+                            .map(|c| simplify(SymExpr::add(s.clone(), c), settings))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                ".-" => mb
+                    .into_iter()
+                    .map(|row| {
+                        row.into_iter()
+                            .map(|c| simplify(SymExpr::sub(s.clone(), c), settings))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                _ => return Err(format!("Unpassende Matrixoperation '{op}'")),
+            };
+            return Ok(Value::from_sym_matrix(res));
+        }
+        _ => {}
+    }
+
+    // Scalar numeric / symbolic expressions
+    if let (Some(ls), Some(rs)) = (left.to_sym(), right.to_sym()) {
+        let base_op = op.strip_prefix('.').unwrap_or(op);
+        let combined = match base_op {
+            "+" => SymExpr::add(ls, rs),
+            "-" => SymExpr::sub(ls, rs),
+            "*" => SymExpr::mul(ls, rs),
+            "/" => {
+                if rs.is_zero() {
+                    return Err("Division durch null".into());
+                }
+                SymExpr::div(ls, rs)
+            }
+            "^" => SymExpr::pow(ls, rs),
+            _ => return Err(format!("'{op}' kann lokal nicht ausgeführt werden")),
+        };
+        let simplified = simplify(combined, settings)?;
+        if matches!(simplified, SymExpr::Const(MathConst::Undef)) && base_op == "/" {
+            return Err("Division durch null".into());
+        }
+        return Ok(Value::from_sym(simplified));
+    }
+
+    Err(format!("Unpassende Werte für '{op}'"))
 }
 
 pub(crate) fn factorial(n: Number) -> Result<Number, Failure> {
@@ -330,14 +503,8 @@ pub(crate) fn index(value: Value, indices: Vec<Value>) -> Result<Value, Failure>
         .collect::<Result<_, Failure>>()?;
     let value = match (value, indices.as_slice()) {
         (Value::List(items), [i]) => items.get(*i).cloned(),
-        (Value::Matrix(rows), [i]) => rows
-            .get(*i)
-            .map(|row| Value::List(row.iter().cloned().map(Value::Number).collect())),
-        (Value::Matrix(rows), [i, j]) => rows
-            .get(*i)
-            .and_then(|row| row.get(*j))
-            .cloned()
-            .map(Value::Number),
+        (Value::Matrix(rows), [i]) => rows.get(*i).map(|row| Value::List(row.clone())),
+        (Value::Matrix(rows), [i, j]) => rows.get(*i).and_then(|row| row.get(*j)).cloned(),
         _ => None,
     };
     value.ok_or_else(|| "Index außerhalb der Liste oder Matrix".into())

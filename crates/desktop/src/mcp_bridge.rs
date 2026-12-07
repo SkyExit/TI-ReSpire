@@ -12,15 +12,16 @@ use iced::Task;
 use iced::Subscription;
 use iced::futures::SinkExt;
 use sha2::{Digest, Sha256};
-use ti_basic::{Access, Kind, Limits, Routine, compile, name_key, run_with_inputs};
+use ti_basic::{Access, Kind, Limits, Routine, RunOutcome, Session, compile, name_key, run_in_session};
 use ti_library::bridge::{
-    BridgeEnvelope, BridgeRequest, BridgeResponse, RoutineSpec, constant_time_eq, execution_json,
-    read_bounded_line, validate_mcp_routine,
+    BridgeEnvelope, BridgeRequest, BridgeResponse, RoutineSpec, constant_time_eq,
+    execution_json_with_settings, read_bounded_line, validate_mcp_routine,
 };
 use ti_library::{AppData, BridgeInfo, Draft, DraftOrigin, Expected, fingerprint};
 use ti_tns::Document;
 
 use crate::app::{AiActivity, App, Message, Page};
+use crate::calculator::CalcValue;
 use crate::editor::{Editor, stem};
 use crate::files::{Opened, open_local, save_document};
 
@@ -428,40 +429,119 @@ impl App {
             }
             BridgeRequest::RunExpression {
                 document,
+                problem,
                 expression,
                 inputs,
+                angle_mode,
+                calc_mode,
+                complex_format,
+                use_session,
             } => {
-                let (routines, lib_name) = if document.is_some() || self.active_editor.is_some() {
+                let doc_idx = if document.is_some() || self.active_editor.is_some() {
                     let idx = self.resolve_editor_index(document.as_deref())?;
-                    let editor = &self.editors[idx];
-                    let compiled = editor
-                        .document
-                        .problems
-                        .get(editor.problem)
-                        .or_else(|| editor.document.problems.first())
-                        .map(|p| {
-                            p.definitions
-                                .iter()
-                                .map(|d| compile(&d.routine))
-                                .collect::<Result<Vec<_>, _>>()
-                        })
-                        .transpose()
-                        .map_err(|e| e.to_string())?
-                        .unwrap_or_default();
-                    (compiled, Some(editor.name.clone()))
+                    if let Some(p) = problem
+                        && (p == 0 || p > self.editors[idx].document.problems.len())
+                    {
+                        return Err(format!("Problem {p} existiert nicht"));
+                    }
+                    Some(idx)
                 } else {
-                    (Vec::new(), None)
+                    None
                 };
-                let exec = run_with_inputs(
+                let libs = self.build_library_set(doc_idx, problem.map(|p| p.saturating_sub(1)));
+                let persist = use_session.unwrap_or(false);
+                let mut run_session = if persist {
+                    self.calculator.session.clone()
+                } else {
+                    Session::with_settings(self.calculator.session.settings)
+                };
+                if let Some(am) = angle_mode {
+                    run_session.settings.angle_mode = am;
+                }
+                if let Some(cm) = calc_mode {
+                    run_session.settings.calc_mode = cm;
+                }
+                if let Some(cf) = complex_format {
+                    run_session.settings.complex_format = cf;
+                }
+                let effective_settings = run_session.settings;
+                let exec = match run_in_session(
                     &expression,
-                    &routines,
-                    lib_name.as_deref(),
+                    &libs,
+                    &mut run_session,
                     &inputs,
                     &AtomicBool::new(false),
                     Limits::default(),
                 )
-                .map_err(|e| e.to_string())?;
-                Ok((execution_json(&expression, exec), Task::none()))
+                .map_err(|e| e.to_string())?
+                {
+                    RunOutcome::Completed(exec) => exec,
+                    RunOutcome::NeedsInput { prompt, .. } => {
+                        return Err(format!(
+                            "Fehlende Eingabe für Request \"{}\" (Zeile {})",
+                            prompt.prompt, prompt.line
+                        ));
+                    }
+                };
+                if persist {
+                    let mut rows: Vec<_> = exec
+                        .display
+                        .iter()
+                        .map(|values| {
+                            CalcValue::new(
+                                values
+                                    .iter()
+                                    .map(ToString::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join("  "),
+                            )
+                        })
+                        .collect();
+                    let answer = exec.result.as_ref().map(ToString::to_string);
+                    if let Some(value) = answer.clone() {
+                        rows.push(CalcValue::new(value));
+                    }
+                    if rows.is_empty() {
+                        rows.push(CalcValue::new("Fertig".into()));
+                    }
+                    self.calculator.session = run_session;
+                    self.calculator.error = None;
+                    self.calculator.push_entry(expression.clone(), rows, answer);
+                }
+                Ok((
+                    execution_json_with_settings(&expression, exec, Some(effective_settings)),
+                    Task::none(),
+                ))
+            }
+            BridgeRequest::ListCallablePrograms => {
+                let callable = self.list_callable_programs();
+                Ok((serde_json::json!({ "programs": callable }), Task::none()))
+            }
+            BridgeRequest::ResetCalculator {
+                angle_mode,
+                calc_mode,
+                complex_format,
+            } => {
+                self.calculator.session.reset();
+                if let Some(am) = angle_mode {
+                    self.calculator.session.settings.angle_mode = am;
+                }
+                if let Some(cm) = calc_mode {
+                    self.calculator.session.settings.calc_mode = cm;
+                }
+                if let Some(cf) = complex_format {
+                    self.calculator.session.settings.complex_format = cf;
+                }
+                self.calculator.answer = None;
+                self.calculator.error = None;
+                self.calculator.pending_request = None;
+                Ok((
+                    serde_json::json!({
+                        "reset": true,
+                        "settings": self.calculator.session.settings,
+                    }),
+                    Task::none(),
+                ))
             }
             BridgeRequest::SaveDocument { document, path } => {
                 let idx = self.resolve_editor_index(document.as_deref())?;
@@ -1130,8 +1210,13 @@ mod tests {
 
         let (run_ok, _) = app.handle_live_request(BridgeRequest::RunExpression {
             document: Some("kegel".into()),
+            problem: None,
             expression: "volumen()".into(),
             inputs: vec!["2".into(), "3/2".into(), "4".into()],
+            angle_mode: None,
+            calc_mode: None,
+            complex_format: None,
+            use_session: None,
         });
         assert!(run_ok.ok, "{:?}", run_ok.error);
         assert_eq!(
@@ -1157,8 +1242,13 @@ mod tests {
         // Missing input fails with prompt and line number
         let (run_missing, _) = app.handle_live_request(BridgeRequest::RunExpression {
             document: Some("kegel".into()),
+            problem: None,
             expression: "volumen()".into(),
             inputs: vec!["2".into()],
+            angle_mode: None,
+            calc_mode: None,
+            complex_format: None,
+            use_session: None,
         });
         assert!(!run_missing.ok);
         let msg = run_missing.error.unwrap();
@@ -1180,8 +1270,13 @@ mod tests {
 
         let (plain_run, _) = app.handle_live_request(BridgeRequest::RunExpression {
             document: Some("kegel".into()),
+            problem: None,
             expression: "doppelt(6)".into(),
             inputs: vec![],
+            angle_mode: None,
+            calc_mode: None,
+            complex_format: None,
+            use_session: None,
         });
         assert!(plain_run.ok);
         assert_eq!(plain_run.data["result"], "12");
@@ -1292,5 +1387,103 @@ mod tests {
         });
         assert!(syntax_ok.ok);
         assert_eq!(syntax_ok.data["valid"], true);
+    }
+
+    #[test]
+    fn live_cas_cross_library_draft_testing_and_session_sync() {
+        let lib = tempfile::tempdir().unwrap();
+        let mut app = App::test_app(lib.path());
+
+        // 1. Saved library document in library folder
+        let (created_saved, _) = app.handle_live_request(BridgeRequest::CreateDocument {
+            name: "geometrie".into(),
+            path: None,
+            subfolder: None,
+            save: Some(true),
+            definitions: vec![RoutineSpec {
+                name: "flaeche".into(),
+                params: vec!["rad1".into()],
+                kind: Kind::Function,
+                access: Access::Public,
+                body: "Return π*rad1^2".into(),
+            }],
+        });
+        assert!(created_saved.ok, "{:?}", created_saved.error);
+
+        // 2. Unsaved temporary draft (local access function should still be callable via draft\fn)
+        let (created_draft, _) = app.handle_live_request(BridgeRequest::CreateDocument {
+            name: "skizze".into(),
+            path: None,
+            subfolder: None,
+            save: Some(false),
+            definitions: vec![RoutineSpec {
+                name: "zylinder".into(),
+                params: vec!["rad1".into(), "hoehe1".into()],
+                kind: Kind::Function,
+                access: Access::Local,
+                body: "Return geometrie\\flaeche(rad1)*hoehe1".into(),
+            }],
+        });
+        assert!(created_draft.ok, "{:?}", created_draft.error);
+
+        // 3. List callable programs lists both saved library and temporary draft
+        let (listed, _) = app.handle_live_request(BridgeRequest::ListCallablePrograms);
+        assert!(listed.ok, "{:?}", listed.error);
+        let programs = listed.data["programs"].as_array().unwrap();
+        assert!(programs.iter().any(|p| p["document"] == "skizze.tns" && p["name"] == "zylinder"));
+        assert!(programs.iter().any(|p| p["document"] == "geometrie.tns" && p["name"] == "flaeche"));
+
+        // 4. Evaluate cross-library + CAS expression with use_session: true
+        let (run_res, _) = app.handle_live_request(BridgeRequest::RunExpression {
+            document: None,
+            problem: None,
+            expression: "skizze\\zylinder(2, 5) + solve(val1^2=9, val1) | val1=val1".into(),
+            inputs: vec![],
+            angle_mode: Some(ti_basic::AngleMode::Degree),
+            calc_mode: Some(ti_basic::CalcMode::Exact),
+            complex_format: None,
+            use_session: Some(true),
+        });
+        let _ = run_res;
+
+        let (run_cross, _) = app.handle_live_request(BridgeRequest::RunExpression {
+            document: None,
+            problem: None,
+            expression: "skizze\\zylinder(2, 5)".into(),
+            inputs: vec![],
+            angle_mode: Some(ti_basic::AngleMode::Degree),
+            calc_mode: Some(ti_basic::CalcMode::Exact),
+            complex_format: None,
+            use_session: Some(true),
+        });
+        assert!(run_cross.ok, "{:?}", run_cross.error);
+        assert_eq!(run_cross.data["result"], "20*π");
+        assert!(!app.calculator.results.is_empty());
+
+        let (cas_solve, _) = app.handle_live_request(BridgeRequest::RunExpression {
+            document: None,
+            problem: None,
+            expression: "solve(x^2 - 5*x + 6 = 0, x)".into(),
+            inputs: vec![],
+            angle_mode: None,
+            calc_mode: None,
+            complex_format: None,
+            use_session: Some(true),
+        });
+        assert!(cas_solve.ok, "{:?}", cas_solve.error);
+        assert_eq!(cas_solve.data["result"], "x=2 or x=3");
+
+        // 5. Reset calculator clears session and updates modes
+        let (reset_res, _) = app.handle_live_request(BridgeRequest::ResetCalculator {
+            angle_mode: Some(ti_basic::AngleMode::Radian),
+            calc_mode: Some(ti_basic::CalcMode::Auto),
+            complex_format: Some(ti_basic::ComplexFormat::Rectangular),
+        });
+        assert!(reset_res.ok);
+        assert!(app.calculator.answer.is_none());
+        assert_eq!(
+            app.calculator.session.settings.complex_format,
+            ti_basic::ComplexFormat::Rectangular
+        );
     }
 }

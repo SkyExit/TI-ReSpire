@@ -3,13 +3,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use iced::Task;
 use iced::widget::text_editor::{self, Edit, Motion};
-use ti_basic::{Diagnostic, Limits, compile, run};
+use ti_basic::{CalcMode, Diagnostic, Limits, RunOutcome, Session, run_in_session};
 
 use crate::app::{App, Message};
 use crate::files::FileAction;
 use crate::math;
 
 pub const INPUT_ID: &str = "calculator-input";
+pub const PROMPT_INPUT_ID: &str = "calculator-prompt-input";
 
 #[derive(Debug, Clone)]
 pub struct CalcValue {
@@ -28,6 +29,28 @@ impl CalcValue {
 pub struct CalcEntry {
     pub input: String,
     pub values: Vec<CalcValue>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingRequest {
+    pub expression: String,
+    pub prompt: String,
+    pub variable: String,
+    pub is_string: bool,
+    pub collected_inputs: Vec<String>,
+    pub answer_input: String,
+    pub approx_override: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CalcOutput {
+    pub generation: u64,
+    pub input: String,
+    pub rows: Vec<CalcValue>,
+    pub answer: Option<String>,
+    pub error: Option<Diagnostic>,
+    pub session: Option<Session>,
+    pub need_input: Option<PendingRequest>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,8 +78,17 @@ pub enum Action {
     Delete,
     Escape,
     Run,
+    RunApprox,
     Stop,
     Reuse(String),
+    CycleAngleMode,
+    CycleCalcMode,
+    CycleComplexFormat,
+    ResetSession,
+    ClearHistory,
+    PromptChanged(String),
+    PromptSubmit,
+    PromptCancel,
 }
 
 #[derive(Default)]
@@ -70,6 +102,8 @@ pub struct Calculator {
     pub ctrl: bool,
     pub shift: bool,
     pub palette: Option<Palette>,
+    pub session: Session,
+    pub pending_request: Option<PendingRequest>,
     preview_source: String,
     preview_parts: Vec<math::Part>,
     history: Option<(usize, String)>,
@@ -111,6 +145,16 @@ impl Calculator {
                 },
                 selection: Some(text_editor::Position { line: 0, column }),
             });
+        }
+    }
+
+    pub fn push_entry(&mut self, input: String, rows: Vec<CalcValue>, answer: Option<String>) {
+        if let Some(answer) = answer {
+            self.answer = Some(answer);
+        }
+        if !rows.is_empty() {
+            self.results.insert(0, CalcEntry { input, values: rows });
+            self.results.truncate(24);
         }
     }
 
@@ -170,7 +214,13 @@ impl App {
         match action {
             Action::Input(action) => {
                 let action = match action {
-                    text_editor::Action::Edit(Edit::Enter) => return self.calculate(Action::Run),
+                    text_editor::Action::Edit(Edit::Enter) => {
+                        return if calc.ctrl {
+                            self.calculate(Action::RunApprox)
+                        } else {
+                            self.calculate(Action::Run)
+                        };
+                    }
                     text_editor::Action::Edit(Edit::Paste(value))
                         if value.contains(['\r', '\n']) =>
                     {
@@ -237,55 +287,112 @@ impl App {
                 calc.palette = None;
                 calc.ctrl = false;
                 calc.shift = false;
+                calc.pending_request = None;
             }
             Action::Escape | Action::Stop => {
                 if let Some(cancel) = &calc.cancel {
                     cancel.store(true, Ordering::Relaxed);
                 }
+                calc.pending_request = None;
                 return Task::none();
             }
-            Action::Run => return self.run_calculator(),
+            Action::CycleAngleMode => {
+                calc.session.settings.angle_mode = calc.session.settings.angle_mode.cycle();
+                return Task::none();
+            }
+            Action::CycleCalcMode => {
+                calc.session.settings.calc_mode = calc.session.settings.calc_mode.cycle();
+                return Task::none();
+            }
+            Action::CycleComplexFormat => {
+                calc.session.settings.complex_format = calc.session.settings.complex_format.cycle();
+                return Task::none();
+            }
+            Action::ResetSession => {
+                calc.session.reset();
+                calc.answer = None;
+                calc.error = None;
+                calc.pending_request = None;
+                return Task::none();
+            }
+            Action::ClearHistory => {
+                calc.results.clear();
+                calc.history = None;
+                return Task::none();
+            }
+            Action::PromptChanged(val) => {
+                if let Some(req) = &mut calc.pending_request {
+                    req.answer_input = val;
+                }
+                return Task::none();
+            }
+            Action::PromptCancel => {
+                calc.pending_request = None;
+            }
+            Action::PromptSubmit => {
+                let Some(mut req) = calc.pending_request.take() else {
+                    return Task::none();
+                };
+                let answer = std::mem::take(&mut req.answer_input);
+                req.collected_inputs.push(answer);
+                return self.run_calculator_with(
+                    req.expression,
+                    req.approx_override,
+                    req.collected_inputs,
+                );
+            }
+            Action::Run => {
+                let approx = calc.ctrl;
+                let input = calc.expression();
+                return self.run_calculator_with(input, approx, Vec::new());
+            }
+            Action::RunApprox => {
+                let input = calc.expression();
+                return self.run_calculator_with(input, true, Vec::new());
+            }
         }
         iced::widget::operation::focus(INPUT_ID)
     }
 
-    fn run_calculator(&mut self) -> Task<Message> {
-        let input = self.calculator.expression();
+    fn run_calculator_with(
+        &mut self,
+        input: String,
+        approx_override: bool,
+        collected_inputs: Vec<String>,
+    ) -> Task<Message> {
         if self.calculator.cancel.is_some() || input.trim().is_empty() {
             return Task::none();
         }
-        let problem = self
-            .editor()
-            .and_then(|editor| editor.document.problems.get(editor.problem));
-        let routines: Vec<_> = problem
-            .into_iter()
-            .flat_map(|problem| &problem.definitions)
-            .map(|definition| definition.routine.clone())
-            .collect();
-        let library = self.editor().map(|editor| editor.name.clone());
+        let libraries = self.build_library_set(self.active_editor, None);
+        let mut session = self.calculator.session.clone();
+        let original_calc_mode = session.settings.calc_mode;
+        if approx_override {
+            session.settings.calc_mode = CalcMode::Approx;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         let calc = &mut self.calculator;
         calc.cancel = Some(Arc::clone(&cancel));
         calc.generation += 1;
         calc.error = None;
+        calc.pending_request = None;
         calc.history = None;
         calc.ctrl = false;
         calc.shift = false;
         let generation = calc.generation;
         Task::perform(
             blocking::unblock(move || {
-                let compiled = routines
-                    .iter()
-                    .filter_map(|routine| compile(routine).ok())
-                    .collect::<Vec<_>>();
-                match run(
+                match run_in_session(
                     &input,
-                    &compiled,
-                    library.as_deref(),
+                    &libraries,
+                    &mut session,
+                    &collected_inputs,
                     &cancel,
                     Limits::default(),
                 ) {
-                    Ok(output) => {
+                    Ok(RunOutcome::Completed(output)) => {
+                        if approx_override {
+                            session.settings.calc_mode = original_calc_mode;
+                        }
                         let mut rows: Vec<_> = output
                             .display
                             .iter()
@@ -304,13 +411,44 @@ impl App {
                             rows.push(CalcValue::new(value));
                         }
                         if rows.is_empty() {
-                            rows.push(CalcValue::new("Ausgeführt".into()));
+                            rows.push(CalcValue::new("Fertig".into()));
                         }
-                        Message::Output(generation, input, rows, answer, None)
+                        Message::Output(CalcOutput {
+                            generation,
+                            input,
+                            rows,
+                            answer,
+                            error: None,
+                            session: Some(session),
+                            need_input: None,
+                        })
                     }
-                    Err(error) => {
-                        Message::Output(generation, input, Vec::new(), None, Some(error))
-                    }
+                    Ok(RunOutcome::NeedsInput { prompt, .. }) => Message::Output(CalcOutput {
+                        generation,
+                        input: input.clone(),
+                        rows: Vec::new(),
+                        answer: None,
+                        error: None,
+                        session: None,
+                        need_input: Some(PendingRequest {
+                            expression: input,
+                            prompt: prompt.prompt,
+                            variable: prompt.variable,
+                            is_string: prompt.is_string,
+                            collected_inputs,
+                            answer_input: String::new(),
+                            approx_override,
+                        }),
+                    }),
+                    Err(error) => Message::Output(CalcOutput {
+                        generation,
+                        input,
+                        rows: Vec::new(),
+                        answer: None,
+                        error: Some(error),
+                        session: None,
+                        need_input: None,
+                    }),
                 }
             }),
             |message| message,
