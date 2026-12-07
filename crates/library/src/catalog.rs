@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
-use ti_basic::{Access, CompiledRoutine, Kind, LibrarySet, compile, name_key};
-use ti_tns::Document;
+use ti_basic::{
+    Access, CompiledRoutine, Kind, LibrarySet, Routine, Value, compile, evaluate, name_key,
+};
+use ti_tns::{Document, Problem, StoredSymbolKind};
 
 use crate::{is_tns, read};
 
@@ -19,7 +21,8 @@ pub struct CachedLibrary {
     pub modified: Option<SystemTime>,
     pub size: u64,
     pub routines: Vec<CompiledRoutine>,
-    pub raw_routines: Vec<(usize, ti_basic::Routine)>,
+    pub vars: HashMap<String, (Access, Value)>,
+    pub raw_routines: Vec<(usize, Routine)>,
 }
 
 pub struct OpenDocumentOverlay<'a> {
@@ -123,35 +126,42 @@ impl LibraryCatalog {
         overlays: &[OpenDocumentOverlay<'_>],
     ) -> LibrarySet {
         let mut libraries: HashMap<String, Vec<CompiledRoutine>> = HashMap::new();
+        let mut library_vars: HashMap<String, HashMap<String, (Access, Value)>> = HashMap::new();
         let mut draft_libraries: HashSet<String> = HashSet::new();
 
         if let Some(root) = root {
             for entry in self.scan_root(root) {
-                libraries.insert(name_key(&entry.name), entry.routines.clone());
+                let key = name_key(&entry.name);
+                libraries.insert(key.clone(), entry.routines.clone());
+                library_vars.insert(key, entry.vars.clone());
             }
         }
 
         let mut active_routines = Vec::new();
+        let mut active_vars = HashMap::new();
         for overlay in overlays {
             let lib_key = name_key(overlay.name);
-            let prob1_compiled = overlay
+            let (prob1_compiled, prob1_vars) = overlay
                 .document
                 .problems
                 .first()
-                .map(|p| compile_problem(&p.definitions))
+                .map(compile_problem_with_symbols)
                 .unwrap_or_default();
             libraries.insert(lib_key.clone(), prob1_compiled.clone());
+            library_vars.insert(lib_key.clone(), prob1_vars.clone());
             if overlay.is_draft {
                 draft_libraries.insert(lib_key.clone());
             }
             if active_library.is_some_and(|act| name_key(act) == lib_key) {
-                active_routines = overlay
+                let (routines, vars) = overlay
                     .document
                     .problems
                     .get(active_problem)
                     .or_else(|| overlay.document.problems.first())
-                    .map(|p| compile_problem(&p.definitions))
-                    .unwrap_or(prob1_compiled);
+                    .map(compile_problem_with_symbols)
+                    .unwrap_or((prob1_compiled, prob1_vars));
+                active_routines = routines;
+                active_vars = vars.into_iter().map(|(k, (_, v))| (k, v)).collect();
             }
         }
 
@@ -160,9 +170,18 @@ impl LibraryCatalog {
             && let Some(found) = libraries.get(&name_key(act))
         {
             active_routines = found.clone();
+            if active_vars.is_empty()
+                && let Some(found_vars) = library_vars.get(&name_key(act))
+            {
+                active_vars = found_vars
+                    .iter()
+                    .map(|(k, (_, v))| (k.clone(), v.clone()))
+                    .collect();
+            }
         }
 
         LibrarySet::with_libraries(active_library, active_routines, libraries, draft_libraries)
+            .with_vars(active_vars, library_vars)
     }
 
     pub fn list_callable(
@@ -199,7 +218,7 @@ impl LibraryCatalog {
                     if !overlay.is_draft && p_idx > 0 && !is_active {
                         continue;
                     }
-                    if !overlay.is_draft && !is_active && r.access == Access::Local {
+                    if !overlay.is_draft && !is_active && r.access != Access::Public {
                         continue;
                     }
                     out.push(CallableProgramInfo {
@@ -236,7 +255,7 @@ impl LibraryCatalog {
                 if *p_num > 1 && !is_active {
                     continue;
                 }
-                if !is_active && r.access == Access::Local {
+                if !is_active && r.access != Access::Public {
                     continue;
                 }
                 out.push(CallableProgramInfo {
@@ -289,10 +308,39 @@ fn access_str(access: Access) -> &'static str {
     }
 }
 
-fn compile_problem(defs: &[ti_tns::Definition]) -> Vec<CompiledRoutine> {
-    defs.iter()
+fn compile_problem_with_symbols(
+    problem: &Problem,
+) -> (Vec<CompiledRoutine>, HashMap<String, (Access, Value)>) {
+    let mut routines: Vec<CompiledRoutine> = problem
+        .definitions
+        .iter()
         .filter_map(|d| compile(&d.routine).ok())
-        .collect()
+        .collect();
+    let mut vars = HashMap::new();
+    for sym in &problem.symbols {
+        match &sym.kind {
+            StoredSymbolKind::ExpressionFunction(params) => {
+                let routine = Routine {
+                    name: sym.name.clone(),
+                    params: params.clone(),
+                    kind: Kind::Function,
+                    access: sym.access,
+                    body: format!("Return {}", sym.value),
+                };
+                if let Ok(compiled) = compile(&routine) {
+                    routines.push(compiled);
+                }
+            }
+            StoredSymbolKind::Value => {
+                if let Ok(val) = evaluate(&sym.value)
+                    && val != Value::Empty
+                {
+                    vars.insert(name_key(&sym.name), (sym.access, val));
+                }
+            }
+        }
+    }
+    (routines, vars)
 }
 
 fn load_and_compile(
@@ -303,15 +351,29 @@ fn load_and_compile(
     let name = path.file_stem()?.to_str()?.to_owned();
     let bytes = read(path).ok()?;
     let doc = Document::open(bytes).ok()?;
-    let routines = doc
+    let (routines, vars) = doc
         .problems
         .first()
-        .map(|p| compile_problem(&p.definitions))
+        .map(compile_problem_with_symbols)
         .unwrap_or_default();
     let mut raw_routines = Vec::new();
     for (idx, prob) in doc.problems.iter().enumerate() {
         for def in &prob.definitions {
             raw_routines.push((idx + 1, def.routine.clone()));
+        }
+        for sym in &prob.symbols {
+            if let StoredSymbolKind::ExpressionFunction(params) = &sym.kind {
+                raw_routines.push((
+                    idx + 1,
+                    Routine {
+                        name: sym.name.clone(),
+                        params: params.clone(),
+                        kind: Kind::Function,
+                        access: sym.access,
+                        body: format!("Return {}", sym.value),
+                    },
+                ));
+            }
         }
     }
     Some(CachedLibrary {
@@ -320,6 +382,7 @@ fn load_and_compile(
         modified,
         size,
         routines,
+        vars,
         raw_routines,
     })
 }

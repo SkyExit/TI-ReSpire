@@ -9,6 +9,40 @@ use super::linalg::rref;
 use super::poly::{UniPoly, expand, extract_quadratic_coeffs, factor_unipoly, to_fraction};
 use super::simplify::{eval_const_cmp, simplify, sort_sym_list};
 
+pub fn zeros_system(
+    exprs: &[SymExpr],
+    vars: &[String],
+    complex: bool,
+    settings: CasSettings,
+) -> Result<Vec<Vec<SymExpr>>, String> {
+    if vars.is_empty() {
+        return Err("zeros erwartet mindestens eine Variable".into());
+    }
+    if exprs.is_empty() || exprs.iter().all(SymExpr::is_zero) {
+        return Ok(vec![
+            (1..=vars.len())
+                .map(|i| SymExpr::Var(format!("c{i}")))
+                .collect(),
+        ]);
+    }
+    let eff = if complex {
+        CasSettings {
+            complex_format: ComplexFormat::Rectangular,
+            ..settings
+        }
+    } else {
+        settings
+    };
+    let eqs: Vec<SymExpr> = exprs
+        .iter()
+        .map(|e| SymExpr::Rel(RelOp::Eq, Box::new(e.clone()), Box::new(SymExpr::zero())))
+        .collect();
+    if let Ok(lin) = lin_solve(&eqs, vars, eff) {
+        return Ok(vec![lin]);
+    }
+    solve_nonlinear_system(&eqs, vars, complex, eff, 0)
+}
+
 pub fn zeros(
     expr: SymExpr,
     var: &str,
@@ -576,6 +610,50 @@ fn try_solve_isolated(
                 }
                 return Ok(Some(cands));
             }
+        }
+        if b.contains_var(var)
+            && !e.contains_var(var)
+            && let Some(ef) = e.eval_real(settings)
+            && ef.is_finite()
+            && ef.abs() > 1e-13
+        {
+            if let Some(rv) = rhs.eval_real(settings)
+                && rv < -1e-13
+                && !complex
+            {
+                let odd_num_odd_den = e.as_rat().is_some_and(|r| {
+                    r.numer().abs().bit(0) && r.denom().bit(0)
+                });
+                if !odd_num_odd_den {
+                    return Ok(Some(Vec::new()));
+                }
+            }
+            let inv_e = simplify(SymExpr::div(SymExpr::one(), (**e).clone()), settings)?;
+            let root_rhs = if rhs.is_negative_number()
+                && e.as_rat().is_some_and(|r| r.numer().abs().bit(0) && r.denom().bit(0))
+            {
+                simplify(SymExpr::Pow(Box::new(rhs.neg_expr()), Box::new(inv_e)), settings)?
+                    .neg_expr()
+            } else {
+                simplify(SymExpr::Pow(Box::new(rhs.clone()), Box::new(inv_e)), settings)?
+            };
+            let mut cands = solve_zero_expr(
+                &SymExpr::sub((**b).clone(), root_rhs.clone()),
+                var,
+                complex,
+                settings,
+                depth + 1,
+            )?;
+            if e.as_rat().is_some_and(|r| !r.numer().bit(0) && r.denom().bit(0)) {
+                cands.extend(solve_zero_expr(
+                    &SymExpr::add((**b).clone(), root_rhs),
+                    var,
+                    complex,
+                    settings,
+                    depth + 1,
+                )?);
+            }
+            return Ok(Some(verify_candidates(expr, var, cands, settings)));
         }
     }
 

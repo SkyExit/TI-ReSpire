@@ -99,7 +99,7 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Token>, Diagnostic> {
                     _ => unreachable!(),
                 }
             }
-            c if c.is_alphabetic() || c == '_' => {
+            c if c.is_alphabetic() || matches!(c, '_' | '\u{f042}') => {
                 while let Some(&(_, next)) = chars.peek() {
                     if next.is_alphanumeric() || matches!(next, '_' | '\\' | '.' | '\u{f005}') {
                         chars.next();
@@ -120,6 +120,7 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 let end = chars.peek().map_or(source.len(), |&(offset, _)| offset);
                 Name(source[start..end].to_owned())
             }
+            '?' => Name("?".into()),
             '\u{f03e}' | '\u{f03f}' | '\u{f02f}' | 'ℯ' | 'ⅈ' | '𝐢' | '∞' => {
                 Name(ch.to_string())
             }

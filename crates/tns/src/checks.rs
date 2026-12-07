@@ -182,3 +182,37 @@ fn divergent_or_dirty_program_editor_draft_remains_read_only() {
         .unwrap();
     assert!(Document::read(bytes_dirty).unwrap().problems[0].definitions[0].read_only);
 }
+
+#[test]
+fn reads_stored_variables_and_expression_functions_while_preserving_bytes() {
+    let prob = format!(
+        "{DECLARATION}<prob xmlns=\"urn:TI.Problem\" ver=\"1.0\" pbname=\"\"><sym>\
+        <e t=\"3\" f=\"196608\"><n>lib_strings_ge</n><v>[[\"row\",\"Matrix erwartet\"]]</v></e>\
+        <e t=\"6\" f=\"65536\"><n>dn_order</n><p>m</p><v>rowDim(m)</v></e>\
+        <e t=\"7\" f=\"65536\"><n>empty_prgm</n><p></p><v>Prgm&#13;:&#13;:EndPrgm</v></e>\
+        </sym></prob>"
+    );
+    let archive_bytes = Archive::empty()
+        .write(BTreeMap::from([
+            (
+                "Document.xml".into(),
+                format!("{DECLARATION}<doc ver=\"1.0\"><nps>1</nps></doc>").into_bytes(),
+            ),
+            ("Problem1.xml".into(), prob.into_bytes()),
+        ]))
+        .unwrap();
+    let doc = Document::read(archive_bytes.clone()).unwrap();
+    assert_eq!(doc.problems[0].definitions.len(), 1);
+    assert_eq!(doc.problems[0].definitions[0].routine.name, "empty_prgm");
+    assert_eq!(doc.problems[0].symbols.len(), 2);
+    assert_eq!(doc.problems[0].symbols[0].name, "lib_strings_ge");
+    assert_eq!(doc.problems[0].symbols[0].access, Access::Private);
+    assert_eq!(doc.problems[0].symbols[0].kind, StoredSymbolKind::Value);
+    assert_eq!(doc.problems[0].symbols[1].name, "dn_order");
+    assert_eq!(doc.problems[0].symbols[1].access, Access::Public);
+    assert_eq!(
+        doc.problems[0].symbols[1].kind,
+        StoredSymbolKind::ExpressionFunction(vec!["m".into()])
+    );
+    assert_eq!(doc.encode("test").unwrap(), archive_bytes);
+}

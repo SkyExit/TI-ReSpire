@@ -12,6 +12,7 @@ use ti_basic::{Access, Diagnostic, Routine, compile, name_key, valid_library_nam
 
 use crate::container::Archive;
 use crate::program::Stored;
+pub use crate::program::{StoredSymbol, StoredSymbolKind};
 use crate::xml::{DECLARATION, Edits, Node};
 
 pub const MAX_FILE: usize = 64 * 1024 * 1024;
@@ -70,6 +71,7 @@ pub struct Problem {
     pub number: usize,
     pub title: String,
     pub definitions: Vec<Definition>,
+    pub symbols: Vec<StoredSymbol>,
     pub read_only: Option<String>,
     pub foreign_pages: usize,
     source: Option<Arc<ProblemSource>>,
@@ -82,6 +84,7 @@ impl Problem {
             number,
             title: String::new(),
             definitions: Vec::new(),
+            symbols: Vec::new(),
             read_only: None,
             foreign_pages: 0,
             source: None,
@@ -104,6 +107,7 @@ impl Problem {
         let mut stored = Vec::new();
         let mut other_names = HashSet::new();
         let mut definitions = Vec::new();
+        let mut symbols_out = Vec::new();
         if let Some(symbols) = root.child("sym") {
             for symbol in &symbols.children {
                 if symbol.name == "e"
@@ -120,8 +124,15 @@ impl Problem {
                         slot: Some(stored.len()),
                     });
                     stored.push(value);
-                } else if let Ok(Some(name)) = symbol.text(&data, "n") {
-                    other_names.insert(name_key(&name));
+                } else {
+                    if symbol.name == "e"
+                        && let Ok(Some(sym_val)) = program::read_symbol(symbol, &data)
+                    {
+                        symbols_out.push(sym_val);
+                    }
+                    if let Ok(Some(name)) = symbol.text(&data, "n") {
+                        other_names.insert(name_key(&name));
+                    }
                 }
             }
         }
@@ -141,6 +152,7 @@ impl Problem {
             number,
             title,
             definitions,
+            symbols: symbols_out,
             read_only: None,
             foreign_pages,
             source: Some(Arc::new(ProblemSource {

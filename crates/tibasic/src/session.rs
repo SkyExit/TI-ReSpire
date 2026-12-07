@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::cas::CasSettings;
-use crate::{CompiledRoutine, Execution, Value, name_key};
+use crate::{Access, CompiledRoutine, Execution, Value, name_key};
 
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -73,6 +73,8 @@ pub struct LibrarySet {
     pub active_routines: Vec<CompiledRoutine>,
     pub libraries: HashMap<String, Vec<CompiledRoutine>>,
     pub draft_libraries: HashSet<String>,
+    pub active_vars: HashMap<String, Value>,
+    pub library_vars: HashMap<String, HashMap<String, (Access, Value)>>,
 }
 
 impl Default for LibrarySet {
@@ -88,6 +90,8 @@ impl LibrarySet {
             active_routines: Vec::new(),
             libraries: HashMap::new(),
             draft_libraries: HashSet::new(),
+            active_vars: HashMap::new(),
+            library_vars: HashMap::new(),
         }
     }
 
@@ -101,6 +105,8 @@ impl LibrarySet {
             active_routines: routines,
             libraries,
             draft_libraries: HashSet::new(),
+            active_vars: HashMap::new(),
+            library_vars: HashMap::new(),
         }
     }
 
@@ -115,7 +121,19 @@ impl LibrarySet {
             active_routines,
             libraries,
             draft_libraries,
+            active_vars: HashMap::new(),
+            library_vars: HashMap::new(),
         }
+    }
+
+    pub fn with_vars(
+        mut self,
+        active_vars: HashMap<String, Value>,
+        library_vars: HashMap<String, HashMap<String, (Access, Value)>>,
+    ) -> Self {
+        self.active_vars = active_vars;
+        self.library_vars = library_vars;
+        self
     }
 }
 

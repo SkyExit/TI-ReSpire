@@ -106,31 +106,45 @@ fn simplify_rec(expr: SymExpr, settings: CasSettings, depth: usize) -> Result<Sy
     if depth > MAX_DEPTH || expr.node_count() > MAX_NODES {
         return Err("Ausdruck überschreitet die maximale Vereinfachungstiefe".into());
     }
-    match expr {
-        SymExpr::Rat(r) => Ok(SymExpr::Rat(check_rat(r)?)),
+    let res = match expr {
+        SymExpr::Rat(r) => return Ok(SymExpr::Rat(check_rat(r)?)),
         SymExpr::Float(f) => {
-            if f.is_nan() {
-                Ok(SymExpr::Const(MathConst::Undef))
+            return Ok(if f.is_nan() {
+                SymExpr::Const(MathConst::Undef)
             } else if f.is_infinite() {
-                Ok(SymExpr::Const(if f.is_sign_negative() {
+                SymExpr::Const(if f.is_sign_negative() {
                     MathConst::NegInf
                 } else {
                     MathConst::PosInf
-                }))
+                })
             } else if f == 0.0 {
-                Ok(SymExpr::Float(0.0))
+                SymExpr::Float(0.0)
             } else {
-                Ok(SymExpr::Float(f))
-            }
+                SymExpr::Float(f)
+            });
         }
-        SymExpr::Const(_) | SymExpr::Var(_) => Ok(expr),
-        SymExpr::Add(items) => simplify_add(items, settings, depth),
-        SymExpr::Mul(items) => simplify_mul(items, settings, depth),
-        SymExpr::Pow(base, exp) => simplify_pow(*base, *exp, settings, depth),
-        SymExpr::Func(name, args) => simplify_func(&name, args, settings, depth),
-        SymExpr::Rel(op, l, r) => simplify_rel(op, *l, *r, settings, depth),
-        SymExpr::Logic(op, args) => simplify_logic(op, args, settings, depth),
+        SymExpr::Const(_) | SymExpr::Var(_) => return Ok(expr),
+        SymExpr::Add(items) => simplify_add(items, settings, depth)?,
+        SymExpr::Mul(items) => simplify_mul(items, settings, depth)?,
+        SymExpr::Pow(base, exp) => simplify_pow(*base, *exp, settings, depth)?,
+        SymExpr::Func(name, args) => simplify_func(&name, args, settings, depth)?,
+        SymExpr::Rel(op, l, r) => simplify_rel(op, *l, *r, settings, depth)?,
+        SymExpr::Logic(op, args) => simplify_logic(op, args, settings, depth)?,
+    };
+    if settings.calc_mode == CalcMode::Auto
+        && !matches!(
+            res,
+            SymExpr::Float(_)
+                | SymExpr::Const(_)
+                | SymExpr::Rel(_, _, _)
+                | SymExpr::Logic(_, _)
+        )
+        && res.free_vars().is_empty()
+        && res.has_float()
+    {
+        return approx_expr(res, settings);
     }
+    Ok(res)
 }
 
 fn flatten_add(items: Vec<SymExpr>, out: &mut Vec<SymExpr>) {
@@ -533,6 +547,22 @@ fn simplify_mul(
                 acc_terms = next;
             }
             return simplify_add(acc_terms, settings, depth + 1);
+        }
+    }
+
+    // Absorb leading -1 factor into an Add factor when present: -(-a - b)/c -> (a + b)/c
+    if out.first().is_some_and(|f| {
+        *f == SymExpr::int(-1) || matches!(f, SymExpr::Float(x) if (*x + 1.0).abs() < 1e-14)
+    }) && let Some(add_idx) = out.iter().position(|f| matches!(f, SymExpr::Add(_)))
+    {
+        if let SymExpr::Add(terms) = out.remove(add_idx) {
+            out.remove(0);
+            let negated = simplify_add(
+                terms.into_iter().map(SymExpr::neg_expr).collect(),
+                settings,
+                depth + 1,
+            )?;
+            out.push(negated);
         }
     }
 

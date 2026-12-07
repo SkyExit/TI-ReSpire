@@ -369,6 +369,17 @@ pub(crate) fn binary(
             };
             return Ok(Value::from_sym_matrix(res));
         }
+        (Matrix(rows), Expr(SymExpr::Var(v))) if op == "^" && v.eq_ignore_ascii_case("t") => {
+            let row_count = rows.len();
+            let col_count = rows.first().map_or(0, Vec::len);
+            let mut out = vec![Vec::with_capacity(row_count); col_count];
+            for row in rows {
+                for (c, cell) in row.iter().enumerate() {
+                    out[c].push(cell.clone());
+                }
+            }
+            return Ok(Matrix(out));
+        }
         (Matrix(_), scalar_val) => {
             let ma = left.to_sym_matrix().ok_or("Ungültige Matrix")?;
             let s = scalar_val
@@ -503,9 +514,76 @@ pub(crate) fn index(value: Value, indices: Vec<Value>) -> Result<Value, Failure>
         .collect::<Result<_, Failure>>()?;
     let value = match (value, indices.as_slice()) {
         (Value::List(items), [i]) => items.get(*i).cloned(),
-        (Value::Matrix(rows), [i]) => rows.get(*i).map(|row| Value::List(row.clone())),
+        (Value::Matrix(rows), [i]) => rows.get(*i).map(|row| Value::Matrix(vec![row.clone()])),
         (Value::Matrix(rows), [i, j]) => rows.get(*i).and_then(|row| row.get(*j)).cloned(),
         _ => None,
     };
     value.ok_or_else(|| "Index außerhalb der Liste oder Matrix".into())
+}
+
+pub(crate) fn apply_with_matrix(
+    left: Value,
+    var: &str,
+    mat: &Value,
+    settings: CasSettings,
+) -> Result<Value, Failure> {
+    match left {
+        Value::List(items) => items
+            .into_iter()
+            .map(|item| apply_with_matrix(item, var, mat, settings))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::List),
+        Value::Matrix(rows) => rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|cell| apply_with_matrix(cell, var, mat, settings))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Matrix),
+        other => {
+            let Some(sym) = other.to_sym() else {
+                return Err("Matrixsubstitution erwartet einen mathematischen Ausdruck".into());
+            };
+            eval_sym_with_matrix(&sym, var, mat, settings)
+        }
+    }
+}
+
+fn eval_sym_with_matrix(
+    sym: &SymExpr,
+    var: &str,
+    mat: &Value,
+    settings: CasSettings,
+) -> Result<Value, Failure> {
+    match sym {
+        SymExpr::Var(name) if name.eq_ignore_ascii_case(var) => Ok(mat.clone()),
+        SymExpr::Add(items) => {
+            let mut it = items.iter();
+            let first = it.next().ok_or_else(|| "Leere Summe".to_owned())?;
+            let mut acc = eval_sym_with_matrix(first, var, mat, settings)?;
+            for item in it {
+                let rhs = eval_sym_with_matrix(item, var, mat, settings)?;
+                acc = binary("+", acc, rhs, settings)?;
+            }
+            Ok(acc)
+        }
+        SymExpr::Mul(items) => {
+            let mut it = items.iter();
+            let first = it.next().ok_or_else(|| "Leeres Produkt".to_owned())?;
+            let mut acc = eval_sym_with_matrix(first, var, mat, settings)?;
+            for item in it {
+                let rhs = eval_sym_with_matrix(item, var, mat, settings)?;
+                acc = binary("*", acc, rhs, settings)?;
+            }
+            Ok(acc)
+        }
+        SymExpr::Pow(base, exp) => {
+            let b = eval_sym_with_matrix(base, var, mat, settings)?;
+            let e = eval_sym_with_matrix(exp, var, mat, settings)?;
+            binary("^", b, e, settings)
+        }
+        other => Ok(Value::from_sym(other.clone())),
+    }
 }

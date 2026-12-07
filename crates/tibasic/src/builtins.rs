@@ -4,16 +4,16 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 
 use crate::cas::expr::{AngleMode, CalcMode, CasSettings, ComplexFormat, LogicOp, MathConst, SymExpr};
 use crate::cas::linalg::{
-    augment_mat, col_norm, cross_p, det, diag as diag_mat, dot_p, eig_vc, eig_vl, extract_diag,
-    identity, m_row, m_row_add, norm, ref_mat, row_add, row_norm, row_swap, rref, simult_sym,
-    sub_mat, trace, transpose, unit_v, width as mat_width,
+    col_norm, cross_p, det, diag as diag_mat, dot_p, eig_vc, eig_vl, extract_diag, identity,
+    m_row, m_row_add, norm, ref_mat, row_add, row_norm, rref, simult_sym, trace, transpose,
+    unit_v,
 };
 use crate::cas::poly::{
     com_denom, complete_square, expand, factor, gcd_int, get_denom, get_num, is_prime, lcm_int,
     mod_ti, prop_frac, remain_ti, t_collect, t_expand,
 };
 use crate::cas::simplify::simplify;
-use crate::cas::solve::{de_solve, lin_solve, n_solve, solve, zeros};
+use crate::cas::solve::{de_solve, lin_solve, n_solve, solve, zeros, zeros_system};
 use crate::cas::{
     arc_len, derivative, f_max, f_min, imp_dif, integral, limit, n_deriv, n_int, normal_line,
     symbolic_product, symbolic_sum, tangent_line, taylor,
@@ -105,10 +105,8 @@ pub(crate) fn eval_special_builtin(
                     }
                 }
                 Err(_) => {
-                    if let Some(undef_expr) = args.get(3) {
-                        if matches!(cond, Value::Expr(SymExpr::Const(MathConst::Undef))) {
-                            return Ok(Some(rt.expr(source, undef_expr, frame)?));
-                        }
+                    if let Some(unknown_expr) = args.get(3) {
+                        return Ok(Some(rt.expr(source, unknown_expr, frame)?));
                     }
                     let mut sym_args = vec![to_sym_arg(cond, source, span)?];
                     for a in &args[1..] {
@@ -387,11 +385,34 @@ pub(crate) fn eval_special_builtin(
             if args.len() != 2 {
                 return Err(make_diag(source, span, format!("{name} erwartet Ausdruck und Variable")));
             }
+            let is_complex = key == "czeros";
+            if matches!(args[1].kind, ExprKind::List(_)) {
+                let vars = extract_var_list(&args[1])
+                    .ok_or_else(|| make_diag(source, span, format!("{name} erwartet Variable oder Variablenliste")))?;
+                let expr_val = eval_shadowed(rt, source, &args[0], frame, &vars)?;
+                let exprs = match expr_val {
+                    Value::List(items) => items
+                        .into_iter()
+                        .map(|v| to_sym_arg(v, source, span))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    other => vec![to_sym_arg(other, source, span)?],
+                };
+                let rows = zeros_system(&exprs, &vars, is_complex, settings)
+                    .map_err(|e| make_diag(source, span, e))?;
+                if rows.is_empty() {
+                    return Ok(Some(Value::List(Vec::new())));
+                }
+                return Ok(Some(Value::Matrix(
+                    rows.into_iter()
+                        .map(|r| r.into_iter().map(Value::from_sym).collect())
+                        .collect(),
+                )));
+            }
             let var = extract_var_name(&args[1])
                 .ok_or_else(|| make_diag(source, span, format!("{name} erwartet eine Variable")))?;
             let expr_val = eval_shadowed(rt, source, &args[0], frame, std::slice::from_ref(&var))?;
             let expr_sym = to_sym_arg(expr_val, source, span)?;
-            let roots = zeros(expr_sym, &var, key == "czeros", settings)
+            let roots = zeros(expr_sym, &var, is_complex, settings)
                 .map_err(|e| make_diag(source, span, e))?;
             Ok(Some(Value::List(roots.into_iter().map(Value::from_sym).collect())))
         }
@@ -1243,12 +1264,16 @@ pub(crate) fn eval_builtin(
         ("augment", [Value::List(a), Value::List(b)]) if a.len() + b.len() <= MAX_CELLS => {
             return Ok(Value::List(a.iter().chain(b).cloned().collect()));
         }
-        ("augment", [a @ Value::Matrix(_), b @ Value::Matrix(_)]) => {
-            let ma = a.to_sym_matrix().ok_or_else(|| err("Ungültige Matrix".into()))?;
-            let mb = b.to_sym_matrix().ok_or_else(|| err("Ungültige Matrix".into()))?;
-            return augment_mat(&ma, &mb)
-                .map(Value::from_sym_matrix)
-                .map_err(err);
+        ("augment", [Value::Matrix(ma), Value::Matrix(mb)]) => {
+            if ma.is_empty() || ma.len() != mb.len() {
+                return Err(err("augment erwartet Matrizen gleicher Zeilenanzahl".into()));
+            }
+            let out: Vec<Vec<Value>> = ma
+                .iter()
+                .zip(mb)
+                .map(|(ra, rb)| ra.iter().chain(rb.iter()).cloned().collect())
+                .collect();
+            return Ok(Value::Matrix(out));
         }
         ("mod", [a, b]) => {
             let na = scalar(a.clone()).map_err(err)?;
@@ -1283,41 +1308,76 @@ pub(crate) fn eval_builtin(
             ))));
         }
         ("ncr", [n_v, r_v]) => {
-            let n = scalar(n_v.clone()).map_err(err)?;
-            let r = scalar(r_v.clone()).map_err(err)?;
-            if let (Some(ni), Some(ri)) = (n.to_integer().to_u64(), r.to_integer().to_u64())
-                && n.is_integer()
+            if let Ok(r) = scalar(r_v.clone())
                 && r.is_integer()
-                && ni <= 1024
+                && let Some(ri) = r.to_integer().to_u64()
             {
-                if ri > ni {
-                    return Ok(Value::Number(integer(0)));
+                if let Ok(n) = scalar(n_v.clone())
+                    && n.is_integer()
+                    && let Some(ni) = n.to_integer().to_u64()
+                    && ni <= 1024
+                {
+                    if ri > ni {
+                        return Ok(Value::Number(integer(0)));
+                    }
+                    let k = ri.min(ni - ri);
+                    let mut res = BigInt::one();
+                    for i in 0..k {
+                        res = (res * (ni - i)) / (i + 1);
+                    }
+                    return Ok(Value::Number(BigRational::from_integer(res)));
                 }
-                let k = ri.min(ni - ri);
-                let mut res = BigInt::one();
-                for i in 0..k {
-                    res = (res * (ni - i)) / (i + 1);
+                if ri <= 64
+                    && let Some(sn) = n_v.to_sym()
+                {
+                    let mut num_factors = Vec::with_capacity(ri as usize);
+                    let mut den_fact = BigInt::one();
+                    for i in 0..ri {
+                        num_factors.push(SymExpr::sub(sn.clone(), SymExpr::int(i as i64)));
+                        den_fact *= i + 1;
+                    }
+                    let expr = if ri == 0 {
+                        SymExpr::one()
+                    } else {
+                        SymExpr::div(SymExpr::Mul(num_factors), SymExpr::Rat(BigRational::from_integer(den_fact)))
+                    };
+                    return simplify(expr, settings).map(Value::from_sym).map_err(err);
                 }
-                return Ok(Value::Number(BigRational::from_integer(res)));
             }
             return Err(err("nCr erwartet nichtnegative ganze Zahlen <= 1024".into()));
         }
         ("npr", [n_v, r_v]) => {
-            let n = scalar(n_v.clone()).map_err(err)?;
-            let r = scalar(r_v.clone()).map_err(err)?;
-            if let (Some(ni), Some(ri)) = (n.to_integer().to_u64(), r.to_integer().to_u64())
-                && n.is_integer()
+            if let Ok(r) = scalar(r_v.clone())
                 && r.is_integer()
-                && ni <= 1024
+                && let Some(ri) = r.to_integer().to_u64()
             {
-                if ri > ni {
-                    return Ok(Value::Number(integer(0)));
+                if let Ok(n) = scalar(n_v.clone())
+                    && n.is_integer()
+                    && let Some(ni) = n.to_integer().to_u64()
+                    && ni <= 1024
+                {
+                    if ri > ni {
+                        return Ok(Value::Number(integer(0)));
+                    }
+                    let mut res = BigInt::one();
+                    for i in 0..ri {
+                        res *= ni - i;
+                    }
+                    return Ok(Value::Number(BigRational::from_integer(res)));
                 }
-                let mut res = BigInt::one();
-                for i in 0..ri {
-                    res *= ni - i;
+                if ri <= 64
+                    && let Some(sn) = n_v.to_sym()
+                {
+                    let factors: Vec<SymExpr> = (0..ri)
+                        .map(|i| SymExpr::sub(sn.clone(), SymExpr::int(i as i64)))
+                        .collect();
+                    let expr = if ri == 0 {
+                        SymExpr::one()
+                    } else {
+                        SymExpr::Mul(factors)
+                    };
+                    return simplify(expr, settings).map(Value::from_sym).map_err(err);
                 }
-                return Ok(Value::Number(BigRational::from_integer(res)));
             }
             return Err(err("nPr erwartet nichtnegative ganze Zahlen <= 1024".into()));
         }
@@ -1375,28 +1435,26 @@ pub(crate) fn eval_builtin(
                 .collect();
             return Ok(Value::Matrix(rows));
         }
-        ("submat", [m @ Value::Matrix(_), r1, c1, r2, c2]) => {
-            let sm = m.to_sym_matrix().ok_or_else(|| err("Ungültige Matrix".into()))?;
+        ("submat", [Value::Matrix(rows), r1, c1, r2, c2]) => {
             let u = |v: &Value| {
                 scalar(v.clone())
                     .ok()
                     .and_then(|n| n.is_integer().then(|| n.to_integer().to_usize()).flatten())
                     .ok_or_else(|| err("Index erwartet".into()))
             };
-            return sub_mat(&sm, u(r1)?, u(c1)?, u(r2)?, u(c2)?)
-                .map(Value::from_sym_matrix)
+            return slice_submat(rows, u(r1)?, u(c1)?, u(r2)?, u(c2)?)
+                .map(Value::Matrix)
                 .map_err(err);
         }
-        ("submat", [m @ Value::Matrix(_), r1, c1]) => {
-            let sm = m.to_sym_matrix().ok_or_else(|| err("Ungültige Matrix".into()))?;
+        ("submat", [Value::Matrix(rows), r1, c1]) => {
             let u = |v: &Value| {
                 scalar(v.clone())
                     .ok()
                     .and_then(|n| n.is_integer().then(|| n.to_integer().to_usize()).flatten())
                     .ok_or_else(|| err("Index erwartet".into()))
             };
-            return sub_mat(&sm, u(r1)?, u(c1)?, sm.len(), mat_width(&sm))
-                .map(Value::from_sym_matrix)
+            return slice_submat(rows, u(r1)?, u(c1)?, rows.len(), width(rows))
+                .map(Value::Matrix)
                 .map_err(err);
         }
         ("mrow", [f, m @ Value::Matrix(_), r]) => {
@@ -1410,17 +1468,21 @@ pub(crate) fn eval_builtin(
                 .map(Value::from_sym_matrix)
                 .map_err(err);
         }
-        ("rowswap", [m @ Value::Matrix(_), r1, r2]) => {
-            let sm = m.to_sym_matrix().ok_or_else(|| err("Ungültige Matrix".into()))?;
+        ("rowswap", [Value::Matrix(rows), r1, r2]) => {
             let u = |v: &Value| {
                 scalar(v.clone())
                     .ok()
                     .and_then(|n| n.is_integer().then(|| n.to_integer().to_usize()).flatten())
                     .ok_or_else(|| err("Zeilenindex erwartet".into()))
             };
-            return row_swap(&sm, u(r1)?, u(r2)?)
-                .map(Value::from_sym_matrix)
-                .map_err(err);
+            let i1 = u(r1)?;
+            let i2 = u(r2)?;
+            if i1 == 0 || i2 == 0 || i1 > rows.len() || i2 > rows.len() {
+                return Err(err("Zeilenindex außerhalb der Matrix".into()));
+            }
+            let mut out = rows.clone();
+            out.swap(i1 - 1, i2 - 1);
+            return Ok(Value::Matrix(out));
         }
         ("rowadd", [m @ Value::Matrix(_), r1, r2]) => {
             let sm = m.to_sym_matrix().ok_or_else(|| err("Ungültige Matrix".into()))?;
@@ -1716,4 +1778,21 @@ fn list_variance(name: &str, items: &[Value], settings: CasSettings) -> Result<V
         var
     };
     Ok(Value::Float(res))
+}
+
+fn slice_submat(
+    rows: &[Vec<Value>],
+    r1: usize,
+    c1: usize,
+    r2: usize,
+    c2: usize,
+) -> Result<Vec<Vec<Value>>, String> {
+    let w = width(rows);
+    if r1 == 0 || c1 == 0 || r2 < r1 || c2 < c1 || r2 > rows.len() || c2 > w {
+        return Err("Ungültige Teilmatrix-Grenzen".into());
+    }
+    Ok(rows[(r1 - 1)..r2]
+        .iter()
+        .map(|row| row[(c1 - 1)..c2].to_vec())
+        .collect())
 }

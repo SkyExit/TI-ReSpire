@@ -32,59 +32,6 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
       - run: call build-windows.bat ${{ matrix.arch }}
         shell: cmd
-      - name: Upload unsigned Windows installer for SignPath
-        id: upload-unsigned-msi
-        if: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.SIGNPATH_ORGANIZATION_ID != '' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-${{ matrix.arch }}-unsigned
-          include-hidden-files: true
-          path: .dist/*.msi
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 1
-      - name: Sign Windows installer with SignPath
-        if: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.SIGNPATH_ORGANIZATION_ID != '' }}
-        uses: signpath/github-action-submit-signing-request@v3
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'ti-respire' }}
-          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
-          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG || 'windows-msi' }}
-          github-artifact-id: ${{ steps.upload-unsigned-msi.outputs.artifact-id }}
-          wait-for-completion: true
-          wait-for-completion-timeout-in-seconds: 3600
-          output-artifact-directory: ${{ runner.temp }}/signpath-signed
-      - name: Replace installer with signed MSI and verify signature
-        if: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.SIGNPATH_ORGANIZATION_ID != '' }}
-        shell: pwsh
-        run: |
-          $signedDir = Join-Path $env:RUNNER_TEMP 'signpath-signed'
-          $signedMsis = @(Get-ChildItem -Path $signedDir -Filter '*.msi' -Recurse -File)
-          if ($signedMsis.Count -eq 0) {
-            $zips = @(Get-ChildItem -Path $signedDir -Filter '*.zip' -Recurse -File)
-            if ($zips.Count -ne 1) {
-              throw "Expected signed MSI or single ZIP in $signedDir, found $($zips.Count) ZIP files."
-            }
-            $extractDir = Join-Path $env:RUNNER_TEMP 'signpath-extracted'
-            if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
-            Expand-Archive -Path $zips[0].FullName -DestinationPath $extractDir -Force
-            $signedMsis = @(Get-ChildItem -Path $extractDir -Filter '*.msi' -Recurse -File)
-          }
-          if ($signedMsis.Count -ne 1) {
-            throw "Expected exactly one signed MSI, found $($signedMsis.Count)."
-          }
-          $sig = Get-AuthenticodeSignature -FilePath $signedMsis[0].FullName
-          if ($sig.Status -ne 'Valid') {
-            throw "Authenticode signature verification failed: $($sig.Status) - $($sig.StatusMessage)"
-          }
-          Write-Host "Verified Authenticode signature: $($sig.SignerCertificate.Subject)"
-          $targetMsis = @(Get-ChildItem -Path '.dist' -Filter '*.msi' -File)
-          if ($targetMsis.Count -ne 1) {
-            throw "Expected exactly one built MSI in .dist, found $($targetMsis.Count)."
-          }
-          Copy-Item -Path $signedMsis[0].FullName -Destination $targetMsis[0].FullName -Force
       - uses: actions/upload-artifact@v4
         with:
           name: windows-${{ matrix.arch }}
@@ -158,8 +105,6 @@ jobs:
     concurrency: ti-respire-release-draft
     permissions:
       contents: write
-      id-token: write
-      attestations: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -167,47 +112,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: ${{ runner.temp }}/ti-respire-artifacts
-      - name: Stage release packages
-        run: python3 packaging/release-draft.py stage "$RUNNER_TEMP/ti-respire-artifacts" "$RUNNER_TEMP/ti-respire-release"
-      - name: Prepare checksums and optional Linux GPG signatures
-        id: prepare-signatures
-        env:
-          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-        run: |
-          if [[ -n "${GPG_PRIVATE_KEY:-}" ]]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends rpm
-          fi
-          bash packaging/prepare-release-signatures.sh "$RUNNER_TEMP/ti-respire-release"
-          shopt -s nullglob
-          subjects=(
-            "$RUNNER_TEMP/ti-respire-release"/TI-ReSpire-*.msi
-            "$RUNNER_TEMP/ti-respire-release"/TI-ReSpire-*.deb
-            "$RUNNER_TEMP/ti-respire-release"/TI-ReSpire-*.rpm
-            "$RUNNER_TEMP/ti-respire-release"/TI-ReSpire-*.pkg.tar.zst
-          )
-          shopt -u nullglob
-          if [[ -f "$RUNNER_TEMP/ti-respire-release/SHA256SUMS" ]]; then
-            subjects+=("$RUNNER_TEMP/ti-respire-release/SHA256SUMS")
-          fi
-          if (( ${#subjects[@]} > 0 )); then
-            echo "has_subjects=true" >> "$GITHUB_OUTPUT"
-            {
-              echo "subject_paths<<EOF"
-              printf '%s\n' "${subjects[@]}"
-              echo "EOF"
-            } >> "$GITHUB_OUTPUT"
-          else
-            echo "has_subjects=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Attest build provenance
-        if: ${{ steps.prepare-signatures.outputs.has_subjects == 'true' }}
-        uses: actions/attest-build-provenance@v4
-        with:
-          subject-path: ${{ steps.prepare-signatures.outputs.subject_paths }}
       - name: Upload packages to the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: python3 packaging/release-draft.py upload "$RUNNER_TEMP/ti-respire-release"
+        run: python3 packaging/release-draft.py "$RUNNER_TEMP/ti-respire-artifacts"

@@ -863,9 +863,6 @@ pub(crate) fn compile(routine: &Routine) -> Result<CompiledRoutine, Diagnostic> 
     let mut parser = Parser::new(&routine.body)?;
     parser.kind = routine.kind;
     let code = parser.block(&[])?;
-    if code.is_empty() {
-        return Err(parser.error("Die Definition benötigt mindestens eine Anweisung"));
-    }
     Ok(CompiledRoutine {
         routine: routine.clone(),
         code,

@@ -2,6 +2,12 @@
 
 This history summarizes the changes recorded in each beta version. The next version is still in development.
 
+## v0.5.1-BETA (Unreleased)
+
+- Loaded non-program symbols from `.tns` documents (stored variables/string matrices such as `lib_strings_*` and one-line expression functions such as `dn_order`) into `ti-tns`, `LibraryCatalog`, and `LibrarySet` while keeping `.tns` saving byte-preserving.
+- Added support for TI-Nspire PUA integer symbol `\u{f042}` (`@n`), placeholder `?`, empty `Prgm`/`Func` definitions, string/mixed matrices across `rowDim`/`subMat`/`augment`/`^T`, `zeros` with a variable list, symbolic `nCr`/`nPr`, fourth `when` unknown branch, real power equations in `solve`, and `AUTO`-mode contagious float propagation.
+- Enforced strict TI-Nspire cross-document access rules so `LibPriv` definitions and library variables are only callable inside their own library (or open drafts), not via qualified calls from unrelated documents.
+
 ## v0.5.0-BETA (Unreleased)
 
 - Added a native pure-Rust Computer Algebra System (CAS) modeled after the TI-Nspire CX II-T CAS, supporting symbolic simplification, exact radicals, complex numbers, algebra (`solve`, `cSolve`, `zeros`, `cZeros`, `linSolve`, `nSolve`, `factor`, `cFactor`, `expand`, `propFrac`, `comDenom`, `completeSquare`, `tExpand`, `tCollect`), calculus (`derivative`, `integral`, `nDeriv`, `nInt`, `limit`, `taylor`, `∑`, `∏`, `impDif`, `tangentLine`, `normalLine`, `fMin`, `fMax`, `deSolve`), and symbolic linear algebra (`det`, `rref`, `simult`, `eigVl`, `eigVc`, `dotP`, `crossP`, `M - λ`, `M^-1`, `M^T`).
@@ -12,7 +18,6 @@ This history summarizes the changes recorded in each beta version. The next vers
 
 - Windows updates preserve the existing installation scope and directory, provide an installation log, and recover from failed installation attempts.
 - Public documentation and MCP instructions are available in English.
-- Added automated release checksums (`SHA256SUMS`), GitHub Build Provenance Attestations, SignPath Windows code-signing support, optional Linux GPG release signing, and published the code signing and privacy policies.
 - If the built-in updater closes v0.4.1-BETA or v0.4.2-BETA before starting the installer, run the v0.4.3-BETA Windows MSI and select the scope and folder of your existing installation.
 
 ## v0.4.2-BETA

@@ -332,3 +332,146 @@ fn cas_session_persistence_statements_and_multi_library_calls() {
     };
     assert_eq!(done.display[0][0].to_string(), "\"Hallo Ada\"");
 }
+
+#[test]
+fn cas_validation_v051_fixes() {
+    use ti_basic::Value;
+
+    // 1. PUA @n (\u{f042}1), ? placeholder, empty Prgm, symbolic nCr/nPr, when 4th arg
+    let sym_ncr = evaluate("nCr(\u{f042}1, 2)").unwrap().to_string();
+    assert_eq!(sym_ncr, "\u{f042}1*(\u{f042}1 - 1)/2");
+    assert_eq!(evaluate("(\u{f042}1 + 2) | \u{f042}1 = 3").unwrap().to_string(), "5");
+    assert_eq!(evaluate("(? > 0) | ? = 3").unwrap().to_string(), "true");
+    assert_eq!(evaluate("when(x = 0, false, true, true)").unwrap().to_string(), "true");
+
+    let empty_prog = parse_definition("Define LibPub empty_p()=Prgm\nEndPrgm").unwrap();
+    let empty_libs = LibrarySet::single(Some("empty_lib"), vec![compile(&empty_prog).unwrap()]);
+    let mut sess = Session::new();
+    let cancel = AtomicBool::new(false);
+    let RunOutcome::Completed(empty_res) = run_in_session(
+        "empty_p()",
+        &empty_libs,
+        &mut sess,
+        &[],
+        &cancel,
+        Limits::default(),
+    )
+    .unwrap() else {
+        panic!("expected completed");
+    };
+    assert!(empty_res.result.is_none());
+
+    // 2. zeros with variable list + transpose + string matrices (rowDim, subMat, augment, ^T)
+    assert_eq!(
+        evaluate("zeros(0, {k1, k2, k3})^T").unwrap().to_string(),
+        "[[c1][c2][c3]]"
+    );
+    assert_eq!(
+        evaluate("rowDim([[\"a\", \"b\"][\"c\", \"d\"]])").unwrap().to_string(),
+        "2"
+    );
+    assert_eq!(
+        evaluate("subMat([[\"a\", \"b\"][\"c\", \"d\"]], 1, 2, 2, 2)").unwrap().to_string(),
+        "[[\"b\"][\"d\"]]"
+    );
+    assert_eq!(
+        evaluate("augment([[\"a\"]], [[\"b\"]])").unwrap().to_string(),
+        "[[\"a\", \"b\"]]"
+    );
+    assert_eq!(
+        evaluate("[[\"a\", \"b\"][\"c\", \"d\"]]^T").unwrap().to_string(),
+        "[[\"a\", \"c\"][\"b\", \"d\"]]"
+    );
+
+    // 3. Real power equation solving (density altitude)
+    let pow_sol = evaluate("solve(0.95 = (1 - 0.0065/288.15*x)^(1/0.235), x)")
+        .unwrap()
+        .to_string();
+    let val_str = pow_sol.strip_prefix("x=").unwrap();
+    let x_val: f64 = val_str.parse().unwrap();
+    let expected_x = (1.0 - 0.95_f64.powf(0.235)) * 288.15 / 0.0065;
+    assert!((x_val - expected_x).abs() < 1e-6, "got {x_val}");
+
+    // 4. AUTO mode float propagation + leading minus absorption
+    let auto_ln = evaluate("88888.8888889 * ln(24/19)").unwrap().to_string();
+    assert!(!auto_ln.contains("ln"), "expected float evaluation in AUTO mode, got {auto_ln}");
+    let auto_pi = evaluate("-(-900 - 2.83446712018*π^2)/π").unwrap().to_string();
+    let pi_f: f64 = auto_pi.parse().unwrap();
+    assert!((pi_f - (900.0 / std::f64::consts::PI + 2.83446712018 * std::f64::consts::PI)).abs() < 1e-6);
+
+    // 5. Strict LibPriv access rule and LibrarySet variable lookup (e.g. lib_strings_ge)
+    let pub_r = compile(
+        &parse_definition(
+            "Define LibPub getmsg(k)=Func\nReturn lib_strings_ge[1, 2]\nEndFunc",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let priv_r = compile(
+        &parse_definition("Define LibPriv secret(v)=Func\nReturn v + 1\nEndFunc").unwrap(),
+    )
+    .unwrap();
+    let mut libraries = HashMap::new();
+    libraries.insert("linalg".to_owned(), vec![pub_r, priv_r]);
+
+    let mut lib_vars = HashMap::new();
+    let str_mat = Value::Matrix(vec![vec![
+        Value::Text("row".into()),
+        Value::Text("Matrix expected".into()),
+    ]]);
+    let mut linalg_vars = HashMap::new();
+    linalg_vars.insert("lib_strings_ge".to_owned(), (Access::Private, str_mat));
+    lib_vars.insert("linalg".to_owned(), linalg_vars);
+
+    let full_libs = LibrarySet::with_libraries(None, Vec::new(), libraries, HashSet::new())
+        .with_vars(HashMap::new(), lib_vars);
+
+    let RunOutcome::Completed(msg_res) = run_in_session(
+        "linalg\\getmsg(\"row\")",
+        &full_libs,
+        &mut sess,
+        &[],
+        &cancel,
+        Limits::default(),
+    )
+    .unwrap() else {
+        panic!("expected completed");
+    };
+    assert_eq!(msg_res.result.unwrap().to_string(), "\"Matrix expected\"");
+
+    // Cross-document LibPriv call MUST be rejected
+    assert!(
+        run_in_session(
+            "linalg\\secret(1)",
+            &full_libs,
+            &mut sess,
+            &[],
+            &cancel,
+            Limits::default(),
+        )
+        .is_err()
+    );
+
+    // 6. TI-Nspire nested lists -> Matrix, 1-arg matrix row slice -> 1xN Matrix, Func trailing Store return
+    assert_eq!(evaluate("{{1, 2}, {3, 4}}").unwrap().to_string(), "[[1, 2][3, 4]]");
+    assert_eq!(evaluate("[[1, 2][3, 4]][2]").unwrap().to_string(), "[[3, 4]]");
+    assert_eq!(evaluate("mat▶list([[1, 2][3, 4]][2])").unwrap().to_string(), "{3, 4}");
+    let store_fn = parse_definition("Define LibPub store_ret(a)=Func\nLocal v\nv:=a+5\nEndFunc").unwrap();
+    let store_libs = LibrarySet::single(Some("slib"), vec![compile(&store_fn).unwrap()]);
+    let RunOutcome::Completed(store_res) = run_in_session(
+        "store_ret(7)",
+        &store_libs,
+        &mut sess,
+        &[],
+        &cancel,
+        Limits::default(),
+    )
+    .unwrap() else {
+        panic!("expected completed");
+    };
+    assert_eq!(store_res.result.unwrap().to_string(), "12");
+    assert_eq!(
+        evaluate("(x^2 - 1) | x = [[2, 0][0, 3]]").unwrap().to_string(),
+        "[[3, 0][0, 8]]"
+    );
+}

@@ -19,6 +19,63 @@ pub struct Stored {
     pub editable: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredSymbolKind {
+    Value,
+    ExpressionFunction(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSymbol {
+    pub name: String,
+    pub access: Access,
+    pub kind: StoredSymbolKind,
+    pub value: String,
+}
+
+pub fn read_symbol(symbol: &Node, xml: &str) -> Result<Option<StoredSymbol>> {
+    let Some(name) = symbol.text(xml, "n")? else {
+        return Ok(None);
+    };
+    let Some(raw_val) = symbol.text(xml, "v")? else {
+        return Ok(None);
+    };
+    let value = normalize_stored_source(&raw_val).trim().to_owned();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let flags = symbol
+        .attrs
+        .get("f")
+        .and_then(|flags| flags.parse::<u32>().ok())
+        .unwrap_or_default();
+    let access = match flags & LIBRARY_MASK {
+        PUBLIC => Access::Public,
+        PRIVATE => Access::Private,
+        _ => Access::Local,
+    };
+    let kind = match symbol.attrs.get("t").map(String::as_str) {
+        Some("6") => {
+            let params_text = symbol.text(xml, "p")?.unwrap_or_default();
+            let params = params_text
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect();
+            StoredSymbolKind::ExpressionFunction(params)
+        }
+        Some("7") => return Ok(None),
+        _ => StoredSymbolKind::Value,
+    };
+    Ok(Some(StoredSymbol {
+        name,
+        access,
+        kind,
+        value,
+    }))
+}
+
 pub fn read(symbol: &Node, xml: &str) -> Result<Option<Stored>> {
     let kind = match symbol.attrs.get("t").map(String::as_str) {
         Some("6") => Kind::Function,

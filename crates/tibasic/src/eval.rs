@@ -9,7 +9,8 @@ use crate::cas::simplify::{approx_expr, simplify};
 use crate::session::{LibrarySet, PromptRequest, RunOutcome, Session};
 pub use crate::value::Value;
 use crate::value::{
-    MAX_CELLS, binary, checked, factorial, index, integer, number, scalar, truth,
+    MAX_CELLS, apply_with_matrix, binary, checked, factorial, index, integer, number, scalar,
+    truth,
 };
 use crate::{
     Access, Block, CompiledRoutine, Diagnostic, Expr, ExprKind, Kind, Span, Statement,
@@ -286,6 +287,8 @@ impl Runtime<'_> {
                             && *val != Value::Empty
                         {
                             Ok(val.clone())
+                        } else if let Some(val) = self.lookup_library_var(name) {
+                            Ok(val)
                         } else {
                             Ok(Value::Expr(SymExpr::Var(name.clone())))
                         }
@@ -307,6 +310,7 @@ impl Runtime<'_> {
                         .or_else(|| self.session.globals.get(&key))
                         .filter(|v| **v != Value::Empty)
                         .cloned()
+                        .or_else(|| self.lookup_library_var(&var_name))
                         .unwrap_or(Value::Expr(SymExpr::Var(var_name)));
                     return Ok(val);
                 }
@@ -334,12 +338,20 @@ impl Runtime<'_> {
                     "+" => Ok(value),
                     "!" => scalar(value).and_then(factorial).map(Value::Number),
                     "^-1" => binary("^", value, Value::Number(integer(-1)), settings),
-                    "^T" => {
-                        let mat = value
-                            .to_sym_matrix()
-                            .ok_or_else(|| error("Matrix für Transponierung erwartet".into()))?;
-                        Ok(Value::from_sym_matrix(crate::cas::transpose(&mat)))
-                    }
+                    "^T" => match value {
+                        Value::Matrix(rows) => {
+                            let row_count = rows.len();
+                            let col_count = rows.first().map_or(0, Vec::len);
+                            let mut out = vec![Vec::with_capacity(row_count); col_count];
+                            for row in rows {
+                                for (c, cell) in row.into_iter().enumerate() {
+                                    out[c].push(cell);
+                                }
+                            }
+                            Ok(Value::Matrix(out))
+                        }
+                        _ => return Err(error("Matrix für Transponierung erwartet".into())),
+                    },
                     "°" => match settings.angle_mode {
                         crate::cas::AngleMode::Degree => Ok(value),
                         crate::cas::AngleMode::Radian => {
@@ -376,6 +388,20 @@ impl Runtime<'_> {
                     }
                     let r = self.expr(source, right, frame)?;
                     binary(op, l, r, settings)
+                } else if *op == "|"
+                    && let ExprKind::Binary("=", lhs, rhs) = &right.kind
+                    && let ExprKind::Name(var) = &lhs.kind
+                {
+                    let rhs_val = self.expr(source, rhs, frame)?;
+                    if matches!(rhs_val, Value::Matrix(_)) {
+                        let left_val = self.expr(source, left, frame)?;
+                        apply_with_matrix(left_val, var, &rhs_val, settings)
+                    } else {
+                        let left_val = self.expr(source, left, frame)?;
+                        let var_sym = Value::Expr(SymExpr::Var(var.clone()));
+                        binary("=", var_sym, rhs_val, settings)
+                            .and_then(|cond| binary("|", left_val, cond, settings))
+                    }
                 } else {
                     let left = self.expr(source, left, frame)?;
                     let right = self.expr(source, right, frame)?;
@@ -398,7 +424,35 @@ impl Runtime<'_> {
                 let args = self.args(source, args, frame)?;
                 index(target, args)
             }
-            ExprKind::List(values) => return self.args(source, values, frame).map(Value::List),
+            ExprKind::List(values) => {
+                let items = self.args(source, values, frame)?;
+                if !items.is_empty()
+                    && let Value::List(first_row) = &items[0]
+                    && !first_row.is_empty()
+                {
+                    let w = first_row.len();
+                    if items.len().checked_mul(w).is_some_and(|n| n <= MAX_CELLS)
+                        && items.iter().all(|v| {
+                            matches!(
+                                v,
+                                Value::List(row)
+                                    if row.len() == w
+                                        && row.iter().all(|c| !matches!(c, Value::List(_) | Value::Matrix(_)))
+                            )
+                        })
+                    {
+                        let rows = items
+                            .into_iter()
+                            .map(|v| match v {
+                                Value::List(row) => row,
+                                _ => unreachable!(),
+                            })
+                            .collect();
+                        return Ok(Value::Matrix(rows));
+                    }
+                }
+                return Ok(Value::List(items));
+            }
             ExprKind::Matrix(rows) => {
                 if rows.len() * rows.first().map_or(0, Vec::len) > MAX_CELLS {
                     return Err(error("Matrix ist für die Vorschau zu groß".into()));
@@ -407,8 +461,8 @@ impl Runtime<'_> {
                 for row in rows {
                     let cells = self.args(source, row, frame)?;
                     for cell in &cells {
-                        if cell.to_sym().is_none() {
-                            return Err(error("Matrixelement muss Zahl oder Ausdruck sein".into()));
+                        if matches!(cell, Value::Empty) {
+                            return Err(error("Matrixelement darf nicht leer sein".into()));
                         }
                     }
                     matrix.push(cells);
@@ -438,26 +492,84 @@ impl Runtime<'_> {
             .collect()
     }
 
+    pub(crate) fn lookup_library_var(&self, name: &str) -> Option<Value> {
+        if let Some((prefix, short)) = name.split_once('\\') {
+            let lib_key = name_key(prefix);
+            let sym_key = name_key(short);
+            let is_draft = self.libraries.draft_libraries.contains(&lib_key);
+            let is_same_lib = self
+                .current_library
+                .as_deref()
+                .is_some_and(|c| name_key(c) == lib_key)
+                || self
+                    .libraries
+                    .active_library
+                    .as_deref()
+                    .is_some_and(|a| name_key(a) == lib_key);
+            if let Some((access, val)) = self
+                .libraries
+                .library_vars
+                .get(&lib_key)
+                .and_then(|vars| vars.get(&sym_key))
+            {
+                let allowed =
+                    *access == Access::Public || is_draft || (is_same_lib && *access == Access::Private);
+                if allowed && *val != Value::Empty {
+                    return Some(val.clone());
+                }
+            }
+            return None;
+        }
+        let key = name_key(name);
+        if let Some(cur_lib) = &self.current_library
+            && let Some((_, val)) = self
+                .libraries
+                .library_vars
+                .get(&name_key(cur_lib))
+                .and_then(|vars| vars.get(&key))
+            && *val != Value::Empty
+        {
+            return Some(val.clone());
+        }
+        self.libraries
+            .active_vars
+            .get(&key)
+            .filter(|v| **v != Value::Empty)
+            .cloned()
+    }
+
     pub(crate) fn find_routine(&self, name: &str) -> Option<(Option<String>, &CompiledRoutine)> {
         let qualified = name.split_once('\\');
         if let Some((prefix, short)) = qualified {
             let lib_key = name_key(prefix);
             let sym_key = name_key(short);
-            let allow_local = self.libraries.draft_libraries.contains(&lib_key);
+            let is_draft = self.libraries.draft_libraries.contains(&lib_key);
+            let is_same_lib = self
+                .current_library
+                .as_deref()
+                .is_some_and(|c| name_key(c) == lib_key)
+                || self
+                    .libraries
+                    .active_library
+                    .as_deref()
+                    .is_some_and(|a| name_key(a) == lib_key);
+            let allow = |access: Access| {
+                access == Access::Public || is_draft || (is_same_lib && access == Access::Private)
+            };
             if let Some(routines) = self.libraries.libraries.get(&lib_key)
-                && let Some(r) = routines.iter().find(|r| {
-                    name_key(&r.routine.name) == sym_key
-                        && (allow_local || r.routine.access != Access::Local)
-                })
+                && let Some(r) = routines
+                    .iter()
+                    .find(|r| name_key(&r.routine.name) == sym_key && allow(r.routine.access))
             {
                 return Some((Some(prefix.to_owned()), r));
             }
             if let Some(active) = &self.libraries.active_library
                 && name_key(active) == lib_key
-                && let Some(r) = self.libraries.active_routines.iter().find(|r| {
-                    name_key(&r.routine.name) == sym_key
-                        && (allow_local || r.routine.access != Access::Local)
-                })
+                && let Some(r) = self
+                    .libraries
+                    .active_routines
+                    .iter()
+                    .find(|r| name_key(&r.routine.name) == sym_key && allow(r.routine.access))
             {
                 return Some((Some(active.clone()), r));
             }
@@ -631,7 +743,7 @@ impl Runtime<'_> {
             Store(name, expr) => {
                 let value = self.expr(source, expr, frame)?;
                 self.assign(frame, name, value.clone()).map_err(error)?;
-                if frame.top_level {
+                if (frame.function || frame.top_level) && value != Value::Empty {
                     frame.last_value = Some(value);
                 }
             }
@@ -918,6 +1030,7 @@ impl Runtime<'_> {
             .get(&key)
             .filter(|v| **v != Value::Empty)
             .cloned()
+            .or_else(|| self.lookup_library_var(name))
     }
 
     pub(crate) fn assign(&mut self, frame: &mut Frame, name: &str, value: Value) -> Result<(), String> {
@@ -968,8 +1081,8 @@ impl Runtime<'_> {
                     .get_mut(*i)
                     .and_then(|r| r.get_mut(*j))
                     .ok_or_else(|| "Index außerhalb der Matrix".to_owned())?;
-                if rhs.to_sym().is_none() {
-                    return Err("Matrixelement muss Zahl oder Ausdruck sein".into());
+                if matches!(rhs, Value::Empty) {
+                    return Err("Matrixelement darf nicht leer sein".into());
                 }
                 *cell = rhs;
             }

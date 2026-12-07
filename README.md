@@ -1,6 +1,6 @@
 # TI-ReSpire
 
-TI-ReSpire edits TI-Nspire BASIC and manages `.tns` documents on your PC and on a TI-Nspire CX II connected via USB. Editing works offline. On startup, TI-ReSpire checks GitHub for updates in the background. [Patch notes](Patchnotes.md) · [Code signing policy](CODE_SIGNING_POLICY.md) · [Privacy policy](PRIVACY.md) · [Implementation plan](IMPLEMENTIERUNGSPLAN.md)
+TI-ReSpire edits TI-Nspire BASIC and manages `.tns` documents on your PC and on a TI-Nspire CX II connected via USB. Editing works offline. On startup, TI-ReSpire checks GitHub for updates in the background. [Patch notes](Patchnotes.md) · [Implementation plan](IMPLEMENTIERUNGSPLAN.md)
 
 ## Create your first library
 
@@ -45,17 +45,4 @@ Both scripts in the project root build the app and CLI in release mode and write
 - On **Windows**, double-click `build-windows.bat` or run it in `cmd.exe`. The script detects x64 or ARM64. Use `build-windows.bat x64` or `build-windows.bat arm64` to select the target explicitly. You need Rust with the matching MSVC target and MSVC Build Tools. If WiX is missing, the script installs WiX 5.0.2 with the .NET SDK.
 - On **Linux x86-64**, run `./build-linux.sh`. The script builds a `.deb` on Debian and Ubuntu, an `.rpm` on Fedora, and a `.pkg.tar.zst` on Arch and CachyOS. To select a format explicitly, pass `deb`, `rpm`, or `arch`. You need Rust, a native linker, and the tools for your package format. Debian packages require `dpkg-deb` and `objdump`. Fedora packages require `rpmbuild` and the systemd RPM macros. Arch packages require `makepkg` and the dependencies in `packaging/linux/PKGBUILD`.
 
-GitHub Actions builds and tests the supported Windows and Linux packages. On a push to the default branch, it uploads successful builds together with `SHA256SUMS`, GitHub Build Provenance Attestations, and configured platform signatures to a draft for the Cargo workspace version and takes the release description from [Patchnotes.md](Patchnotes.md). Hardware acceptance tests require a connected CX II. [Repository workflow](workflow.md)
-
-## Release signing and verification
-
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) and [PRIVACY.md](PRIVACY.md) for signing controls and privacy details.
-
-- **Windows**: Official release `.msi` installers built by GitHub Actions are Authenticode-signed through SignPath Foundation once configured.
-- **Linux and Windows provenance**: Verify any downloaded release package against its GitHub Actions build attestation with:
-
-```sh
-gh attestation verify <downloaded-package> --owner SkyExit
-```
-
-- **Checksums and optional GPG signatures**: Verify release hashes with `sha256sum -c SHA256SUMS`. When a release includes `TI-ReSpire-signing-key.asc` and `SHA256SUMS.asc`, import the key and verify with `gpg --import TI-ReSpire-signing-key.asc` followed by `gpg --verify SHA256SUMS.asc SHA256SUMS` (and `rpm --checksig` for `.rpm` or `gpg --verify` for `.pkg.tar.zst.sig`).
+GitHub Actions builds and tests the supported Windows and Linux packages. On a push to the default branch, it uploads successful builds to a draft for the Cargo workspace version and takes the release description from [Patchnotes.md](Patchnotes.md). Hardware acceptance tests require a connected CX II. [Repository workflow](workflow.md)
