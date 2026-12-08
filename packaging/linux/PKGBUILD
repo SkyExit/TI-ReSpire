@@ -1,5 +1,5 @@
 pkgname=ti-respire
-pkgver=0
+pkgver=0.5.2beta
 pkgrel=2
 
 pkgver() {
