@@ -304,3 +304,70 @@ fn request_commands_are_rejected_in_functions_at_compile_time() {
         assert!(compile(&prgm).is_ok());
     }
 }
+
+#[test]
+fn scalar_decimal_comma_normalization_and_request_inputs() {
+    use ti_basic::{normalize_calculator_input, normalize_scalar_decimal_commas};
+
+    assert_eq!(normalize_scalar_decimal_commas("1,26"), "1.26");
+    assert_eq!(normalize_scalar_decimal_commas("-0,5"), "-0.5");
+    assert_eq!(normalize_scalar_decimal_commas("0,7024*10^5"), "0.7024*10^5");
+    assert_eq!(
+        normalize_scalar_decimal_commas("(1,26+2,34)/0,5"),
+        "(1.26+2.34)/0.5"
+    );
+    assert_eq!(normalize_scalar_decimal_commas("sqrt(1,26)"), "sqrt(1.26)");
+    assert_eq!(normalize_scalar_decimal_commas("1,26E-5"), "1.26E-5");
+
+    // Non-scalar containers, multi-arg calls, strings, commands, and chained commas stay untouched.
+    assert_eq!(normalize_scalar_decimal_commas("{1,2}"), "{1,2}");
+    assert_eq!(normalize_scalar_decimal_commas("[[1,2][3,4]]"), "[[1,2][3,4]]");
+    assert_eq!(normalize_scalar_decimal_commas("max(1,2)"), "max(1,2)");
+    assert_eq!(normalize_scalar_decimal_commas("root(8,3)"), "root(8,3)");
+    assert_eq!(normalize_scalar_decimal_commas("1,2,3"), "1,2,3");
+    assert_eq!(normalize_scalar_decimal_commas("\"1,26\""), "\"1,26\"");
+    assert_eq!(normalize_calculator_input("Disp 1,2"), "Disp 1,2");
+    assert_eq!(
+        normalize_calculator_input("a := 1,26 : Disp a,2"),
+        "a := 1.26 : Disp a,2"
+    );
+
+    // Request parses both 1,26 and 1.26 identically, while RequestStr preserves "1,26" verbatim.
+    let routine = parse_definition(
+        "Define LibPub reqdec()=Prgm\n\
+         Request \"Faktor\", k1\n\
+         Request \"Offset\", off1\n\
+         RequestStr \"Label\", lbl1\n\
+         Disp k1+off1,lbl1\n\
+         EndPrgm",
+    )
+    .unwrap();
+    let code = [compile(&routine).unwrap()];
+    let exec = run_with_inputs(
+        "reqdec()",
+        &code,
+        None,
+        &["1,26".into(), "0,7024*10^5".into(), "1,26".into()],
+        &AtomicBool::new(false),
+        Limits::default(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        exec.display,
+        vec![vec![
+            Value::Float(70241.26),
+            Value::Text("1,26".into()),
+        ]]
+    );
+    assert!(matches!(
+        &exec.events[0],
+        OutputEvent::Request { input, value: Value::Float(f), .. }
+            if input == "1,26" && (*f - 1.26).abs() < 1e-12
+    ));
+    assert!(matches!(
+        &exec.events[2],
+        OutputEvent::Request { input, value: Value::Text(t), .. }
+            if input == "1,26" && t == "1,26"
+    ));
+}

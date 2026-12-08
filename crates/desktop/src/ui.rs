@@ -4,17 +4,18 @@ use iced::advanced::text::{Paragraph as _, Renderer as _, Text as AdvText};
 use iced::advanced::widget::{Operation, Tree, Widget, tree};
 use iced::advanced::{Clipboard, Layout, Renderer as _, Shell, layout, mouse, overlay, renderer};
 use iced::widget::{
-    Column, Row, Space, button, checkbox, column, container, mouse_area, opaque, row, scrollable,
-    stack, text, text_input, tooltip,
+    Column, Row, Space, button, checkbox, column, container, mouse_area, opaque, pick_list, row,
+    scrollable, stack, text, text_input, tooltip,
 };
 use iced::{
     Alignment, Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Renderer,
-    Size, Theme, Vector, alignment, color, font, theme,
+    Shadow, Size, Theme, Vector, alignment, color, font, theme,
 };
 
 use crate::app::{App, LIST_ID, Message, Page};
 use crate::editor::display_path;
 use crate::files::{FileAction as File, Modal};
+use crate::i18n::Language;
 use crate::icon::{self, Icon};
 use crate::{perf, updates};
 
@@ -172,8 +173,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let top_bar = container(
         row![
             Space::new().width(Length::Fill),
-            theme_toggle(app.dark_mode, p),
+            language_picker(app.language, p),
+            theme_toggle(app.dark_mode, app.language, p),
         ]
+        .spacing(12)
         .align_y(Alignment::Center),
     )
     .padding(iced::Padding {
@@ -200,8 +203,52 @@ pub fn view(app: &App) -> Element<'_, Message> {
     output
 }
 
-fn theme_toggle(dark: bool, p: Palette) -> Element<'static, Message> {
-    let label = text(if dark { "Dunkel" } else { "Hell" })
+fn language_picker(lang: Language, p: Palette) -> Element<'static, Message> {
+    let s = lang.strings();
+    let picker = pick_list(Language::ALL, Some(lang), Message::SetLanguage)
+        .text_size(12)
+        .padding([4, 8])
+        .style(move |_, status| {
+            let hovered = matches!(
+                status,
+                iced::widget::pick_list::Status::Hovered
+                    | iced::widget::pick_list::Status::Opened { .. }
+            );
+            iced::widget::pick_list::Style {
+                text_color: p.text,
+                placeholder_color: p.muted,
+                handle_color: p.muted,
+                background: if hovered { p.tint } else { p.field }.into(),
+                border: Border::default()
+                    .color(if hovered { p.border_hover } else { p.border })
+                    .width(1)
+                    .rounded(5),
+            }
+        })
+        .menu_style(move |_| iced::overlay::menu::Style {
+            background: p.panel.into(),
+            border: Border::default().color(p.border).width(1).rounded(5),
+            text_color: p.text,
+            selected_text_color: p.green,
+            selected_background: p.tint.into(),
+            shadow: Shadow::default(),
+        });
+    tooltip(
+        picker,
+        container(text(s.language_tooltip).size(12).color(p.text))
+            .padding([5, 8])
+            .style(move |_| {
+                container::background(p.panel)
+                    .border(Border::default().color(p.border).width(1).rounded(5))
+            }),
+        tooltip::Position::Bottom,
+    )
+    .into()
+}
+
+fn theme_toggle(dark: bool, lang: Language, p: Palette) -> Element<'static, Message> {
+    let s = lang.strings();
+    let label = text(if dark { s.dark } else { s.light })
         .font(SEMIBOLD)
         .size(12)
         .color(p.muted);
@@ -216,7 +263,7 @@ fn theme_toggle(dark: bool, p: Palette) -> Element<'static, Message> {
     .on_press(Message::ToggleTheme);
     tooltip(
         control,
-        container(text("Hell- / Dunkelmodus wechseln").size(12).color(p.text))
+        container(text(s.theme_tooltip).size(12).color(p.text))
             .padding([5, 8])
             .style(move |_| {
                 container::background(p.panel)
@@ -324,6 +371,7 @@ impl Widget<Message, Theme, Renderer> for ThemeSlider {
 }
 
 fn rail(app: &App, p: Palette) -> Element<'_, Message> {
+    let s = app.language.strings();
     let logo = row![
         icon::draw(Icon::Mark, 34.0, p.rail),
         text("TI-ReSpire").font(SEMIBOLD).size(23).color(p.rail_text),
@@ -335,14 +383,14 @@ fn rail(app: &App, p: Palette) -> Element<'_, Message> {
     let mut list = column![logo, Space::new().height(25)]
         .width(Length::Fill)
         .push(rail_button(
-            "Lokale Bibliothek",
+            s.local_library,
             Icon::Folder,
             Message::Page(Page::Local),
             app.page == Page::Local,
             p,
         ))
         .push(rail_button(
-            "Gerätebibliothek",
+            s.device_library,
             Icon::Device,
             Message::Page(Page::Device),
             app.page == Page::Device,
@@ -350,14 +398,14 @@ fn rail(app: &App, p: Palette) -> Element<'_, Message> {
         ))
         .push(rail_divider())
         .push(rail_button(
-            "Rechneransicht",
+            s.calculator_view,
             Icon::Calculator,
             Message::Page(Page::Calculator),
             app.page == Page::Calculator,
             p,
         ))
         .push(rail_button(
-            "Variablen und Funktionen",
+            s.variables_and_functions,
             Icon::Variables,
             Message::Page(Page::Variables),
             app.page == Page::Variables,
@@ -417,22 +465,22 @@ fn rail(app: &App, p: Palette) -> Element<'_, Message> {
     }
 
     let (usb, indicator) = if app.usb_busy {
-        ("USB aktiv", color!(0xf3c36f))
+        (s.usb_busy, color!(0xf3c36f))
     } else if app.devices.is_empty() {
-        ("Kein USB-Gerät", color!(0x879a90))
+        (s.no_usb_device, color!(0x879a90))
     } else {
-        ("CX II verbunden", color!(0x9ed4b2))
+        (s.cx_connected, color!(0x9ed4b2))
     };
     list = list
         .push(rail_button(
-            "Datei öffnen …",
+            s.open_file_ellipsis,
             Icon::Folder,
             Message::Files(File::ChooseOpen),
             false,
             p,
         ))
         .push(
-            button(text("+  Neues Dokument").font(SEMIBOLD).size(14))
+            button(text(s.new_document_plus).font(SEMIBOLD).size(14))
                 .width(Length::Fill)
                 .padding([10, 12])
                 .on_press(Message::New)
@@ -478,7 +526,7 @@ fn rail(app: &App, p: Palette) -> Element<'_, Message> {
                 container(Space::new().width(6).height(6)).style(move |_| {
                     container::background(mcp_dot).border(Border::default().rounded(3))
                 }),
-                text("MCP-Connector").size(12).color(p.rail_muted),
+                text(s.mcp_connector).size(12).color(p.rail_muted),
             ]
             .align_y(Alignment::Center)
             .spacing(6),
@@ -520,7 +568,11 @@ fn rail(app: &App, p: Palette) -> Element<'_, Message> {
                 border: Border::default().rounded(5),
                 ..Default::default()
             }),
-            container(text(format!("Installieren: {}", release.asset_name)).size(13).color(p.text))
+            container(
+                text(app.language.install_tooltip(&release.asset_name))
+                    .size(13)
+                    .color(p.text),
+            )
                 .padding(6)
                 .style(move |_| {
                     container::background(p.panel)
@@ -582,18 +634,19 @@ fn rail_button(
 }
 
 fn status(app: &App, p: Palette) -> Element<'_, Message> {
+    let s = app.language.strings();
     let content = if let Some(notice) = &app.notice {
         row![
             text(&notice.text)
                 .size(13)
                 .color(if notice.error { p.danger } else { p.green })
                 .width(Length::Fill),
-            quiet_action("Schließen", Message::Dismiss, p),
+            quiet_action(s.close, Message::Dismiss, p),
         ]
         .spacing(10)
         .align_y(Alignment::Center)
     } else if app.file_busy {
-        row![text("Datei wird verarbeitet …").size(13).color(p.muted)]
+        row![text(s.processing_file).size(13).color(p.muted)]
     } else {
         return Space::new().height(0).into();
     };
@@ -623,15 +676,16 @@ pub fn heading(
 }
 
 fn local(app: &App, p: Palette) -> Element<'_, Message> {
+    let s = app.language.strings();
     let Some((library, folder)) = app.library.as_ref().zip(app.folder.as_ref()) else {
         return content(column![
-            heading("Lokale Bibliothek", "", p),
+            heading(s.local_library, "", p),
             empty(
                 Icon::Folder,
-                "Öffne deine TNS-Sammlung",
-                "Wähle den Ordner, in dem deine Taschenrechner-Dokumente liegen.",
+                s.open_collection_title,
+                s.open_collection_desc,
                 Some(action(
-                    "Ordner wählen …",
+                    s.choose_folder_ellipsis,
                     Message::Files(File::ChooseLibrary),
                     true,
                     p,
@@ -645,8 +699,8 @@ fn local(app: &App, p: Palette) -> Element<'_, Message> {
     let full_root_path = display_path(root);
     let relative = folder.strip_prefix(root).unwrap_or(folder);
     let tools = row![
-        action("+ Ordner", Message::Files(File::NewFolder), false, p),
-        action("Importieren …", Message::Files(File::Import), true, p),
+        action(s.new_folder_btn, Message::Files(File::NewFolder), false, p),
+        action(s.import_ellipsis, Message::Files(File::Import), true, p),
     ]
     .spacing(8);
     let location: Element<'_, Message> = if relative.as_os_str().is_empty() {
@@ -667,7 +721,7 @@ fn local(app: &App, p: Palette) -> Element<'_, Message> {
     let nav = row![
         icon::draw(Icon::Folder, 18.0, p.green),
         location_bar,
-        quiet_action("Ordner wechseln …", Message::Files(File::ChooseLibrary), p),
+        quiet_action(s.change_folder_ellipsis, Message::Files(File::ChooseLibrary), p),
         search(app, p),
     ]
     .extend(
@@ -688,7 +742,7 @@ fn local(app: &App, p: Palette) -> Element<'_, Message> {
         app,
         p,
         app.local_files.len(),
-        "Geändert",
+        s.modified_col,
         LOCAL_ACTIONS_WIDTH,
         |index| {
             let row_data = app.local_files.get(index);
@@ -698,9 +752,14 @@ fn local(app: &App, p: Palette) -> Element<'_, Message> {
             } else {
                 File::OpenLocal(entry.path.clone())
             };
+            let size_label = if entry.folder {
+                s.folder
+            } else {
+                row_data.size_label.as_str()
+            };
             let row = row![
                 row_name(&entry.name, entry.folder, open, p),
-                text(row_data.size_label.as_str())
+                text(size_label)
                     .size(14)
                     .color(p.muted)
                     .width(SIZE_WIDTH),
@@ -709,13 +768,13 @@ fn local(app: &App, p: Palette) -> Element<'_, Message> {
                     .color(p.muted)
                     .width(DATE_WIDTH),
                 row![quiet_action(
-                    "Ordnen",
+                    s.organize_action,
                     Message::Files(File::Move(entry.clone())),
                     p,
                 )]
                 .extend((!entry.folder).then(|| {
                     quiet_action(
-                        "Export",
+                        s.export_action,
                         Message::Files(File::Export(entry.path.clone())),
                         p,
                     )
@@ -727,7 +786,7 @@ fn local(app: &App, p: Palette) -> Element<'_, Message> {
         },
     );
     content(column![
-        row![heading("Lokale Bibliothek", "", p), tools]
+        row![heading(s.local_library, "", p), tools]
             .align_y(Alignment::Center)
             .spacing(12),
         nav,
@@ -736,15 +795,15 @@ fn local(app: &App, p: Palette) -> Element<'_, Message> {
 }
 
 fn device(app: &App, p: Palette) -> Element<'_, Message> {
+    let s = app.language.strings();
     let info = app
         .device_info
         .as_ref()
         .map(|info| {
-            format!(
-                "{}, TI-OS {}, {} frei",
-                info.model,
-                info.os,
-                crate::listing::format_size(info.storage_free)
+            app.language.device_info(
+                &info.model,
+                &info.os,
+                &crate::listing::format_size(info.storage_free),
             )
         })
         .unwrap_or_default();
@@ -754,8 +813,8 @@ fn device(app: &App, p: Palette) -> Element<'_, Message> {
         File::Refresh
     };
     let mut header_row = row![
-        heading("Gerätebibliothek", info, p),
-        action("Aktualisieren", Message::Files(refresh), false, p),
+        heading(s.device_library, info, p),
+        action(s.refresh, Message::Files(refresh), false, p),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -764,15 +823,15 @@ fn device(app: &App, p: Palette) -> Element<'_, Message> {
             header_row,
             empty(
                 Icon::Device,
-                "Schließe deinen CX II an",
-                "Sobald der Taschenrechner per USB verbunden ist, kannst du seine Dateien und MyLib öffnen.",
+                s.connect_cx_title,
+                s.connect_cx_desc,
                 None,
                 p,
             ),
         ]);
     }
     if !app.usb_busy {
-        header_row = header_row.push(action("+ Ordner", Message::Files(File::NewFolder), false, p));
+        header_row = header_row.push(action(s.new_folder_btn, Message::Files(File::NewFolder), false, p));
     }
     let mut choices = Row::new().spacing(6);
     if app.devices.len() > 1 {
@@ -809,7 +868,7 @@ fn device(app: &App, p: Palette) -> Element<'_, Message> {
             button(
                 row![
                     icon::draw(Icon::ArrowUp, 14.0, p.text),
-                    text("Übergeordnet").font(SEMIBOLD).size(14),
+                    text(s.parent_folder).font(SEMIBOLD).size(14),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -824,7 +883,7 @@ fn device(app: &App, p: Palette) -> Element<'_, Message> {
         app,
         p,
         app.device_files.len(),
-        "Zuletzt übertragen",
+        s.last_transferred_col,
         0,
         |index| {
             let row_data = app.device_files.get(index);
@@ -834,10 +893,15 @@ fn device(app: &App, p: Palette) -> Element<'_, Message> {
             } else {
                 File::OpenRemote(entry.path.clone())
             };
+            let size_label = if entry.folder {
+                s.folder
+            } else {
+                row_data.size_label.as_str()
+            };
             row_surface(
                 row![
                     row_name(entry.path.name(), entry.folder, open, p),
-                    text(row_data.size_label.as_str())
+                    text(size_label)
                         .size(14)
                         .color(p.muted)
                         .width(SIZE_WIDTH),
@@ -858,9 +922,10 @@ fn device(app: &App, p: Palette) -> Element<'_, Message> {
 }
 
 fn search(app: &App, p: Palette) -> Element<'_, Message> {
+    let s = app.language.strings();
     row![
         icon::draw(Icon::Search, 16.0, p.muted),
-        input("Dateien filtern …", &app.search, p)
+        input(s.filter_files_placeholder, &app.search, p)
             .on_input(Message::Search)
             .width(166),
     ]
@@ -877,15 +942,16 @@ fn table<'a>(
     action_width: u32,
     mut view_row: impl FnMut(usize) -> Element<'a, Message>,
 ) -> Element<'a, Message> {
+    let s = app.language.strings();
     let rows: Element<'a, Message> = if total == 0 {
         let label = if app.page == Page::Local && app.local_scanning {
-            "Ordner wird gelesen …"
+            s.reading_folder
         } else if app.page == Page::Device && app.usb_busy {
-            "Geräteordner wird gelesen …"
+            s.reading_device_folder
         } else if app.search.is_empty() {
-            "Dieser Ordner ist leer"
+            s.folder_empty
         } else {
-            "Keine passenden Dateien"
+            s.no_matching_files
         };
         container(text(label).size(15).color(p.muted))
             .center_x(Length::Fill)
@@ -930,18 +996,14 @@ fn table<'a>(
     };
     let column_title = |label| text(label).font(SEMIBOLD).size(13).color(p.muted);
     let header = row![
-        column_title("Name").width(Length::Fill),
-        column_title("Größe").width(SIZE_WIDTH),
+        column_title(s.name_col).width(Length::Fill),
+        column_title(s.size_col).width(SIZE_WIDTH),
         column_title(date_header).width(DATE_WIDTH),
     ]
     .extend((action_width > 0).then(|| Space::new().width(action_width).into()))
     .spacing(10)
     .padding([11, 16]);
-    let count = if total == 1 {
-        "1 Eintrag".to_owned()
-    } else {
-        format!("{total} Einträge")
-    };
+    let count = app.language.entries_count(total);
     let footer = container(text(count).size(13).color(p.muted))
         .padding([9, 16])
         .width(Length::Fill);
@@ -1206,6 +1268,7 @@ fn empty(
 }
 
 fn dialog<'a>(app: &'a App, modal: &'a Modal, p: Palette) -> Element<'a, Message> {
+    let s = app.language.strings();
     if let Modal::Update {
         release,
         busy,
@@ -1213,14 +1276,13 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal, p: Palette) -> Element<'a, Message
     } = modal
     {
         let mut body = column![
-            text(format!("Update auf {} verfügbar", release.tag))
+            text(app.language.update_available(&release.tag))
                 .font(SEMIBOLD)
                 .size(23)
                 .color(p.text),
-            text(format!(
-                "Paket: {} ({})",
-                release.asset_name,
-                crate::listing::format_size(release.size)
+            text(app.language.update_package(
+                &release.asset_name,
+                &crate::listing::format_size(release.size),
             ))
             .size(13)
             .color(p.muted),
@@ -1239,30 +1301,26 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal, p: Palette) -> Element<'a, Message
             );
         }
         if *busy {
-            body = body.push(
-                text("Update wird heruntergeladen … Danach wird es installiert und TI-ReSpire startet automatisch neu.")
-                    .size(13)
-                    .color(p.green),
-            );
+            body = body.push(text(s.update_downloading).size(13).color(p.green));
         }
         if let Some(err) = error {
             body = body.push(text(err).size(13).color(p.danger));
         }
         body = body.push(
             row![
-                action("Auf GitHub öffnen", Message::OpenReleases, false, p),
+                action(s.open_on_github, Message::OpenReleases, false, p),
                 Space::new().width(Length::Fill),
                 action_if(
-                    "Später",
+                    s.later,
                     (!*busy).then_some(Message::Files(File::CloseModal)),
                     false,
                     p,
                 ),
                 action_if(
                     if *busy {
-                        "Lädt herunter …"
+                        s.downloading
                     } else {
-                        "Herunterladen & installieren"
+                        s.download_and_install
                     },
                     (!*busy).then_some(Message::InstallUpdate),
                     true,
@@ -1282,19 +1340,17 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal, p: Palette) -> Element<'a, Message
     if let Modal::McpInfo { copied } = modal {
         let config = crate::mcp_bridge::mcp_config_json(app.data.as_ref());
         let (status_label, status_color) = if app.bridge_active {
-            ("Aktiv (Live-Bridge bereit)", p.green)
+            (s.mcp_active_status, p.green)
         } else {
-            ("Desktop-Bridge nicht aktiv", p.warning)
+            (s.mcp_inactive_status, p.warning)
         };
         let body = column![
-            text("Lokaler MCP-Connector")
+            text(s.local_mcp_connector)
                 .font(SEMIBOLD)
                 .size(23)
                 .color(p.text),
             text(status_label).size(13).color(status_color),
-            text("Kopiere diese JSON-Konfiguration und füge sie in Claude, Codex oder Gemini ein. KI-Assistenten können damit .tns-Dateien live im Editor bearbeiten, kompilieren, speichern und das CAS-System direkt testen.")
-                .size(13)
-                .color(p.muted),
+            text(s.mcp_instructions_desc).size(13).color(p.muted),
             container(text(config).font(CODE).size(12).color(p.text))
                 .padding(10)
                 .width(Length::Fill)
@@ -1305,13 +1361,9 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal, p: Palette) -> Element<'a, Message
                 }),
             row![
                 Space::new().width(Length::Fill),
-                action("Schließen", Message::Files(File::CloseModal), false, p),
+                action(s.close, Message::Files(File::CloseModal), false, p),
                 action(
-                    if *copied {
-                        "Kopiert!"
-                    } else {
-                        "JSON kopieren"
-                    },
+                    if *copied { s.copied } else { s.copy_json },
                     Message::CopyMcpConfig,
                     true,
                     p,
@@ -1330,26 +1382,18 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal, p: Palette) -> Element<'a, Message
     }
     let (heading, label, name, submit) = match modal {
         Modal::Folder { name } | Modal::DeviceFolder { name } => {
-            ("Ordner anlegen", "Ordnername", name, "Anlegen")
+            (s.create_folder_title, s.folder_name_label, name, s.create_btn)
         }
         Modal::Move { source, name, .. } if source.folder => (
-            "Ordner verschieben oder umbenennen",
-            "Ordnername",
+            s.move_folder_title,
+            s.folder_name_label,
             name,
-            "Übernehmen",
+            s.apply_btn,
         ),
-        Modal::Move { name, .. } => (
-            "Datei verschieben oder umbenennen",
-            "Dateiname",
-            name,
-            "Übernehmen",
-        ),
-        Modal::Transfer { name, .. } => (
-            "Auf Taschenrechner übertragen",
-            "Dateiname",
-            name,
-            "Übertragen",
-        ),
+        Modal::Move { name, .. } => (s.move_file_title, s.file_name_label, name, s.apply_btn),
+        Modal::Transfer { name, .. } => {
+            (s.transfer_title, s.file_name_label, name, s.transfer_btn)
+        }
         Modal::Update { .. } | Modal::McpInfo { .. } => unreachable!(),
     };
     let mut fields = column![
@@ -1369,7 +1413,7 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal, p: Palette) -> Element<'a, Message
                         .color(p.muted),
                 )
                 .push(action(
-                    "Zielordner wählen",
+                    s.choose_destination,
                     Message::Files(File::ChooseDestination),
                     false,
                     p,
@@ -1379,14 +1423,14 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal, p: Palette) -> Element<'a, Message
             folder, replace, ..
         } => {
             fields = fields
-                .push(text("Geräteordner").size(13).color(p.muted))
+                .push(text(s.device_folder_label).size(13).color(p.muted))
                 .push(
                     input("/MyLib", folder, p)
                         .on_input(|value| Message::Files(File::EditDeviceFolder(value))),
                 )
                 .push(
                     checkbox(*replace)
-                        .label("Vorhandene Datei ausdrücklich ersetzen")
+                        .label(s.replace_existing_label)
                         .size(15)
                         .on_toggle(|value| Message::Files(File::Replace(value))),
                 );
@@ -1396,7 +1440,7 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal, p: Palette) -> Element<'a, Message
     fields = fields.push(
         row![
             Space::new().width(Length::Fill),
-            action("Abbrechen", Message::Files(File::CloseModal), false, p),
+            action(s.cancel, Message::Files(File::CloseModal), false, p),
             action(submit, Message::Files(File::Confirm), true, p),
         ]
         .spacing(8)

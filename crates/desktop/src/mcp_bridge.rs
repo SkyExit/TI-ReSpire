@@ -615,7 +615,9 @@ impl App {
                     }
                 };
                 if persist {
-                    let (rows, answer) = rows_from_execution(&exec, true);
+                    let done_label = self.language.strings().done;
+                    let (rows, answer) =
+                        rows_from_execution(&exec, effective_settings, Some(done_label));
                     self.calculator.session = run_session;
                     self.calculator.error = None;
                     self.calculator.push_entry(expression.clone(), rows, answer);
@@ -907,7 +909,7 @@ impl App {
         self.active_editor = Some(self.editors.len() - 1);
         self.page = Page::Editor;
         self.ai_activity = Some(AiActivity {
-            summary: format!("KI-Erstellung: {activity_name}.tns"),
+            summary: self.language.ai_created(&activity_name),
             can_undo: false,
             editor_id: id.clone(),
         });
@@ -993,7 +995,7 @@ impl App {
             };
             editor.select_preserving_undo(p_idx, final_d_idx);
             editor.mark_document_changed();
-            (final_d_idx, format!("KI-Änderung: {sig} aktualisiert"))
+            (final_d_idx, self.language.ai_updated(&sig))
         } else {
             if let Some(prob) = self.editors[idx].document.problems.get(p_idx)
                 && let Some(reason) = &prob.read_only
@@ -1040,7 +1042,7 @@ impl App {
             };
             editor.select_preserving_undo(p_idx, final_d_idx);
             editor.mark_document_changed();
-            (final_d_idx, format!("KI-Änderung: {sig} angelegt"))
+            (final_d_idx, self.language.ai_added(&sig))
         };
 
         self.finalize_live_edit(idx, p_idx, d_idx, action_label, save.unwrap_or(false))
@@ -1175,7 +1177,7 @@ impl App {
         self.active_editor = Some(idx);
         self.page = Page::Editor;
         self.ai_activity = Some(AiActivity {
-            summary: format!("KI-Batch: {total} Definitionen aktualisiert"),
+            summary: self.language.ai_batch(total),
             can_undo: true,
             editor_id: editor_id.clone(),
         });
@@ -1279,7 +1281,7 @@ impl App {
         self.active_editor = Some(idx);
         self.page = Page::Editor;
         self.ai_activity = Some(AiActivity {
-            summary: format!("KI-Löschung: {} entfernt", removed.routine.name),
+            summary: self.language.ai_deleted(&removed.routine.name),
             can_undo: true,
             editor_id: editor_id.clone(),
         });
@@ -1363,7 +1365,7 @@ impl App {
         self.active_editor = Some(idx);
         self.page = Page::Editor;
         self.ai_activity = Some(AiActivity {
-            summary: format!("KI-Sortierung: Problem {} neu geordnet", p_idx + 1),
+            summary: self.language.ai_reordered(p_idx + 1),
             can_undo: true,
             editor_id: editor_id.clone(),
         });
@@ -1438,7 +1440,7 @@ impl App {
             idx,
             p_idx,
             d_idx,
-            format!("KI-Patch: {sig} bearbeitet"),
+            self.language.ai_patched(&sig),
             save.unwrap_or(false),
         )
     }

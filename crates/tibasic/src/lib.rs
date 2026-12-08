@@ -2,6 +2,7 @@
 
 mod builtins;
 pub mod cas;
+mod decimal;
 mod eval;
 mod lexer;
 mod parser;
@@ -12,7 +13,9 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+pub use cas::expr::format_float;
 pub use cas::{AngleMode, CalcMode, CasSettings, ComplexFormat, SymExpr};
+pub use decimal::{normalize_calculator_input, normalize_scalar_decimal_commas};
 pub use eval::{Execution, Limits, OutputEvent, Value, evaluate, run, run_in_session, run_with_inputs};
 pub use parser::{
     Block, CompiledRoutine, Expr, ExprKind, Statement, StatementKind, parse_expression, parse_input,

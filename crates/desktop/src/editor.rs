@@ -11,6 +11,7 @@ use ti_basic::{Access, Diagnostic, Kind, Routine, compile};
 use ti_library::{Draft, DraftOrigin, Recovery};
 use ti_tns::Document;
 
+use crate::i18n::Language;
 use crate::math;
 
 pub const LINES_PER_PAGE: usize = 70;
@@ -298,13 +299,11 @@ impl Editor {
             })
     }
 
-    pub fn origin_label(&self) -> String {
+    pub fn origin_label(&self, lang: Language) -> String {
         match &self.origin {
-            DraftOrigin::New => "Neues Dokument".into(),
+            DraftOrigin::New => lang.strings().new_document.into(),
             DraftOrigin::Local(path) => display_path(path),
-            DraftOrigin::Device { path, .. } => {
-                format!("Taschenrechner: {path} (lokale Arbeitskopie)")
-            }
+            DraftOrigin::Device { path, .. } => lang.origin_device_label(path),
         }
     }
 

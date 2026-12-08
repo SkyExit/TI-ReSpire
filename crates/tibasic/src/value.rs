@@ -111,6 +111,15 @@ impl Value {
             _ => false,
         }
     }
+
+    pub fn to_real_f64(&self, settings: CasSettings) -> Option<f64> {
+        match self {
+            Self::Number(n) => n.to_f64().filter(|f| f.is_finite()),
+            Self::Float(f) => f.is_finite().then_some(*f),
+            Self::Expr(e) => e.eval_real(settings).filter(|f| f.is_finite()),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn integer(n: i64) -> Number {

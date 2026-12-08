@@ -6,6 +6,7 @@ mod device;
 mod editor;
 mod files;
 mod highlight;
+mod i18n;
 mod icon;
 mod listing;
 mod math;

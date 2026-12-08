@@ -18,6 +18,7 @@ use crate::app::{App, CODE_ID, CODE_SCROLL_ID, EditorAction as Edit, Message};
 use crate::editor::{CompileState, Editor, LINES_PER_PAGE, Mode, Template};
 use crate::files::FileAction as File;
 use crate::highlight::{TiBasicHighlightSettings, TiBasicHighlighter};
+use crate::i18n::Language;
 use crate::icon::{self, Icon};
 use crate::math;
 use crate::ui::{
@@ -33,10 +34,12 @@ const CODE_PAD_LEFT: f32 = 10.0;
 const CODE_PAD_RIGHT: f32 = 12.0;
 
 pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
+    let lang = app.language;
+    let s = lang.strings();
     let Some(editor) = app.editor() else {
         return content(column![
-            heading("Programmeditor", "", p),
-            action("Neues Dokument", Message::New, true, p)
+            heading(s.program_editor, "", p),
+            action(s.new_document, Message::New, true, p)
         ]);
     };
     let title = format!(
@@ -46,14 +49,14 @@ pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
     );
     let is_device = matches!(editor.origin, DraftOrigin::Device { .. });
     let save_label = if is_device {
-        "Kompilieren & Hochladen"
+        s.compile_and_upload
     } else {
-        "Kompilieren & Speichern"
+        s.compile_and_save
     };
     let save_all_label = if is_device {
-        "Alles kompilieren & hochladen"
+        s.compile_and_upload_all
     } else {
-        "Alles kompilieren & speichern"
+        s.compile_and_save_all
     };
     let has_definitions = editor
         .document
@@ -79,7 +82,7 @@ pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
                         p,
                     ),
                     action_if(
-                        "Rückgängig",
+                        s.undo,
                         (activity.can_undo
                             && editor.document.read_only().is_none()
                             && !app.file_busy)
@@ -88,12 +91,12 @@ pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
                         p,
                     ),
                     action_if(
-                        "Speichern",
+                        s.save,
                         (editor.dirty && can_save).then_some(Message::Files(File::SaveAll)),
                         true,
                         p,
                     ),
-                    quiet_action("OK", Message::DismissAiActivity, p),
+                    quiet_action(s.ok, Message::DismissAiActivity, p),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -111,13 +114,13 @@ pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
         });
     let file_tools = row![
         toolbar_action_if(
-            "Kopie speichern",
+            s.save_copy,
             (!app.file_busy).then_some(Message::Files(File::Save(true))),
             false,
             p,
         ),
         toolbar_action_if(
-            "Auf Gerät senden",
+            s.send_to_device,
             (!app.file_busy
                 && !app.usb_busy
                 && app.device().is_some()
@@ -138,7 +141,7 @@ pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
 
     let compile_tools = row![
         toolbar_action_if(
-            "Syntax prüfen",
+            s.check_syntax,
             editor
                 .routine()
                 .is_some()
@@ -147,7 +150,7 @@ pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
             p,
         ),
         toolbar_action_if(
-            "Alles kompilieren",
+            s.compile_all,
             has_definitions.then_some(Message::Editor(Edit::CompileAll)),
             false,
             p,
@@ -163,7 +166,7 @@ pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
     .align_y(Alignment::Center);
 
     let split = Element::new(SplitPane {
-        left: container(tree(editor, p)).clip(true).into(),
+        left: container(tree(editor, lang, p)).clip(true).into(),
         right: container(code(app, editor, p)).clip(true).into(),
         left_width: app.problems_width,
         min_left: 160.0,
@@ -183,7 +186,7 @@ pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
         .spacing(12)
         .align_y(Alignment::Center),
         row![
-            clipped_text(editor.origin_label(), SANS, 13.0, Some(p.muted), p),
+            clipped_text(editor.origin_label(lang), SANS, 13.0, Some(p.muted), p),
             compile_tools,
         ]
         .spacing(12)
@@ -526,16 +529,13 @@ impl Widget<Message, Theme, Renderer> for SplitPane<'_> {
     }
 }
 
-fn tree(editor: &Editor, p: Palette) -> Element<'_, Message> {
+fn tree(editor: &Editor, lang: Language, p: Palette) -> Element<'_, Message> {
+    let s = lang.strings();
     let mut list = Column::new().spacing(4).width(Length::Fill);
     for (number, problem) in editor.document.problems.iter().enumerate() {
         let expanded = editor.expanded_problems.contains(&number);
         let problem_active = editor.problem == number;
-        let title = if problem.title.is_empty() {
-            format!("Problem {}", problem.number)
-        } else {
-            format!("{} · {}", problem.number, problem.title)
-        };
+        let title = lang.problem_title(problem.number, &problem.title);
         let chevron = button(icon::draw(
             if expanded {
                 Icon::ChevronDown
@@ -584,7 +584,7 @@ fn tree(editor: &Editor, p: Palette) -> Element<'_, Message> {
                 && problem.read_only.is_none()
             {
                 branch = branch.push(
-                    container(text("Keine Definitionen").size(12).color(p.muted)).padding([4, 8]),
+                    container(text(s.no_definitions).size(12).color(p.muted)).padding([4, 8]),
                 );
             }
             for (index, definition) in problem.definitions.iter().enumerate() {
@@ -607,13 +607,14 @@ fn tree(editor: &Editor, p: Palette) -> Element<'_, Message> {
                     selected,
                     access,
                     compile_state,
+                    lang,
                     p,
                 ));
             }
             if problem.foreign_pages != 0 {
                 branch = branch.push(
                     container(
-                        text(format!("{} weitere Anwendungen", problem.foreign_pages))
+                        text(lang.more_applications(problem.foreign_pages))
                             .size(12)
                             .color(p.muted),
                     )
@@ -651,19 +652,19 @@ fn tree(editor: &Editor, p: Palette) -> Element<'_, Message> {
     .width(Length::Fill);
 
     let contents = column![
-        text("Probleme").font(SEMIBOLD).size(16).color(p.text),
+        text(s.problems).font(SEMIBOLD).size(16).color(p.text),
         divider(p.border),
         scrolled_tree,
         divider(p.border),
         row![
             action_if(
-                "+ Problem",
+                s.add_problem,
                 editable.then_some(Message::Editor(Edit::Problem)),
                 false,
                 p,
             ),
             action_if(
-                "+ Funktion",
+                s.add_function,
                 editable.then_some(Message::Editor(Edit::Routine)),
                 false,
                 p,
@@ -869,17 +870,19 @@ fn tree_child_item(
     selected: bool,
     access: &'static str,
     compile_state: CompileState,
+    lang: Language,
     p: Palette,
 ) -> Element<'static, Message> {
+    let s = lang.strings();
     let tone = if selected {
         Tone::Selected
     } else {
         Tone::Quiet
     };
     let (star_color, star_tip) = match compile_state {
-        CompileState::Compiled => (p.green, "Kompiliert"),
-        CompileState::Uncompiled => (p.warning, "Nicht kompiliert"),
-        CompileState::Error => (p.danger_accent, "Kompilierfehler"),
+        CompileState::Compiled => (p.green, s.compiled),
+        CompileState::Uncompiled => (p.warning, s.uncompiled),
+        CompileState::Error => (p.danger_accent, s.compile_error),
     };
     let star = tooltip(
         icon::draw(Icon::Star, 12.0, star_color),
@@ -933,6 +936,8 @@ fn tree_child_item(
 }
 
 fn code<'a>(app: &'a App, editor: &'a Editor, p: Palette) -> Element<'a, Message> {
+    let lang = app.language;
+    let s = lang.strings();
     let Some(routine) = editor.routine() else {
         let note = editor.document.read_only().or_else(|| {
             editor
@@ -942,19 +947,16 @@ fn code<'a>(app: &'a App, editor: &'a Editor, p: Palette) -> Element<'a, Message
                 .and_then(|problem| problem.read_only.as_deref())
         });
         let (title, body) = if let Some(reason) = note {
-            ("Schreibgeschütztes Dokument", reason)
+            (s.read_only_doc, reason)
         } else {
-            (
-                "Dieses Problem hat keine TI-Basic-Definition",
-                "Lege eine Funktion oder ein Programm an.",
-            )
+            (s.no_tibasic_def, s.create_func_or_prgm)
         };
         return container(
             column![
                 text(title).font(SEMIBOLD).size(23).color(p.text),
                 text(body).color(p.muted).size(14),
                 action_if(
-                    "+ Funktion",
+                    s.add_function,
                     note.is_none().then_some(Message::Editor(Edit::Routine)),
                     true,
                     p,
@@ -969,23 +971,23 @@ fn code<'a>(app: &'a App, editor: &'a Editor, p: Palette) -> Element<'a, Message
         .into();
     };
     let can_edit = editor.writable() && !app.file_busy;
-    let mut name = input("Funktionsname", &routine.name, p)
+    let mut name = input(s.function_name_placeholder, &routine.name, p)
         .font(CODE)
         .size(14);
-    let mut params = input("z. B. a, b", &editor.params, p).font(CODE).size(14);
+    let mut params = input(s.params_placeholder, &editor.params, p).font(CODE).size(14);
     if can_edit {
         name = name.on_input(|name| Message::Editor(Edit::Name(name)));
         params = params.on_input(|params| Message::Editor(Edit::Params(params)));
     }
     let metadata = row![
-        column![metadata_label("Name", p), name]
+        column![metadata_label(s.name_col, p), name]
             .spacing(4)
             .width(Length::FillPortion(2)),
-        column![metadata_label("Parameter", p), params]
+        column![metadata_label(s.params_label, p), params]
             .spacing(4)
             .width(Length::FillPortion(2)),
         column![
-            metadata_label("Typ", p),
+            metadata_label(s.type_label, p),
             row![
                 segment(
                     "Func",
@@ -1006,10 +1008,10 @@ fn code<'a>(app: &'a App, editor: &'a Editor, p: Palette) -> Element<'a, Message
         ]
         .spacing(4),
         column![
-            metadata_label("Zugriff", p),
+            metadata_label(s.access_label, p),
             row![
                 segment(
-                    "Lokal",
+                    s.local_label,
                     routine.access == Access::Local,
                     can_edit,
                     Edit::Access(Access::Local),
@@ -1039,25 +1041,25 @@ fn code<'a>(app: &'a App, editor: &'a Editor, p: Palette) -> Element<'a, Message
 
     let mode = row![
         segment(
-            "Quelltext",
+            s.source_mode,
             editor.mode == Mode::Source,
             true,
             Edit::Mode(Mode::Source),
             p,
         ),
         segment(
-            "Formeln",
+            s.formulas_mode,
             editor.mode == Mode::Inline,
             true,
             Edit::Mode(Mode::Inline),
             p,
         ),
         Space::new().width(8),
-        segment("Kopieren", false, true, Edit::Copy, p),
-        segment("Einfügen", false, can_edit, Edit::Paste, p),
+        segment(s.copy, false, true, Edit::Copy, p),
+        segment(s.paste, false, can_edit, Edit::Paste, p),
         Space::new().width(Length::Fill),
         segment(
-            "Bruch",
+            s.fraction,
             false,
             can_edit,
             Edit::Template(Template::Fraction),
@@ -1071,19 +1073,15 @@ fn code<'a>(app: &'a App, editor: &'a Editor, p: Palette) -> Element<'a, Message
     .align_y(Alignment::Center);
 
     let text_area = if editor.mode == Mode::Inline {
-        inline(editor, &routine.body, can_edit, p)
+        inline(editor, &routine.body, can_edit, lang, p)
     } else {
         source_with_gutter(editor, &routine.body, app.dark_mode, p)
     };
 
     let compile_status = match editor.current_compile_state() {
-        CompileState::Compiled => text("Kompiliert").size(12).color(p.green),
-        CompileState::Uncompiled => {
-            text("Nicht kompiliert (lokal gesichert)")
-                .size(12)
-                .color(p.warning)
-        }
-        CompileState::Error => text("Kompilierfehler").size(12).color(p.danger_accent),
+        CompileState::Compiled => text(s.compiled).size(12).color(p.green),
+        CompileState::Uncompiled => text(s.uncompiled_local).size(12).color(p.warning),
+        CompileState::Error => text(s.compile_error).size(12).color(p.danger_accent),
     };
 
     let diagnostics: Element<'a, Message> = if let Some(issue) = &editor.diagnostic {
@@ -1094,7 +1092,7 @@ fn code<'a>(app: &'a App, editor: &'a Editor, p: Palette) -> Element<'a, Message
                     .color(p.danger_accent)
                     .size(13)
                     .width(Length::Fill),
-                action("Zur Stelle", Message::Editor(Edit::Diagnostic), false, p),
+                action(s.jump_to_error, Message::Editor(Edit::Diagnostic), false, p),
                 compile_status,
             ]
             .align_y(Alignment::Center)
@@ -1115,7 +1113,7 @@ fn code<'a>(app: &'a App, editor: &'a Editor, p: Palette) -> Element<'a, Message
         row![
             row![
                 icon::draw(Icon::Check, 14.0, p.green),
-                text("Syntax gültig")
+                text(s.syntax_valid)
                     .font(SEMIBOLD)
                     .color(p.green)
                     .size(14),
@@ -1129,7 +1127,7 @@ fn code<'a>(app: &'a App, editor: &'a Editor, p: Palette) -> Element<'a, Message
         .into()
     } else if !editor.writable() {
         row![
-            text("Diese Definition ist schreibgeschützt (Kopieren möglich)")
+            text(s.readonly_def_hint)
                 .color(p.muted)
                 .size(13)
                 .width(Length::Fill),
@@ -1143,7 +1141,7 @@ fn code<'a>(app: &'a App, editor: &'a Editor, p: Palette) -> Element<'a, Message
             Mode::Source => editor.source.cursor().position.line,
         };
         row![
-            text(format!("Zeile {}", line + 1))
+            text(lang.line_number(line + 1))
                 .size(13)
                 .color(p.muted)
                 .width(Length::Fill),
@@ -1154,7 +1152,7 @@ fn code<'a>(app: &'a App, editor: &'a Editor, p: Palette) -> Element<'a, Message
     };
     let title = row![
         clipped_text(routine.signature(), CODE, 17.0, Some(p.text), p),
-        action("Lokal testen", Message::Editor(Edit::Try), false, p),
+        action(s.test_locally, Message::Editor(Edit::Try), false, p),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -1203,8 +1201,10 @@ fn inline<'a>(
     editor: &'a Editor,
     source: &'a str,
     editable: bool,
+    lang: Language,
     p: Palette,
 ) -> Element<'a, Message> {
+    let s = lang.strings();
     let selected_page = editor.selected_line / LINES_PER_PAGE;
     let count = editor.line_count();
     let first = selected_page * LINES_PER_PAGE;
@@ -1252,13 +1252,13 @@ fn inline<'a>(
 
     let nav = row![
         action_if(
-            "+ Zeile",
+            s.add_line,
             editable.then_some(Message::Editor(Edit::AddLine(editor.selected_line))),
             false,
             p,
         ),
         action_if(
-            "Zeile entfernen",
+            s.remove_line,
             editable.then_some(Message::Editor(Edit::DeleteLine)),
             false,
             p,
@@ -1268,7 +1268,7 @@ fn inline<'a>(
     .spacing(5);
     let nav = if editable && editor.selected_fraction.is_some() {
         nav.push(action(
-            "Bruch entfernen",
+            s.remove_fraction,
             Message::Editor(Edit::DeleteFraction),
             false,
             p,
@@ -1278,7 +1278,7 @@ fn inline<'a>(
     };
     let nav = if count > LINES_PER_PAGE {
         nav.push(action_if(
-            "‹ Zeilen",
+            s.prev_lines,
             (selected_page > 0).then_some(Message::Editor(Edit::Line(
                 selected_page.saturating_sub(1) * LINES_PER_PAGE,
             ))),
@@ -1286,7 +1286,7 @@ fn inline<'a>(
             p,
         ))
         .push(action_if(
-            "Zeilen ›",
+            s.next_lines,
             ((selected_page + 1) * LINES_PER_PAGE < count).then_some(Message::Editor(Edit::Line(
                 (selected_page + 1) * LINES_PER_PAGE,
             ))),

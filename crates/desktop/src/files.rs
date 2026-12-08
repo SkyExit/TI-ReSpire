@@ -165,13 +165,15 @@ impl App {
         {
             return Task::none();
         }
-        let dialog = || rfd::AsyncFileDialog::new().add_filter("TI-Nspire-Dokumente", &["tns"]);
+        let s = self.language.strings();
+        let filter_label = s.dialog_filter_tns;
+        let dialog = move || rfd::AsyncFileDialog::new().add_filter(filter_label, &["tns"]);
         match action {
             FileAction::ChooseLibrary => {
                 let initial = self.folder.clone();
+                let title = s.dialog_library_folder;
                 Task::future(async move {
-                    let pick =
-                        rfd::AsyncFileDialog::new().set_title("Ordner der lokalen Bibliothek");
+                    let pick = rfd::AsyncFileDialog::new().set_title(title);
                     let pick = if let Some(path) = initial {
                         pick.set_directory(path)
                     } else {
@@ -312,13 +314,10 @@ impl App {
                 let Some((library, folder)) = self.library.clone().zip(self.folder.clone()) else {
                     return Task::none();
                 };
+                let title = s.dialog_import_title;
                 self.file_busy = true;
                 Task::future(async move {
-                    let result = match dialog()
-                        .set_title("In Bibliothek importieren")
-                        .pick_file()
-                        .await
-                    {
+                    let result = match dialog().set_title(title).pick_file().await {
                         Some(handle) => {
                             let from = handle.path().to_owned();
                             blocking::unblock(move || {
@@ -335,6 +334,7 @@ impl App {
                 })
             }
             FileAction::Export(source) => {
+                let title = s.dialog_export_title;
                 self.file_busy = true;
                 Task::future(async move {
                     let name = source
@@ -342,7 +342,7 @@ impl App {
                         .unwrap_or(source.as_os_str())
                         .to_string_lossy();
                     let result = match dialog()
-                        .set_title("TNS exportieren")
+                        .set_title(title)
                         .set_file_name(name.as_ref())
                         .save_file()
                         .await
@@ -456,12 +456,14 @@ impl App {
             FileResult::Copy(result) => {
                 self.file_busy = false;
                 match result {
-                    Ok(Some(path)) => self.success(format!(
-                        "Gespeichert: {}",
-                        path.file_name()
+                    Ok(Some(path)) => {
+                        let file_name = path
+                            .file_name()
                             .unwrap_or(path.as_os_str())
                             .to_string_lossy()
-                    )),
+                            .into_owned();
+                        self.success(self.language.saved_notice(&file_name));
+                    }
                     Ok(None) => {}
                     Err(error) => self.error(error),
                 }
@@ -501,11 +503,13 @@ impl App {
                         if uncompiled > 0
                             && let Some(routine) = saved.compiled_routine
                         {
-                            self.success(format!(
-                                "{file_name} gespeichert ({routine} kompiliert, {uncompiled} weitere noch nicht kompiliert)"
+                            self.success(self.language.saved_partial_notice(
+                                &file_name,
+                                &routine,
+                                uncompiled,
                             ));
                         } else {
-                            self.success(format!("{file_name} kompiliert und gespeichert"));
+                            self.success(self.language.saved_compiled_notice(&file_name));
                         }
                         return self.refresh_local();
                     }
@@ -604,9 +608,7 @@ impl App {
                             }
                         }
                         self.persist_editor_state(&editor_id);
-                        self.error(
-                            "Lokal kompiliert (Arbeitskopie gespeichert), aber kein passender CX II verbunden – Gerät anschließen und erneut speichern zum Hochladen.",
-                        );
+                        self.error(self.language.strings().device_compiled_offline_error);
                     }
                     Err(error) => return self.save_error(error),
                 }
@@ -697,12 +699,11 @@ impl App {
         let report = editor.compile_all();
         if let Some((p_idx, _, routine, diag)) = report.first_error {
             let focus_task = crate::app::focus_diagnostic_task(editor);
-            self.error(format!(
-                "{} Kompilierfehler – Problem {} · {} · {}",
+            self.error(self.language.compile_errors_notice(
                 report.error_count,
                 p_idx + 1,
-                routine,
-                diag
+                &routine,
+                &diag,
             ));
             return Task::batch([focus_task, self.mark_autosave_dirty()]);
         }
@@ -723,11 +724,15 @@ impl App {
             if copy {
                 let bytes = editor.document.original_shared();
                 let name = editor.name.clone();
+                let s = self.language.strings();
+                let filter_label = s.dialog_filter_tns;
+                let title = s.dialog_save_readonly_copy;
+                let ext_err = s.tns_extension_error;
                 self.file_busy = true;
                 return Task::future(async move {
                     let handle = rfd::AsyncFileDialog::new()
-                        .add_filter("TI-Nspire-Dokumente", &["tns"])
-                        .set_title("Originaldatei als Kopie speichern")
+                        .add_filter(filter_label, &["tns"])
+                        .set_title(title)
                         .set_file_name(format!("{name}.tns"))
                         .save_file()
                         .await;
@@ -736,7 +741,7 @@ impl App {
                             let destination = tns_path(handle.path());
                             blocking::unblock(move || {
                                 if !ti_library::is_tns(&destination) {
-                                    return Err("Der Dateiname muss mit .tns enden".into());
+                                    return Err(ext_err.into());
                                 }
                                 let expected = dialog_expected(&destination)?;
                                 ti_library::save(&destination, &bytes, expected)
@@ -761,10 +766,8 @@ impl App {
         let mut compiled_routine = None;
         if let Some(routine) = editor.routine().cloned() {
             if active_p != 0 && routine.access != ti_basic::Access::Local {
-                return self.save_error(SaveFailure::Message(format!(
-                    "{} muss für LibPub oder LibPriv ins erste Problem",
-                    routine.name
-                )));
+                let msg = self.language.lib_access_first_problem_error(&routine.name);
+                return self.save_error(SaveFailure::Message(msg));
             }
             if let Err(diagnostic) = ti_basic::compile(&routine) {
                 return self.save_error(SaveFailure::Compile {
@@ -808,6 +811,13 @@ impl App {
         let name = editor.name.clone();
         let folder = self.folder.clone().filter(|p| p.is_dir());
         let id = editor.id.clone();
+        let s = self.language.strings();
+        let filter_label = s.dialog_filter_tns;
+        let dialog_title = if copy {
+            s.dialog_save_copy
+        } else {
+            s.dialog_save_tns
+        };
         self.file_busy = true;
         Task::future(async move {
             if let Some(path) = local {
@@ -826,12 +836,8 @@ impl App {
                 return Message::FileResult(FileResult::Save(result));
             }
             let pick = rfd::AsyncFileDialog::new()
-                .add_filter("TI-Nspire-Dokumente", &["tns"])
-                .set_title(if copy {
-                    "Kopie speichern"
-                } else {
-                    "TNS speichern"
-                })
+                .add_filter(filter_label, &["tns"])
+                .set_title(dialog_title)
                 .set_file_name(format!("{name}.tns"));
             let pick = if let Some(folder) = folder {
                 pick.set_directory(folder)

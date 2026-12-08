@@ -31,7 +31,12 @@ impl CalcValue {
 
 #[derive(Debug, Clone)]
 pub enum CalcRow {
-    Request { prompt: String, answer: String },
+    Request {
+        prompt: String,
+        answer: String,
+        solved: Option<String>,
+        insert: Option<String>,
+    },
     Text(String),
     Math(CalcValue),
 }
@@ -77,17 +82,169 @@ pub struct CalcOutput {
     pub need_input: Option<PendingRequest>,
 }
 
+pub fn format_scientific_canonical(value: f64) -> String {
+    let v = if value == 0.0 { 0.0 } else { value };
+    format!("{v:.4E}")
+}
+
+pub fn format_scientific_display(canonical: &str, decimal_comma: bool) -> String {
+    if decimal_comma {
+        canonical.replace('.', ",")
+    } else {
+        canonical.to_owned()
+    }
+}
+
+pub fn is_plain_number_literal(raw: &str) -> bool {
+    let s = raw.trim();
+    let s = s.strip_prefix(['+', '-', '−']).unwrap_or(s);
+    if s.is_empty() {
+        return false;
+    }
+    let (mantissa, exp) = match s.find(['e', 'E']) {
+        Some(idx) => (&s[..idx], Some(&s[idx + 1..])),
+        None => (s, None),
+    };
+    if let Some(exp) = exp {
+        let exp_digits = exp.strip_prefix(['+', '-', '−']).unwrap_or(exp);
+        if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    let sep_count = mantissa.bytes().filter(|&b| b == b'.' || b == b',').count();
+    if sep_count > 1 {
+        return false;
+    }
+    let digit_count = mantissa.bytes().filter(u8::is_ascii_digit).count();
+    digit_count > 0 && digit_count + sep_count == mantissa.len()
+}
+
+pub fn format_insert_scalar(value: &Value, f: f64) -> String {
+    if let Value::Number(r) = value {
+        if r.is_integer() {
+            return r.numer().to_string();
+        }
+        return format!("({}/{})", r.numer(), r.denom());
+    }
+    let v = if f == 0.0 { 0.0 } else { f };
+    let formatted = ti_basic::format_float(v);
+    clean_float_string(&formatted)
+}
+
+fn clean_float_string(s: &str) -> String {
+    if let Some(stripped) = s.strip_suffix('.')
+        && !stripped.is_empty()
+        && stripped
+            .strip_prefix('-')
+            .unwrap_or(stripped)
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+    {
+        return stripped.to_owned();
+    }
+    s.to_owned()
+}
+
+fn clean_insert_expr(rhs: &str) -> String {
+    let trimmed = rhs.trim();
+    clean_float_string(trimmed)
+}
+
+fn is_valid_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && chars.all(|c| c.is_alphanumeric() || c == '_')
+}
+
+fn parse_var_assignment(clause: &str) -> Option<(String, String)> {
+    let (lhs, rhs) = clause.split_once('=')?;
+    let var = lhs.trim();
+    let rhs = rhs.trim();
+    if !is_valid_var_name(var)
+        || rhs.is_empty()
+        || rhs.starts_with('=')
+        || rhs.eq_ignore_ascii_case("undef")
+        || rhs.eq_ignore_ascii_case("true")
+        || rhs.eq_ignore_ascii_case("false")
+    {
+        return None;
+    }
+    Some((clause.trim().to_owned(), clean_insert_expr(rhs)))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClickableMath {
+    Clauses {
+        sep: &'static str,
+        items: Vec<(String, String)>,
+    },
+    Single(String),
+    None,
+}
+
+pub fn extract_clickable_math(text: &str) -> ClickableMath {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("undef")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("false")
+    {
+        return ClickableMath::None;
+    }
+    for sep in [" or ", " and "] {
+        if trimmed.contains(sep) {
+            let parts: Option<Vec<(String, String)>> = trimmed
+                .split(sep)
+                .map(parse_var_assignment)
+                .collect();
+            if let Some(items) = parts
+                && !items.is_empty()
+            {
+                return ClickableMath::Clauses { sep, items };
+            }
+        }
+    }
+    if let Some((clause, insert)) = parse_var_assignment(trimmed) {
+        return ClickableMath::Clauses {
+            sep: "",
+            items: vec![(clause, insert)],
+        };
+    }
+    ClickableMath::Single(clean_insert_expr(trimmed))
+}
+
+pub fn extract_text_numeric_assignment(line: &str) -> Option<(String, String)> {
+    let (clause, rhs) = parse_var_assignment(line)?;
+    is_plain_number_literal(&rhs).then_some((clause, rhs))
+}
+
 pub fn rows_from_execution(
     output: &ti_basic::Execution,
-    include_done: bool,
+    settings: ti_basic::CasSettings,
+    done_label: Option<&str>,
 ) -> (Vec<CalcRow>, Option<String>) {
     let mut rows = Vec::new();
     for event in &output.events {
         match event {
-            OutputEvent::Request { prompt, input, .. } => {
+            OutputEvent::Request {
+                prompt,
+                input,
+                value,
+                ..
+            } => {
+                let (solved, insert) = if let Some(f) = value.to_real_f64(settings) {
+                    let solved = (!is_plain_number_literal(input))
+                        .then(|| format_scientific_canonical(f));
+                    let insert = Some(format_insert_scalar(value, f));
+                    (solved, insert)
+                } else {
+                    (None, None)
+                };
                 rows.push(CalcRow::Request {
                     prompt: prompt.clone(),
                     answer: input.clone(),
+                    solved,
+                    insert,
                 });
             }
             OutputEvent::Disp(values) => {
@@ -114,8 +271,10 @@ pub fn rows_from_execution(
             rows.push(CalcRow::Math(CalcValue::new(value.clone())));
         }
     }
-    if include_done && rows.is_empty() {
-        rows.push(CalcRow::Text("Fertig".into()));
+    if let Some(done) = done_label
+        && rows.is_empty()
+    {
+        rows.push(CalcRow::Text(done.to_owned()));
     }
     (rows, answer)
 }
@@ -155,6 +314,7 @@ pub enum Action {
     RunApprox,
     Stop,
     Reuse(String),
+    InsertResult(String),
     CycleAngleMode,
     CycleCalcMode,
     CycleComplexFormat,
@@ -252,9 +412,17 @@ impl Calculator {
                     .rows
                     .into_iter()
                     .map(|row| match row {
-                        CalculatorHistoryRow::Request { prompt, answer } => {
-                            CalcRow::Request { prompt, answer }
-                        }
+                        CalculatorHistoryRow::Request {
+                            prompt,
+                            answer,
+                            solved,
+                            insert,
+                        } => CalcRow::Request {
+                            prompt,
+                            answer,
+                            solved,
+                            insert,
+                        },
                         CalculatorHistoryRow::Text { text } => CalcRow::Text(text),
                         CalculatorHistoryRow::Math { text } => CalcRow::Math(CalcValue::new(text)),
                     })
@@ -274,9 +442,16 @@ impl Calculator {
                     .rows
                     .iter()
                     .map(|row| match row {
-                        CalcRow::Request { prompt, answer } => CalculatorHistoryRow::Request {
+                        CalcRow::Request {
+                            prompt,
+                            answer,
+                            solved,
+                            insert,
+                        } => CalculatorHistoryRow::Request {
                             prompt: prompt.clone(),
                             answer: answer.clone(),
+                            solved: solved.clone(),
+                            insert: insert.clone(),
                         },
                         CalcRow::Text(text) => CalculatorHistoryRow::Text { text: text.clone() },
                         CalcRow::Math(val) => CalculatorHistoryRow::Math {
@@ -540,6 +715,21 @@ impl App {
                 calc.replace(&source);
                 calc.history = None;
             }
+            Action::InsertResult(value) => {
+                if let Some(req) = &mut calc.pending_request {
+                    if !req.answer_input.is_empty() && value.starts_with('-') {
+                        req.answer_input.push_str(&format!("({value})"));
+                    } else {
+                        req.answer_input.push_str(&value);
+                    }
+                    return Task::batch([
+                        iced::widget::operation::focus(PROMPT_INPUT_ID),
+                        iced::widget::operation::move_cursor_to_end(PROMPT_INPUT_ID),
+                    ]);
+                }
+                calc.insert(value);
+                return iced::widget::operation::focus(INPUT_ID);
+            }
             Action::Letter(letter) => {
                 let letter = if calc.shift {
                     letter.to_ascii_uppercase()
@@ -711,6 +901,9 @@ impl App {
         if approx_override {
             session.settings.calc_mode = CalcMode::Approx;
         }
+        let eval_settings = session.settings;
+        let normalized = ti_basic::normalize_calculator_input(&input);
+        let done_label = self.language.strings().done;
         let cancel = Arc::new(AtomicBool::new(false));
         let calc = &mut self.calculator;
         if collected_inputs.is_empty() {
@@ -728,7 +921,7 @@ impl App {
         Task::perform(
             blocking::unblock(move || {
                 match run_in_session(
-                    &input,
+                    &normalized,
                     &libraries,
                     &mut session,
                     &collected_inputs,
@@ -739,7 +932,8 @@ impl App {
                         if approx_override {
                             session.settings.calc_mode = original_calc_mode;
                         }
-                        let (rows, answer) = rows_from_execution(&output, true);
+                        let (rows, answer) =
+                            rows_from_execution(&output, eval_settings, Some(done_label));
                         Message::Output(CalcOutput {
                             generation,
                             input,
@@ -751,7 +945,8 @@ impl App {
                         })
                     }
                     Ok(RunOutcome::NeedsInput { prompt, partial }) => {
-                        let (partial_rows, _) = rows_from_execution(&partial, false);
+                        let (partial_rows, _) =
+                            rows_from_execution(&partial, eval_settings, None);
                         Message::Output(CalcOutput {
                             generation,
                             input: input.clone(),
@@ -870,16 +1065,18 @@ mod tests {
                 ]),
             ],
         };
-        let (rows, answer) = rows_from_execution(&exec, true);
+        let (rows, answer) = rows_from_execution(&exec, ti_basic::CasSettings::default(), Some("Fertig"));
         assert!(answer.is_none());
         assert_eq!(rows.len(), 4);
         assert!(matches!(
             &rows[0],
-            CalcRow::Request { prompt, answer } if prompt == "Delta-v [m/s]" && answer == "x"
+            CalcRow::Request { prompt, answer, solved: None, insert: None }
+                if prompt == "Delta-v [m/s]" && answer == "x"
         ));
         assert!(matches!(
             &rows[1],
-            CalcRow::Request { prompt, answer } if prompt == "Spezifischer Impuls [s]" && answer == "300"
+            CalcRow::Request { prompt, answer, solved: None, insert: None }
+                if prompt == "Spezifischer Impuls [s]" && answer == "300"
         ));
         assert!(matches!(&rows[2], CalcRow::Text(s) if s == "Ergebnis [m/s]"));
         assert!(matches!(&rows[3], CalcRow::Text(s) if s == "x=42"));
@@ -895,6 +1092,8 @@ mod tests {
                     CalcRow::Request {
                         prompt: format!("P{i}"),
                         answer: format!("{i}"),
+                        solved: Some("1.2300E-5".into()),
+                        insert: Some("1.23E-5".into()),
                     },
                     CalcRow::Text(format!("Zeile {}", "a".repeat(200))),
                     CalcRow::Math(CalcValue::new(format!("{i}/2"))),
@@ -912,6 +1111,11 @@ mod tests {
         assert_eq!(restored.results.len(), MAX_CALCULATOR_HISTORY);
         assert_eq!(restored.results[0].input, "f(54)");
         assert_eq!(restored.results[0].rows.len(), 3);
+        assert!(matches!(
+            &restored.results[0].rows[0],
+            CalcRow::Request { solved: Some(s), insert: Some(ins), .. }
+                if s == "1.2300E-5" && ins == "1.23E-5"
+        ));
     }
 
     #[test]
@@ -936,10 +1140,14 @@ mod tests {
                 CalcRow::Request {
                     prompt: "Druck [bar]".into(),
                     answer: "70".into(),
+                    solved: None,
+                    insert: Some("70".into()),
                 },
                 CalcRow::Request {
                     prompt: "Massenstrom [kg/s]".into(),
                     answer: "x".into(),
+                    solved: None,
+                    insert: None,
                 },
                 CalcRow::Math(CalcValue::new("x=123".into())),
             ],
@@ -995,5 +1203,163 @@ mod tests {
         assert!(app.calculator.session.variables().is_empty());
         assert!(app.calculator.answer.is_none());
         assert_eq!(app.calculator.results.len(), 1);
+    }
+
+    #[test]
+    fn scientific_formatting_plain_literals_and_request_solving() {
+        assert_eq!(format_scientific_canonical(70240.0), "7.0240E4");
+        assert_eq!(format_scientific_canonical(0.000012345), "1.2345E-5");
+        assert_eq!(format_scientific_canonical(-0.0), "0.0000E0");
+        assert_eq!(
+            format_scientific_display("1.2345E-5", true),
+            "1,2345E-5"
+        );
+        assert_eq!(
+            format_scientific_display("1.2345E-5", false),
+            "1.2345E-5"
+        );
+
+        assert!(is_plain_number_literal("1,26"));
+        assert!(is_plain_number_literal(" -1.26E-5 "));
+        assert!(!is_plain_number_literal("0.7024*10^5"));
+        assert!(!is_plain_number_literal("1/3"));
+        assert!(!is_plain_number_literal("25+273.15"));
+        assert!(!is_plain_number_literal("a"));
+
+        let exec = ti_basic::Execution {
+            result: None,
+            display: Vec::new(),
+            events: vec![
+                OutputEvent::Request {
+                    prompt: "Druck [Pa]".into(),
+                    variable: "p1".into(),
+                    input: "0.7024*10^5".into(),
+                    value: Value::Float(70240.0),
+                },
+                OutputEvent::Request {
+                    prompt: "Faktor".into(),
+                    variable: "k1".into(),
+                    input: "1,26".into(),
+                    value: Value::Float(1.26),
+                },
+                OutputEvent::Request {
+                    prompt: "Gesucht".into(),
+                    variable: "v1".into(),
+                    input: "x".into(),
+                    value: Value::Expr(ti_basic::SymExpr::Var("x".into())),
+                },
+                OutputEvent::Request {
+                    prompt: "Name".into(),
+                    variable: "s1".into(),
+                    input: "0.7024*10^5".into(),
+                    value: Value::Text("0.7024*10^5".into()),
+                },
+            ],
+        };
+        let (rows, _) = rows_from_execution(&exec, ti_basic::CasSettings::default(), Some("Done"));
+        assert!(matches!(
+            &rows[0],
+            CalcRow::Request {
+                solved: Some(s),
+                insert: Some(ins),
+                ..
+            } if s == "7.0240E4" && ins == "70240"
+        ));
+        assert!(matches!(
+            &rows[1],
+            CalcRow::Request {
+                solved: None,
+                insert: Some(ins),
+                ..
+            } if ins == "1.26"
+        ));
+        assert!(matches!(
+            &rows[2],
+            CalcRow::Request {
+                solved: None,
+                insert: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &rows[3],
+            CalcRow::Request {
+                solved: None,
+                insert: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn extract_clickable_math_and_insert_result_behavior() {
+        assert_eq!(
+            extract_clickable_math("x=70240."),
+            ClickableMath::Clauses {
+                sep: "",
+                items: vec![("x=70240.".into(), "70240".into())],
+            }
+        );
+        assert_eq!(
+            extract_clickable_math("x=-2 or x=3.5"),
+            ClickableMath::Clauses {
+                sep: " or ",
+                items: vec![
+                    ("x=-2".into(), "-2".into()),
+                    ("x=3.5".into(), "3.5".into()),
+                ],
+            }
+        );
+        assert_eq!(
+            extract_clickable_math("x=1 and y=2"),
+            ClickableMath::Clauses {
+                sep: " and ",
+                items: vec![
+                    ("x=1".into(), "1".into()),
+                    ("y=2".into(), "2".into()),
+                ],
+            }
+        );
+        assert_eq!(
+            extract_clickable_math("123."),
+            ClickableMath::Single("123".into())
+        );
+        assert_eq!(extract_clickable_math("undef"), ClickableMath::None);
+        assert_eq!(extract_clickable_math("false"), ClickableMath::None);
+        assert_eq!(
+            extract_text_numeric_assignment("x=42"),
+            Some(("x=42".into(), "42".into()))
+        );
+        assert_eq!(extract_text_numeric_assignment("Ergebnis: x=42"), None);
+
+        let lib = tempfile::tempdir().unwrap();
+        let mut app = App::test_app(lib.path());
+
+        // Inserts into main calculator input when no prompt is open.
+        let _ = app.calculate(Action::InsertResult("70240".into()));
+        assert_eq!(app.calculator.expression(), "70240");
+
+        // Inserts into pending Request prompt; negative values are parenthesized when appended.
+        app.calculator.pending_request = Some(PendingRequest {
+            expression: "f()".into(),
+            prompt: "Wert".into(),
+            variable: "v1".into(),
+            is_string: false,
+            collected_inputs: Vec::new(),
+            partial_rows: Vec::new(),
+            answer_input: String::new(),
+            approx_override: false,
+        });
+        let _ = app.calculate(Action::InsertResult("-5".into()));
+        assert_eq!(
+            app.calculator.pending_request.as_ref().unwrap().answer_input,
+            "-5"
+        );
+        app.calculator.pending_request.as_mut().unwrap().answer_input = "2*".into();
+        let _ = app.calculate(Action::InsertResult("-5".into()));
+        assert_eq!(
+            app.calculator.pending_request.as_ref().unwrap().answer_input,
+            "2*(-5)"
+        );
     }
 }

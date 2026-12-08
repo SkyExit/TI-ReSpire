@@ -14,6 +14,7 @@ use ti_usb::{Device, DeviceId, DevicePath};
 use crate::calculator::{self, CalcOutput, Calculator, PROMPT_INPUT_ID};
 use crate::editor::{Editor, Field, Mode, Template, stem};
 use crate::files::{FileAction, FileResult, Modal};
+use crate::i18n::Language;
 use crate::listing::{DeviceEntry, Listing, LocalEntry};
 use crate::mcp_bridge::{self, BridgeEvent};
 use crate::{math, perf, updates};
@@ -88,6 +89,7 @@ pub enum Message {
     Editor(EditorAction),
     ResizeProblems(f32),
     ToggleTheme,
+    SetLanguage(Language),
     Calculator(calculator::Action),
     Search(String),
     Scroll(usize, usize),
@@ -159,6 +161,7 @@ pub struct App {
     pub active_editor: Option<usize>,
     pub problems_width: f32,
     pub dark_mode: bool,
+    pub language: Language,
     pub calculator: Calculator,
     pub notice: Option<Notice>,
     pub modal: Option<Modal>,
@@ -192,6 +195,11 @@ impl App {
             .as_ref()
             .and_then(|data| data.dark_mode().ok())
             .unwrap_or(false);
+        let language = data
+            .as_ref()
+            .and_then(|data| data.language().ok().flatten())
+            .map(|code| Language::from_code(&code))
+            .unwrap_or_default();
         let (editors, active_editor, page) = data
             .as_ref()
             .map(restore_session)
@@ -231,6 +239,7 @@ impl App {
             active_editor,
             problems_width: 230.0,
             dark_mode,
+            language,
             calculator,
             notice,
             modal: None,
@@ -429,6 +438,15 @@ impl App {
                     && let Err(error) = data.set_dark_mode(self.dark_mode)
                 {
                     self.error(format!("Design-Einstellung: {error}"));
+                }
+                Task::none()
+            }
+            Message::SetLanguage(language) => {
+                self.language = language;
+                if let Some(data) = &self.data
+                    && let Err(error) = data.set_language(language.code())
+                {
+                    self.error(error.to_string());
                 }
                 Task::none()
             }
@@ -936,27 +954,18 @@ impl App {
                 if let Some((p_idx, d_idx, routine, diag)) = report.first_error {
                     let focus_task = focus_diagnostic_task(editor);
                     let _ = d_idx;
-                    self.error(format!(
-                        "{} Kompilierfehler – Problem {} · {} · {}",
+                    self.error(self.language.compile_errors_notice(
                         report.error_count,
                         p_idx + 1,
-                        routine,
-                        diag
+                        &routine,
+                        &diag,
                     ));
                     return Task::batch([focus_task, self.mark_autosave_dirty()]);
                 }
                 if report.total == 0 {
-                    self.success("Keine Definitionen zum Kompilieren vorhanden");
-                } else if dirty {
-                    self.success(format!(
-                        "Alle {} Definitionen erfolgreich kompiliert (noch nicht gespeichert)",
-                        report.compiled
-                    ));
+                    self.success(self.language.strings().no_defs_to_compile);
                 } else {
-                    self.success(format!(
-                        "Alle {} Definitionen erfolgreich kompiliert",
-                        report.compiled
-                    ));
+                    self.success(self.language.compiled_all_notice(report.compiled, dirty));
                 }
                 return self.mark_autosave_dirty();
             }
@@ -1248,6 +1257,7 @@ impl App {
             active_editor: None,
             problems_width: 230.0,
             dark_mode: false,
+            language: Language::German,
             calculator: Calculator::default(),
             notice: None,
             modal: None,

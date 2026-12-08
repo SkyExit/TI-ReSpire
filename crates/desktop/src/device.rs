@@ -137,7 +137,7 @@ impl App {
         compiled_routine: Option<String>,
     ) -> Task<Message> {
         if self.usb_busy {
-            self.error("USB-Vorgang läuft bereits");
+            self.error(self.language.strings().usb_busy_error);
             return Task::none();
         }
         let Some(editor) = self.editor() else {
@@ -269,7 +269,7 @@ impl App {
             return Task::none();
         }
         if self.device().is_none() {
-            self.error("Schließe einen TI-Nspire CX II per USB an");
+            self.error(self.language.strings().connect_cx_usb_error);
             return Task::none();
         }
         let target = match &editor.origin {
@@ -441,17 +441,11 @@ impl App {
             );
             self.persist_editor_state(&upload.editor_id);
         }
-        let library_note = if upload.library && upload.path.parent() == DevicePath::library() {
-            " · Auf dem Gerät „Bibliotheken aktualisieren“ wählen."
-        } else {
-            ""
-        };
-        let backup = upload.backup.map_or_else(String::new, |path| {
-            format!(" · Sicherung: {}", path.display())
-        });
-        self.success(format!(
-            "{} übertragen und zurückgelesen{library_note}{backup}",
-            upload.path
+        let with_library_note = upload.library && upload.path.parent() == DevicePath::library();
+        self.success(self.language.transfer_success_notice(
+            &upload.path,
+            with_library_note,
+            upload.backup.as_deref(),
         ));
         if self.page == Page::Device {
             self.refresh_device()

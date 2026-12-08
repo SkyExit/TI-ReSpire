@@ -938,14 +938,15 @@ impl Runtime<'_> {
                 let value = if is_str {
                     Value::Text(raw_input.clone())
                 } else {
-                    let parsed = parse_expression(raw_input).map_err(|diag| {
+                    let normalized = crate::normalize_scalar_decimal_commas(raw_input);
+                    let parsed = parse_expression(&normalized).map_err(|diag| {
                         error(format!(
                             "Ungültige Eingabe '{raw_input}' für Request \"{prompt}\": {}",
                             diag.message
                         ))
                     })?;
                     let v = self
-                        .expr(raw_input, &parsed, &mut Frame::default())
+                        .expr(&normalized, &parsed, &mut Frame::default())
                         .map_err(|diag| {
                             error(format!(
                                 "Ungültige Eingabe '{raw_input}' für Request \"{prompt}\": {}",

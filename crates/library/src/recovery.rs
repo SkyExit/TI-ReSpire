@@ -33,7 +33,14 @@ pub const MAX_CALCULATOR_HISTORY: usize = 50;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CalculatorHistoryRow {
-    Request { prompt: String, answer: String },
+    Request {
+        prompt: String,
+        answer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        solved: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        insert: Option<String>,
+    },
     Text { text: String },
     Math { text: String },
 }
@@ -196,6 +203,8 @@ struct Preferences {
     library: Option<PathBuf>,
     #[serde(default)]
     dark_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    language: Option<String>,
 }
 
 impl AppData {
@@ -284,6 +293,16 @@ impl AppData {
     pub fn set_dark_mode(&self, dark_mode: bool) -> Result<()> {
         let mut prefs = self.preferences()?;
         prefs.dark_mode = dark_mode;
+        self.save_preferences(&prefs)
+    }
+
+    pub fn language(&self) -> Result<Option<String>> {
+        Ok(self.preferences()?.language)
+    }
+
+    pub fn set_language(&self, language: &str) -> Result<()> {
+        let mut prefs = self.preferences()?;
+        prefs.language = Some(language.to_owned());
         self.save_preferences(&prefs)
     }
 
@@ -689,7 +708,42 @@ mod tests {
         let other = root.path().join("other-lib");
         data.set_library(&other).unwrap();
         assert!(data.dark_mode().unwrap());
+        assert_eq!(data.library().unwrap(), Some(other.clone()));
+
+        assert_eq!(data.language().unwrap(), None);
+        data.set_language("en").unwrap();
+        assert_eq!(data.language().unwrap(), Some("en".to_owned()));
+        assert!(data.dark_mode().unwrap());
         assert_eq!(data.library().unwrap(), Some(other));
+    }
+
+    #[test]
+    fn calculator_history_request_row_backward_compatibility() {
+        let legacy = br#"[{"input":"f()","rows":[{"kind":"request","prompt":"P","answer":"1/2"}]}]"#;
+        let entries: Vec<CalculatorHistoryEntry> = serde_json::from_slice(legacy).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].rows[0],
+            CalculatorHistoryRow::Request {
+                prompt: "P".into(),
+                answer: "1/2".into(),
+                solved: None,
+                insert: None,
+            }
+        );
+
+        let modern = vec![CalculatorHistoryEntry {
+            input: "f()".into(),
+            rows: vec![CalculatorHistoryRow::Request {
+                prompt: "P".into(),
+                answer: "0.7024*10^5".into(),
+                solved: Some("7.0240E4".into()),
+                insert: Some("70240".into()),
+            }],
+        }];
+        let json = serde_json::to_vec(&modern).unwrap();
+        let decoded: Vec<CalculatorHistoryEntry> = serde_json::from_slice(&json).unwrap();
+        assert_eq!(decoded, modern);
     }
 
     #[test]

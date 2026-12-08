@@ -1,12 +1,17 @@
 use iced::keyboard::{Key, key::Named};
 use iced::widget::{
     Column, Row, Space, button, column, container, row, scrollable, text, text_editor, text_input,
+    tooltip,
 };
 use iced::{Alignment, Border, Color, Element, Length, color};
 use text_editor::{Binding, KeyPress, Motion};
 
 use crate::app::{App, Message, Page};
-use crate::calculator::{Action as Calc, CalcRow, Calculator, INPUT_ID, PROMPT_INPUT_ID, Palette};
+use crate::calculator::{
+    Action as Calc, CalcRow, Calculator, ClickableMath, INPUT_ID, PROMPT_INPUT_ID, Palette,
+    extract_clickable_math, extract_text_numeric_assignment, format_scientific_display,
+};
+use crate::i18n::Language;
 use crate::icon::{self, Icon};
 use crate::math;
 use crate::ui::{
@@ -25,14 +30,15 @@ const LCD_INK: Color = color!(0x263e2f);
 const LCD_MUTE: Color = color!(0x526653);
 
 pub fn view(app: &App, p: UiPalette) -> Element<'_, Message> {
+    let s = app.language.strings();
     let active = app.editor().map_or_else(
-        || "Lokale Vorschau".to_owned(),
+        || s.local_preview.to_owned(),
         |editor| format!("{}.tns  /  Problem {}", editor.name, editor.problem + 1),
     );
-    let title = row![heading("Rechneransicht", active, p)]
+    let title = row![heading(s.calculator_view, active, p)]
         .extend(
             app.editor()
-                .map(|_| action("Zum Editor", Message::Page(Page::Editor), false, p)),
+                .map(|_| action(s.to_editor, Message::Page(Page::Editor), false, p)),
         )
         .align_y(Alignment::Center);
     let shell = scrollable(handheld(app)).width(431).height(Length::Fill);
@@ -44,6 +50,7 @@ pub fn view(app: &App, p: UiPalette) -> Element<'_, Message> {
 
 fn handheld(app: &App) -> Element<'_, Message> {
     let calc = &app.calculator;
+    let lang = app.language;
     let mark = row![
         text("TI-ReSpire").font(SEMIBOLD).size(18).color(IVORY),
         Space::new().width(Length::Fill),
@@ -52,10 +59,10 @@ fn handheld(app: &App) -> Element<'_, Message> {
     .align_y(Alignment::Center);
     let fascia = column![
         mark,
-        display(calc),
+        display(calc, lang),
         navigation(app),
         modifiers(calc),
-        math_keys(calc),
+        math_keys(calc, lang),
         divider(TRIM),
         letters(calc),
     ]
@@ -71,7 +78,8 @@ fn handheld(app: &App) -> Element<'_, Message> {
         .into()
 }
 
-fn display(calc: &Calculator) -> Element<'_, Message> {
+fn display(calc: &Calculator, lang: Language) -> Element<'_, Message> {
+    let s = lang.strings();
     let (expression, preview_parts) = calc.preview_parts();
     let (preview, result): (Element<'_, Message>, Option<&CalcRow>) = if !expression.is_empty() {
         let preview = math::scroll_formula(math::calculator_display(
@@ -133,17 +141,31 @@ fn display(calc: &Calculator) -> Element<'_, Message> {
                 .color(LCD_INK)
                 .wrapping(iced::widget::text::Wrapping::None)
                 .into(),
-            CalcRow::Request { prompt, answer } => text(format!("{prompt}: {answer}"))
-                .font(CODE)
-                .size(13)
-                .color(LCD_INK)
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
+            CalcRow::Request {
+                prompt,
+                answer,
+                solved,
+                ..
+            } => {
+                let line = match solved {
+                    Some(sci) => format!(
+                        "{prompt}: {answer} = {}",
+                        format_scientific_display(sci, lang.uses_decimal_comma())
+                    ),
+                    None => format!("{prompt}: {answer}"),
+                };
+                text(line)
+                    .font(CODE)
+                    .size(13)
+                    .color(LCD_INK)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into()
+            }
         };
         preview = preview.push(row_view);
     }
     let mode = if calc.cancel.is_some() {
-        "Rechnet …"
+        s.calculating
     } else if calc.ctrl && calc.shift {
         "ctrl  shift"
     } else if calc.ctrl {
@@ -151,7 +173,7 @@ fn display(calc: &Calculator) -> Element<'_, Message> {
     } else if calc.shift {
         "shift"
     } else if calc.error.is_some() {
-        "Eingabe prüfen"
+        s.check_input
     } else {
         ""
     };
@@ -161,7 +183,7 @@ fn display(calc: &Calculator) -> Element<'_, Message> {
         .size(14)
         .height(32)
         .padding([6, 8])
-        .placeholder("Ausdruck eingeben")
+        .placeholder(s.enter_expression)
         .wrapping(iced::widget::text::Wrapping::None)
         .key_binding(move |event| calc_binding(event, expression.contains(math::HOLE)))
         .on_action(|action| Message::Calculator(Calc::Input(action)))
@@ -389,9 +411,10 @@ fn modifiers(calc: &Calculator) -> Element<'static, Message> {
     .into()
 }
 
-fn math_keys(calc: &Calculator) -> Element<'static, Message> {
+fn math_keys(calc: &Calculator, lang: Language) -> Element<'static, Message> {
     use Calc::Key as K;
     use Cap::{Digit, White};
+    let s = lang.strings();
     let white = |label, key, alt| legend_cap(calc, label, key, alt, White, 32);
     let digit = |label, key, alt| legend_cap(calc, label, key, alt, Digit, 32);
     let group = |a, b| row![a, b].spacing(3).width(Length::Fill);
@@ -424,7 +447,7 @@ fn math_keys(calc: &Calculator) -> Element<'static, Message> {
             digit("6", K("6"), None),
             group(
                 white("×", K("*"), None),
-                white("÷", K("/"), Some(("Bruch", Calc::Fraction)))
+                white("÷", K("/"), Some((s.fraction, Calc::Fraction)))
             ),
         ]
         .spacing(7),
@@ -641,33 +664,255 @@ fn cap_style(cap: Cap, status: button::Status) -> button::Style {
     }
 }
 
-fn render_calc_row<'a>(calc_row: &'a CalcRow, p: UiPalette) -> Element<'a, Message> {
+fn chip_tooltip(
+    content: Element<'static, Message>,
+    insert_val: &str,
+    has_pending_prompt: bool,
+    lang: Language,
+    p: UiPalette,
+) -> Element<'static, Message> {
+    let tip = if has_pending_prompt {
+        lang.insert_into_prompt_tip(insert_val)
+    } else {
+        lang.insert_into_input_tip(insert_val)
+    };
+    tooltip(
+        content,
+        container(text(tip).font(CODE).size(12).color(p.text))
+            .padding([4, 8])
+            .style(move |_| {
+                container::background(p.panel)
+                    .border(Border::default().color(p.border).width(1).rounded(5))
+            }),
+        tooltip::Position::Top,
+    )
+    .into()
+}
+
+fn value_chip(
+    display: String,
+    insert_val: String,
+    size: u32,
+    color: Color,
+    has_pending_prompt: bool,
+    lang: Language,
+    p: UiPalette,
+) -> Element<'static, Message> {
+    let btn: Element<'static, Message> = button(text(display).font(CODE).size(size))
+        .padding([1, 5])
+        .on_press(Message::Calculator(Calc::InsertResult(insert_val.clone())))
+        .style(move |_, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(if hovered { p.tint } else { p.field }.into()),
+                text_color: if hovered { p.green } else { color },
+                border: Border::default()
+                    .color(if hovered { p.tint_border } else { p.border })
+                    .width(1)
+                    .rounded(4),
+                ..Default::default()
+            }
+        })
+        .into();
+    chip_tooltip(btn, &insert_val, has_pending_prompt, lang, p)
+}
+
+fn math_chip(
+    body: Element<'static, Message>,
+    insert_val: String,
+    has_pending_prompt: bool,
+    lang: Language,
+    p: UiPalette,
+) -> Element<'static, Message> {
+    let btn: Element<'static, Message> = button(body)
+        .padding([2, 6])
+        .on_press(Message::Calculator(Calc::InsertResult(insert_val.clone())))
+        .style(move |_, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(if hovered { p.tint } else { Color::TRANSPARENT }.into()),
+                text_color: p.text,
+                border: Border::default()
+                    .color(if hovered { p.tint_border } else { p.border.scale_alpha(0.6) })
+                    .width(1)
+                    .rounded(4),
+                ..Default::default()
+            }
+        })
+        .into();
+    chip_tooltip(btn, &insert_val, has_pending_prompt, lang, p)
+}
+
+fn render_calc_row<'a>(
+    calc_row: &'a CalcRow,
+    has_pending_prompt: bool,
+    lang: Language,
+    p: UiPalette,
+) -> Element<'a, Message> {
     match calc_row {
-        CalcRow::Request { prompt, answer } => text(format!("{prompt}: {answer}"))
-            .font(CODE)
-            .size(13)
-            .color(p.muted)
-            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-            .width(Length::Fill)
+        CalcRow::Request {
+            prompt,
+            answer,
+            solved,
+            insert,
+        } => match (solved, insert) {
+            (Some(sci), Some(ins)) => {
+                let sci_display = format_scientific_display(sci, lang.uses_decimal_comma());
+                row![
+                    text(format!("{prompt}: {answer} ="))
+                        .font(CODE)
+                        .size(13)
+                        .color(p.muted),
+                    value_chip(
+                        sci_display,
+                        ins.clone(),
+                        13,
+                        p.green,
+                        has_pending_prompt,
+                        lang,
+                        p,
+                    ),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center)
+                .wrap()
+                .vertical_spacing(3)
+                .into()
+            }
+            (None, Some(ins)) => row![
+                text(format!("{prompt}:"))
+                    .font(CODE)
+                    .size(13)
+                    .color(p.muted),
+                value_chip(
+                    answer.clone(),
+                    ins.clone(),
+                    13,
+                    p.text,
+                    has_pending_prompt,
+                    lang,
+                    p,
+                ),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center)
+            .wrap()
+            .vertical_spacing(3)
             .into(),
-        CalcRow::Text(line) => text(line)
-            .font(CODE)
-            .size(14)
-            .color(p.text)
-            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-            .width(Length::Fill)
-            .into(),
+            _ => text(format!("{prompt}: {answer}"))
+                .font(CODE)
+                .size(13)
+                .color(p.muted)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+                .into(),
+        },
+        CalcRow::Text(line) => {
+            if let Some((clause, insert_val)) = extract_text_numeric_assignment(line) {
+                value_chip(
+                    clause,
+                    insert_val,
+                    14,
+                    p.text,
+                    has_pending_prompt,
+                    lang,
+                    p,
+                )
+            } else {
+                text(line)
+                    .font(CODE)
+                    .size(14)
+                    .color(p.text)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill)
+                    .into()
+            }
+        }
         CalcRow::Math(value) => {
-            if matches!(value.parts.as_slice(), [math::Part::Text { .. }]) {
-                text(&value.text)
+            let is_plain_text = matches!(value.parts.as_slice(), [math::Part::Text { .. }]);
+            match extract_clickable_math(&value.text) {
+                ClickableMath::Clauses { sep, items } if is_plain_text => {
+                    let mut items_row = Row::new().spacing(4).align_y(Alignment::Center);
+                    for (idx, (clause, insert_val)) in items.into_iter().enumerate() {
+                        if idx > 0 && !sep.is_empty() {
+                            items_row = items_row.push(
+                                text(sep.trim())
+                                    .font(CODE)
+                                    .size(13)
+                                    .color(p.muted),
+                            );
+                        }
+                        items_row = items_row.push(value_chip(
+                            clause,
+                            insert_val,
+                            15,
+                            p.text,
+                            has_pending_prompt,
+                            lang,
+                            p,
+                        ));
+                    }
+                    items_row.wrap().vertical_spacing(4).into()
+                }
+                ClickableMath::Clauses { sep, items } => {
+                    if items.len() == 1 {
+                        let (_, insert_val) = &items[0];
+                        math_chip(
+                            math::scroll_formula(math::display_parts(&value.parts, &value.text, 16)),
+                            insert_val.clone(),
+                            has_pending_prompt,
+                            lang,
+                            p,
+                        )
+                    } else {
+                        let mut items_row = Row::new().spacing(4).align_y(Alignment::Center);
+                        for (idx, (clause, insert_val)) in items.into_iter().enumerate() {
+                            if idx > 0 && !sep.is_empty() {
+                                items_row = items_row.push(
+                                    text(sep.trim())
+                                        .font(CODE)
+                                        .size(13)
+                                        .color(p.muted),
+                                );
+                            }
+                            let parts = math::layout(&clause);
+                            items_row = items_row.push(math_chip(
+                                math::display_parts(&parts, &clause, 15),
+                                insert_val,
+                                has_pending_prompt,
+                                lang,
+                                p,
+                            ));
+                        }
+                        items_row.wrap().vertical_spacing(4).into()
+                    }
+                }
+                ClickableMath::Single(insert_val) if is_plain_text => value_chip(
+                    value.text.clone(),
+                    insert_val,
+                    15,
+                    p.text,
+                    has_pending_prompt,
+                    lang,
+                    p,
+                ),
+                ClickableMath::Single(insert_val) => math_chip(
+                    math::scroll_formula(math::display_parts(&value.parts, &value.text, 16)),
+                    insert_val,
+                    has_pending_prompt,
+                    lang,
+                    p,
+                ),
+                ClickableMath::None if is_plain_text => text(&value.text)
                     .font(CODE)
                     .size(15)
                     .color(p.text)
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                     .width(Length::Fill)
-                    .into()
-            } else {
-                math::scroll_formula(math::display_parts(&value.parts, &value.text, 16))
+                    .into(),
+                ClickableMath::None => {
+                    math::scroll_formula(math::display_parts(&value.parts, &value.text, 16))
+                }
             }
         }
     }
@@ -675,12 +920,15 @@ fn render_calc_row<'a>(calc_row: &'a CalcRow, p: UiPalette) -> Element<'a, Messa
 
 fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
     let calc = &app.calculator;
+    let lang = app.language;
+    let s = lang.strings();
+    let has_pending_prompt = calc.pending_request.is_some();
     let mut history = column![].width(Length::Fill);
     if let Some(req) = &calc.pending_request {
         let kind_hint = if req.is_string {
-            format!("Zeichenkette → {}", req.variable)
+            lang.kind_hint_string(&req.variable)
         } else {
-            format!("Ausdruck → {}", req.variable)
+            lang.kind_hint_expr(&req.variable)
         };
         let mut prompt_box = column![
             text(&req.expression).font(CODE).size(12).color(p.green),
@@ -688,7 +936,7 @@ fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
         .spacing(6)
         .padding([10, 14]);
         for prior in &req.partial_rows {
-            prompt_box = prompt_box.push(render_calc_row(prior, p));
+            prompt_box = prompt_box.push(render_calc_row(prior, has_pending_prompt, lang, p));
         }
         prompt_box = prompt_box
             .push(
@@ -706,15 +954,15 @@ fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
             )
             .push(
                 row![
-                    text_input("Wert eingeben", &req.answer_input)
+                    text_input(s.enter_value, &req.answer_input)
                         .id(PROMPT_INPUT_ID)
                         .font(CODE)
                         .size(14)
                         .padding([6, 10])
                         .on_input(|s| Message::Calculator(Calc::PromptChanged(s)))
                         .on_submit(Message::Calculator(Calc::PromptSubmit)),
-                    action("OK", Message::Calculator(Calc::PromptSubmit), true, p),
-                    quiet_action("Abbrechen", Message::Calculator(Calc::PromptCancel), p),
+                    action(s.ok, Message::Calculator(Calc::PromptSubmit), true, p),
+                    quiet_action(s.cancel, Message::Calculator(Calc::PromptCancel), p),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -740,18 +988,14 @@ fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
     if calc.results.is_empty() && calc.palette.is_none() && calc.pending_request.is_none() {
         history = history.push(
             column![
-                text("Noch keine Berechnung")
+                text(s.no_calculations_yet)
                     .font(SEMIBOLD)
                     .size(20)
                     .color(p.text),
-                text(
-                    "Gib einen Ausdruck ein (z. B. solve(x^2=4,x)), definiere Funktionen oder ruf Programme aus Bibliothek und Entwürfen auf."
-                )
-                .size(15)
-                .color(p.muted),
+                text(s.calc_empty_hint).size(15).color(p.muted),
                 row![
                     quiet_action(
-                        "Beispiel  1/2 + 1/4",
+                        s.calc_example_label,
                         Message::Calculator(Calc::Reuse("1/2 + 1/4".into())),
                         p,
                     ),
@@ -781,7 +1025,7 @@ fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
         ]
         .spacing(4);
         for row_item in &entry.rows {
-            result = result.push(render_calc_row(row_item, p));
+            result = result.push(render_calc_row(row_item, has_pending_prompt, lang, p));
         }
         history = history
             .push(
@@ -798,23 +1042,23 @@ fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
         || !calc.session.user_routines.is_empty()
         || calc.answer.is_some();
     let title = row![
-        text("Verlauf")
+        text(s.history)
             .font(SEMIBOLD)
             .size(19)
             .color(p.text)
             .width(Length::Fill),
     ]
     .extend(
-        has_session_state.then(|| quiet_action("Zurücksetzen", Message::Calculator(Calc::ResetSession), p)),
+        has_session_state.then(|| quiet_action(s.reset, Message::Calculator(Calc::ResetSession), p)),
     )
     .extend(
         (!calc.results.is_empty())
-            .then(|| quiet_action("Leeren", Message::Calculator(Calc::ClearHistory), p)),
+            .then(|| quiet_action(s.clear, Message::Calculator(Calc::ClearHistory), p)),
     )
     .extend(
         calc.cancel
             .as_ref()
-            .map(|_| quiet_action("Abbrechen", Message::Calculator(Calc::Stop), p)),
+            .map(|_| quiet_action(s.cancel, Message::Calculator(Calc::Stop), p)),
     )
     .spacing(6)
     .align_y(Alignment::Center)
@@ -836,14 +1080,12 @@ fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
 }
 
 fn command_palette(app: &App, palette: Palette, p: UiPalette) -> Element<'_, Message> {
-    let trig_title = match app.calculator.session.settings.angle_mode {
-        ti_basic::AngleMode::Radian => "Trigonometrie (RAD)",
-        ti_basic::AngleMode::Degree => "Trigonometrie (DEG)",
-        ti_basic::AngleMode::Gradian => "Trigonometrie (GRAD)",
-    };
+    let lang = app.language;
+    let s = lang.strings();
+    let trig_title = lang.trig_title(app.calculator.session.settings.angle_mode.label());
     let (title, items): (_, &[(&str, &str)]) = match palette {
         Palette::Commands => (
-            "CAS-Befehle",
+            s.palette_commands,
             &[
                 ("solve", "solve("),
                 ("cSolve", "cSolve("),
@@ -871,7 +1113,7 @@ fn command_palette(app: &App, palette: Palette, p: UiPalette) -> Element<'_, Mes
                 ("approx", "approx("),
             ],
         ),
-        Palette::Definitions => ("Variablen, Entwürfe & Bibliothek", &[]),
+        Palette::Definitions => (s.palette_definitions, &[]),
         Palette::Trig => (
             trig_title,
             &[
@@ -887,7 +1129,7 @@ fn command_palette(app: &App, palette: Palette, p: UiPalette) -> Element<'_, Mes
             ],
         ),
         Palette::Symbols => (
-            "CAS-Zeichen & Operatoren",
+            s.palette_symbols,
             &[
                 ("π", "π"),
                 ("ℯ", "ℯ"),
@@ -907,7 +1149,7 @@ fn command_palette(app: &App, palette: Palette, p: UiPalette) -> Element<'_, Mes
             ],
         ),
         Palette::Relations => (
-            "Vergleiche und Bedingungen",
+            s.palette_relations,
             &[
                 ("=", "="),
                 ("≠", "≠"),
@@ -919,7 +1161,7 @@ fn command_palette(app: &App, palette: Palette, p: UiPalette) -> Element<'_, Mes
             ],
         ),
         Palette::Constants => (
-            "Konstanten und Winkel",
+            s.palette_constants,
             &[
                 ("π", "π"),
                 ("ℯ", "ℯ"),
@@ -931,7 +1173,7 @@ fn command_palette(app: &App, palette: Palette, p: UiPalette) -> Element<'_, Mes
             ],
         ),
         Palette::Structures => (
-            "Listen und Matrizen",
+            s.palette_structures,
             &[
                 ("{", "{"),
                 ("}", "}"),
@@ -951,7 +1193,7 @@ fn command_palette(app: &App, palette: Palette, p: UiPalette) -> Element<'_, Mes
             .size(17)
             .color(p.text)
             .width(Length::Fill),
-        quiet_action("Schließen", Message::Calculator(Calc::Palette(palette)), p),
+        quiet_action(s.close, Message::Calculator(Calc::Palette(palette)), p),
     ]
     .spacing(5)
     .align_y(Alignment::Center);
@@ -962,7 +1204,7 @@ fn command_palette(app: &App, palette: Palette, p: UiPalette) -> Element<'_, Mes
         let inline_routines = app.calculator.session.routine_signatures();
         if !vars.is_empty() || !inline_routines.is_empty() {
             any = true;
-            commands = commands.push(text("Sitzung").font(SEMIBOLD).size(13).color(p.muted));
+            commands = commands.push(text(s.session).font(SEMIBOLD).size(13).color(p.muted));
             for (vname, vval) in vars {
                 commands = commands.push(quiet_action(
                     format!("{vname} = {vval}"),
@@ -982,7 +1224,7 @@ fn command_palette(app: &App, palette: Palette, p: UiPalette) -> Element<'_, Mes
         if !callable.is_empty() {
             any = true;
             commands = commands.push(
-                text("Dokumente & Bibliothek")
+                text(s.documents_and_library)
                     .font(SEMIBOLD)
                     .size(13)
                     .color(p.muted),
@@ -1001,11 +1243,7 @@ fn command_palette(app: &App, palette: Palette, p: UiPalette) -> Element<'_, Mes
             }
         }
         if !any {
-            commands = commands.push(
-                text("Öffne eine TNS-Datei oder definiere Funktionen mit Define f(x)=... oder f(x):=...")
-                    .size(14)
-                    .color(p.muted),
-            );
+            commands = commands.push(text(s.definitions_empty_hint).size(14).color(p.muted));
         }
     } else {
         for line in items.chunks(4) {
@@ -1032,40 +1270,27 @@ fn command_palette(app: &App, palette: Palette, p: UiPalette) -> Element<'_, Mes
 }
 
 pub fn variables_view(app: &App, p: UiPalette) -> Element<'_, Message> {
+    let lang = app.language;
+    let s = lang.strings();
     let session = &app.calculator.session;
     let vars = session.variables();
     let routines = session.routines();
     let has_single = session.has_single_letter_variables();
     let has_any = !vars.is_empty() || !routines.is_empty() || session.ans.is_some();
 
-    let subtitle = format!(
-        "{} {} · {} {}",
-        vars.len(),
-        if vars.len() == 1 { "Variable" } else { "Variablen" },
-        routines.len(),
-        if routines.len() == 1 {
-            "Funktion"
-        } else {
-            "Funktionen"
-        }
-    );
+    let subtitle = lang.vars_and_funcs_subtitle(vars.len(), routines.len());
 
     let header = row![
-        heading("Variablen und Funktionen", subtitle, p),
-        action(
-            "Zum Rechner",
-            Message::Page(Page::Calculator),
-            false,
-            p,
-        ),
+        heading(s.variables_and_functions, subtitle, p),
+        action(s.to_calculator, Message::Page(Page::Calculator), false, p),
         action_if(
-            "a–z löschen",
+            s.delete_single_letter_vars,
             has_single.then_some(Message::Calculator(Calc::DeleteSingleLetterVars)),
             false,
             p,
         ),
         action_if(
-            "Alles löschen",
+            s.clear_all,
             has_any.then_some(Message::Calculator(Calc::ClearRegister)),
             false,
             p,
@@ -1077,7 +1302,7 @@ pub fn variables_view(app: &App, p: UiPalette) -> Element<'_, Message> {
     let mut vars_col = column![
         container(
             row![
-                text("Globale Variablen")
+                text(s.global_variables)
                     .font(SEMIBOLD)
                     .size(16)
                     .color(p.text)
@@ -1095,12 +1320,7 @@ pub fn variables_view(app: &App, p: UiPalette) -> Element<'_, Message> {
 
     if vars.is_empty() {
         vars_col = vars_col.push(
-            container(
-                text("Keine globalen Variablen gespeichert (z. B. a := 5 oder g := 9.81).")
-                    .size(14)
-                    .color(p.muted),
-            )
-            .padding([16, 16]),
+            container(text(s.no_global_vars_hint).size(14).color(p.muted)).padding([16, 16]),
         );
     } else {
         for (idx, (name, value)) in vars.into_iter().enumerate() {
@@ -1120,7 +1340,7 @@ pub fn variables_view(app: &App, p: UiPalette) -> Element<'_, Message> {
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                     .width(Length::Fill),
                 quiet_action(
-                    "Löschen",
+                    s.delete,
                     Message::Calculator(Calc::DeleteVariable(name)),
                     p,
                 ),
@@ -1135,7 +1355,7 @@ pub fn variables_view(app: &App, p: UiPalette) -> Element<'_, Message> {
     let mut routines_col = column![
         container(
             row![
-                text("Definierte Funktionen")
+                text(s.defined_functions)
                     .font(SEMIBOLD)
                     .size(16)
                     .color(p.text)
@@ -1153,12 +1373,7 @@ pub fn variables_view(app: &App, p: UiPalette) -> Element<'_, Message> {
 
     if routines.is_empty() {
         routines_col = routines_col.push(
-            container(
-                text("Keine benutzerdefinierten Funktionen gespeichert (z. B. f(x) := x^2 + 1).")
-                    .size(14)
-                    .color(p.muted),
-            )
-            .padding([16, 16]),
+            container(text(s.no_defined_funcs_hint).size(14).color(p.muted)).padding([16, 16]),
         );
     } else {
         for (idx, routine) in routines.into_iter().enumerate() {
@@ -1180,7 +1395,7 @@ pub fn variables_view(app: &App, p: UiPalette) -> Element<'_, Message> {
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                     .width(Length::Fill),
                 quiet_action(
-                    "Löschen",
+                    s.delete,
                     Message::Calculator(Calc::DeleteRoutine(r_name)),
                     p,
                 ),

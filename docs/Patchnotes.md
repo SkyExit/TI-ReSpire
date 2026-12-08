@@ -2,6 +2,13 @@
 
 This history summarizes the changes recorded in each beta version. The next version is still in development.
 
+## v0.5.5-BETA
+
+- **Scalar Decimal Comma Input**: Both `,` and `.` are now accepted seamlessly as decimal separators for scalar expressions in interactive `Request` prompts and calculator input (while preserving list/matrix separators, multi-argument function calls, and `RequestStr` strings).
+- **Scientific-Notation Request Resolution**: Expressions entered in interactive `Request` prompts (such as `0.7024*10^5`) are now resolved right behind the entered expression in the history and LCD display in scientific notation (`= 7,0240E4` / `= 7.0240E4` matching the active display language).
+- **Clickable Prompt & Solver Results**: Individual resolved `Request` variable values as well as `solve`/`x` results and expression outputs in calculator history can now be clicked to insert their value directly into an open `Request` prompt (or into the calculator input field when no prompt is active).
+- **Display Language Switcher (DE / EN)**: Added a persistent language selector in the top bar offering German (`Deutsch`, default) and English (`English`) across the entire desktop UI, while keeping all source code, comments, and documentation in English.
+
 ## v0.5.4-BETA
 
 - **MCP-Connector & Authoring**: Added `delete_definition`, `reorder_definitions`, `batch_upsert_definitions` (atomic multi-routine updates with single-step undo in live mode), `position` support in `upsert_definition`, compact `include_bodies: false` mode in `read_document`, and `document` filtering in `list_callable_programs`. Updated `docs/MCP.md` and the MCP server `instructions` with binding conventions for formula libraries.
