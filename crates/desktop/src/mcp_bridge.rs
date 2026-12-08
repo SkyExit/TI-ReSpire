@@ -262,35 +262,6 @@ fn generate_token(pid: u32, port: u16) -> String {
     out
 }
 
-pub fn cli_command_path() -> String {
-    let binary = if cfg!(windows) {
-        "ti-respire-cli.exe"
-    } else {
-        "ti-respire-cli"
-    };
-    if let Ok(current) = std::env::current_exe()
-        && let Some(dir) = current.parent()
-    {
-        let sibling = dir.join(binary);
-        if sibling.is_file() {
-            return crate::editor::display_path(&sibling);
-        }
-    }
-    binary.to_owned()
-}
-
-pub fn mcp_config_json() -> String {
-    serde_json::to_string_pretty(&serde_json::json!({
-        "mcpServers": {
-            "ti-respire": {
-                "command": cli_command_path(),
-                "args": ["mcp"]
-            }
-        }
-    }))
-    .unwrap_or_default()
-}
-
 impl App {
     pub(crate) fn reload_clean_editors_in(&mut self, folder: &std::path::Path) {
         let mut updated_ids = Vec::new();
@@ -429,7 +400,9 @@ impl App {
                 self.active_editor = Some(idx);
                 self.page = Page::Editor;
                 self.save_session();
-                Ok((document_summary(&self.editors[idx]), Task::none()))
+                let mut summary = document_summary(&self.editors[idx]);
+                summary["opened_in_editor"] = serde_json::json!(true);
+                Ok((summary, Task::none()))
             }
             BridgeRequest::CreateDocument {
                 name,
@@ -1435,6 +1408,18 @@ mod tests {
         });
         assert!(read_direct.ok);
         assert_eq!(read_direct.data["name"], "direkt.tns");
+
+        app.editors.retain(|editor| editor.name != "direkt");
+        let next_tab = app.editors.len();
+        app.active_editor = None;
+        app.page = Page::Calculator;
+        let (opened, _) = app.handle_live_request(BridgeRequest::OpenDocument {
+            path: direct_path.display().to_string(),
+        });
+        assert!(opened.ok, "{:?}", opened.error);
+        assert_eq!(opened.data["opened_in_editor"], true);
+        assert_eq!(app.active_editor, Some(next_tab));
+        assert_eq!(app.page, Page::Editor);
 
         // 6. Overwrite blockers: create_document and save_document must not overwrite existing files
         let before_bytes = std::fs::read(&direct_path).unwrap();

@@ -6,12 +6,18 @@ TI-ReSpire exposes a local **Model Context Protocol (MCP)** server (`ti-respire-
 
 ## 1. Live vs. Offline Execution
 
+On a new device, start TI-ReSpire with a local Codex profile already initialized. TI-ReSpire adds its server entry at startup if it is missing. Existing entries, including disabled ones, are respected. Restart Codex if it was already open. **MCP-Connector → In Codex einrichten** adds or updates the entry on demand. For other clients, use **JSON kopieren** and register the STDIO server in their MCP settings.
+
+Run the local MCP client and the TI-ReSpire app on the same device. With the app open, `get_workspace_status` should return `mode: "live"`. The local bridge uses IPv4 loopback. A client environment that blocks the server from opening a loopback socket reports a permission error. Run the server through the local client's MCP integration with access to the desktop bridge.
+
 - **Live mode** (`mode: "live"`): When the TI-ReSpire desktop app is running, MCP connects to it over the local bridge.
   - `create_document` opens an **unsaved temporary draft** by default (`save: false`).
   - Edits via `upsert_definition` and `patch_definition` appear immediately in the GUI editor (undoable) and are saved only when `save: true` or `save_document` is called.
   - `run_expression` sees **all saved `.tns` documents in the local library AND all open unsaved drafts** in the editor.
 - **Offline mode** (`mode: "offline"`): When the desktop app is closed, MCP operates directly on disk and maintains an in-process calculator session for the lifetime of the MCP process (`run_expression` with `use_session: true`, `reset_calculator`, and `get_workspace_status`).
   - `create_document` requires `save` to be `true` or omitted.
+
+`open_document` reports `opened_in_editor: true` when it opens or activates a tab. An offline read reports `opened_in_editor: false`.
 
 ---
 

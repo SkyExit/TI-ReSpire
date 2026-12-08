@@ -16,6 +16,7 @@ use crate::editor::{Editor, Field, Mode, Template, stem};
 use crate::files::{FileAction, FileResult, Modal};
 use crate::listing::{DeviceEntry, Listing, LocalEntry};
 use crate::mcp_bridge::{self, BridgeEvent};
+use crate::mcp_setup;
 use crate::{math, perf, updates};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +106,8 @@ pub enum Message {
     BridgeEvent(BridgeEvent),
     OpenMcpModal,
     CopyMcpConfig,
+    InstallCodexMcp,
+    CodexMcpInstalled(Result<bool, String>),
     UndoAiActivity,
     DismissAiActivity,
     AutosaveTick,
@@ -160,6 +163,7 @@ pub struct App {
     pub modal: Option<Modal>,
     pub new_release: Option<updates::Release>,
     pub bridge_active: bool,
+    pub codex_setup: mcp_setup::Status,
     bridge_shutdown: mcp_bridge::Shutdown,
     pub ai_activity: Option<AiActivity>,
     pub perf: perf::Tracker,
@@ -224,6 +228,7 @@ impl App {
             modal: None,
             new_release: None,
             bridge_active: false,
+            codex_setup: mcp_setup::Status::default(),
             bridge_shutdown: mcp_bridge::Shutdown::default(),
             ai_activity: None,
             perf: perf::Tracker::default(),
@@ -235,6 +240,7 @@ impl App {
         let mut jobs = vec![
             state.refresh_local(),
             Task::perform(blocking::unblock(updates::check), Message::ReleaseChecked),
+            state.install_codex_mcp(mcp_setup::Setup::Startup),
         ];
         if let Some(path) = std::env::args_os()
             .nth(1)
@@ -244,6 +250,22 @@ impl App {
             jobs.push(state.file_action(FileAction::OpenLocal(path)));
         }
         (state, Task::batch(jobs))
+    }
+
+    fn install_codex_mcp(&mut self, setup: mcp_setup::Setup) -> Task<Message> {
+        if matches!(self.codex_setup, mcp_setup::Status::Installing) {
+            return Task::none();
+        }
+        let Some(data) = self.data.clone() else {
+            return Task::none();
+        };
+        self.codex_setup = mcp_setup::Status::Installing;
+        Task::perform(
+            blocking::unblock(move || {
+                mcp_setup::install_for_codex(&data, setup).map_err(|error| format!("{error:#}"))
+            }),
+            Message::CodexMcpInstalled,
+        )
     }
 
     pub fn editor(&self) -> Option<&Editor> {
@@ -605,7 +627,16 @@ impl App {
                 if let Some(Modal::McpInfo { copied }) = &mut self.modal {
                     *copied = true;
                 }
-                iced::clipboard::write(mcp_bridge::mcp_config_json())
+                iced::clipboard::write(mcp_setup::json_config(self.data.as_ref()))
+            }
+            Message::InstallCodexMcp => self.install_codex_mcp(mcp_setup::Setup::Requested),
+            Message::CodexMcpInstalled(result) => {
+                self.codex_setup = match result {
+                    Ok(true) => mcp_setup::Status::Installed,
+                    Ok(false) => mcp_setup::Status::Idle,
+                    Err(error) => mcp_setup::Status::Failed(error),
+                };
+                Task::none()
             }
             Message::UndoAiActivity => {
                 self.ai_activity = None;
@@ -1187,6 +1218,7 @@ impl App {
             modal: None,
             new_release: None,
             bridge_active: false,
+            codex_setup: mcp_setup::Status::default(),
             bridge_shutdown: mcp_bridge::Shutdown::default(),
             ai_activity: None,
             perf: perf::Tracker::default(),

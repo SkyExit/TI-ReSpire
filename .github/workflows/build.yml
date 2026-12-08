@@ -73,6 +73,13 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup default stable
+      - run: cargo test --workspace --locked
+
   arch:
     runs-on: ubuntu-24.04
     container: archlinux:base-devel

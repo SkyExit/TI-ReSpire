@@ -1,6 +1,6 @@
 pkgname=ti-respire
-pkgver=0
-pkgrel=1
+pkgver=0.5.2beta
+pkgrel=2
 
 pkgver() {
   local repo="${TI_RESPIRE_REPO:-$startdir/../..}"
