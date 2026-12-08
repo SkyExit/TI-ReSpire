@@ -1,5 +1,7 @@
+use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +14,7 @@ use crate::AppData;
 
 pub const MAX_BRIDGE_LINE_BYTES: usize = 4 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
-const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutineSpec {
@@ -108,6 +110,8 @@ pub enum BridgeRequest {
     SaveDocument {
         document: Option<String>,
         path: Option<String>,
+        #[serde(default)]
+        routine: Option<String>,
     },
 }
 
@@ -225,13 +229,18 @@ pub fn validate_mcp_routine(routine: &Routine) -> Result<CompiledRoutine, String
 }
 
 fn validate_mcp_block(source: &str, block: &Block) -> Result<(), String> {
+    let bound = HashSet::new();
     for stmt in block {
-        validate_mcp_statement(source, stmt)?;
+        validate_mcp_statement(source, stmt, &bound)?;
     }
     Ok(())
 }
 
-fn validate_mcp_statement(source: &str, stmt: &Statement) -> Result<(), String> {
+fn validate_mcp_statement(
+    source: &str,
+    stmt: &Statement,
+    bound: &HashSet<String>,
+) -> Result<(), String> {
     match &stmt.kind {
         StatementKind::Local(names) => {
             for name in names {
@@ -240,14 +249,14 @@ fn validate_mcp_statement(source: &str, stmt: &Statement) -> Result<(), String> 
         }
         StatementKind::Store(name, expr) => {
             validate_mcp_variable_name(name)?;
-            validate_mcp_expr(expr)?;
+            validate_mcp_expr(expr, bound)?;
         }
         StatementKind::StoreIndex(name, indices, expr) => {
             validate_mcp_variable_name(name)?;
             for idx in indices {
-                validate_mcp_expr(idx)?;
+                validate_mcp_expr(idx, bound)?;
             }
-            validate_mcp_expr(expr)?;
+            validate_mcp_expr(expr, bound)?;
         }
         StatementKind::Define(compiled) => {
             validate_mcp_variable_name(&compiled.routine.name)?;
@@ -258,12 +267,12 @@ fn validate_mcp_statement(source: &str, stmt: &Statement) -> Result<(), String> 
         }
         StatementKind::Return(expr) => {
             if let Some(expr) = expr {
-                validate_mcp_expr(expr)?;
+                validate_mcp_expr(expr, bound)?;
             }
         }
         StatementKind::Disp(args) => {
             for arg in args {
-                validate_mcp_expr(arg)?;
+                validate_mcp_expr(arg, bound)?;
             }
         }
         StatementKind::If {
@@ -271,39 +280,55 @@ fn validate_mcp_statement(source: &str, stmt: &Statement) -> Result<(), String> 
             otherwise,
         } => {
             for (cond, block) in branches {
-                validate_mcp_expr(cond)?;
-                validate_mcp_block(source, block)?;
+                validate_mcp_expr(cond, bound)?;
+                for child in block {
+                    validate_mcp_statement(source, child, bound)?;
+                }
             }
-            validate_mcp_block(source, otherwise)?;
+            for child in otherwise {
+                validate_mcp_statement(source, child, bound)?;
+            }
         }
         StatementKind::For(name, first, last, step, block) => {
             validate_mcp_variable_name(name)?;
-            validate_mcp_expr(first)?;
-            validate_mcp_expr(last)?;
+            validate_mcp_expr(first, bound)?;
+            validate_mcp_expr(last, bound)?;
             if let Some(step) = step {
-                validate_mcp_expr(step)?;
+                validate_mcp_expr(step, bound)?;
             }
-            validate_mcp_block(source, block)?;
+            for child in block {
+                validate_mcp_statement(source, child, bound)?;
+            }
         }
         StatementKind::While(cond, block) => {
-            validate_mcp_expr(cond)?;
-            validate_mcp_block(source, block)?;
+            validate_mcp_expr(cond, bound)?;
+            for child in block {
+                validate_mcp_statement(source, child, bound)?;
+            }
         }
-        StatementKind::Loop(block) => validate_mcp_block(source, block)?,
+        StatementKind::Loop(block) => {
+            for child in block {
+                validate_mcp_statement(source, child, bound)?;
+            }
+        }
         StatementKind::Try { body, handler } => {
-            validate_mcp_block(source, body)?;
-            validate_mcp_block(source, handler)?;
+            for child in body {
+                validate_mcp_statement(source, child, bound)?;
+            }
+            for child in handler {
+                validate_mcp_statement(source, child, bound)?;
+            }
         }
         StatementKind::Lbl(_) | StatementKind::Goto(_) => {}
         StatementKind::Exit | StatementKind::Cycle | StatementKind::Stop => {}
-        StatementKind::Expression(expr) => validate_mcp_expr(expr)?,
+        StatementKind::Expression(expr) => validate_mcp_expr(expr, bound)?,
         StatementKind::Command(cmd, args) => {
             if cmd.eq_ignore_ascii_case("Lbl") || cmd.eq_ignore_ascii_case("Goto") {
                 return Ok(());
             }
             if cmd.eq_ignore_ascii_case("Request") || cmd.eq_ignore_ascii_case("RequestStr") {
                 if let Some(prompt) = args.first() {
-                    validate_mcp_expr(prompt)?;
+                    validate_mcp_expr(prompt, bound)?;
                 }
                 if let Some(target) = args.get(1) {
                     if let ExprKind::Name(var) = &target.kind {
@@ -316,7 +341,7 @@ fn validate_mcp_statement(source: &str, stmt: &Statement) -> Result<(), String> 
                     }
                 }
                 for arg in args.iter().skip(2) {
-                    validate_mcp_expr(arg)?;
+                    validate_mcp_expr(arg, bound)?;
                 }
                 return Ok(());
             }
@@ -334,14 +359,46 @@ fn validate_mcp_statement(source: &str, stmt: &Statement) -> Result<(), String> 
                 return Ok(());
             }
             for arg in args {
-                validate_mcp_expr(arg)?;
+                validate_mcp_expr(arg, bound)?;
             }
         }
     }
     Ok(())
 }
 
-fn validate_mcp_expr(expr: &Expr) -> Result<(), String> {
+fn collect_binder_names(expr: &Expr, out: &mut HashSet<String>) {
+    match &expr.kind {
+        ExprKind::Name(v) => {
+            out.insert(ti_basic::name_key(v));
+        }
+        ExprKind::List(items) => {
+            for item in items {
+                if let ExprKind::Name(v) = &item.kind {
+                    out.insert(ti_basic::name_key(v));
+                }
+            }
+        }
+        ExprKind::Binary("=", left, _) => {
+            if let ExprKind::Name(v) = &left.kind {
+                out.insert(ti_basic::name_key(v));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn cas_binder_indices(callee: &str) -> &'static [usize] {
+    match callee.to_ascii_lowercase().as_str() {
+        "solve" | "csolve" | "zeros" | "czeros" | "nsolve" | "linsolve" | "derivative"
+        | "d" | "\u{f008}" | "nderiv" | "integral" | "∫" | "nint" | "limit" | "taylor"
+        | "fmin" | "fmax" | "arclen" | "sum" | "∑" | "product" | "∏" | "seq"
+        | "tangentline" | "normalline" => &[1],
+        "desolve" | "impdif" => &[1, 2],
+        _ => &[],
+    }
+}
+
+fn validate_mcp_expr(expr: &Expr, bound: &HashSet<String>) -> Result<(), String> {
     match &expr.kind {
         ExprKind::Number(_) | ExprKind::Text(_) | ExprKind::Hole => {}
         ExprKind::Name(name) => {
@@ -362,37 +419,52 @@ fn validate_mcp_expr(expr: &Expr) -> Result<(), String> {
                     | "undef"
                     | "ans"
             ) || key.starts_with('\u{f042}')
+                || bound.contains(&key)
             {
                 return Ok(());
             }
             let target = name.split_once('\\').map_or(name.as_str(), |(_, sym)| sym);
             validate_mcp_variable_name(target)?;
         }
-        ExprKind::Group(inner) | ExprKind::Unary(_, inner) => validate_mcp_expr(inner)?,
+        ExprKind::Group(inner) | ExprKind::Unary(_, inner) => validate_mcp_expr(inner, bound)?,
         ExprKind::Binary(_, left, right) => {
-            validate_mcp_expr(left)?;
-            validate_mcp_expr(right)?;
+            validate_mcp_expr(left, bound)?;
+            validate_mcp_expr(right, bound)?;
         }
-        ExprKind::Apply(_, args) => {
+        ExprKind::Apply(callee, args) => {
+            let mut extended = None;
+            if let ExprKind::Name(fn_name) = &callee.kind {
+                let indices = cas_binder_indices(fn_name);
+                if !indices.is_empty() {
+                    let mut next = bound.clone();
+                    for &idx in indices {
+                        if let Some(arg) = args.get(idx) {
+                            collect_binder_names(arg, &mut next);
+                        }
+                    }
+                    extended = Some(next);
+                }
+            }
+            let active_bound = extended.as_ref().unwrap_or(bound);
             for arg in args {
-                validate_mcp_expr(arg)?;
+                validate_mcp_expr(arg, active_bound)?;
             }
         }
         ExprKind::Index(target, args) => {
-            validate_mcp_expr(target)?;
+            validate_mcp_expr(target, bound)?;
             for arg in args {
-                validate_mcp_expr(arg)?;
+                validate_mcp_expr(arg, bound)?;
             }
         }
         ExprKind::List(items) => {
             for item in items {
-                validate_mcp_expr(item)?;
+                validate_mcp_expr(item, bound)?;
             }
         }
         ExprKind::Matrix(rows) => {
             for row in rows {
                 for item in row {
-                    validate_mcp_expr(item)?;
+                    validate_mcp_expr(item, bound)?;
                 }
             }
         }
@@ -400,10 +472,26 @@ fn validate_mcp_expr(expr: &Expr) -> Result<(), String> {
     Ok(())
 }
 
+fn pid_known_dead(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/proc").is_dir() && !Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 /// Sends a request to the running TI-ReSpire GUI if a live bridge is active.
 /// Returns `None` if no live GUI instance is listening.
 pub fn send(data: &AppData, request: BridgeRequest) -> Option<io::Result<BridgeResponse>> {
     let info = data.read_bridge().ok().flatten()?;
+    if pid_known_dead(info.pid) {
+        data.remove_bridge_if_pid(info.pid);
+        return None;
+    }
     let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
     let mut stream = match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
         Ok(stream) => stream,
@@ -612,5 +700,44 @@ mod tests {
                 bad_routine.name
             );
         }
+
+        // CAS binder variables (x, t) inside solve / derivative are allowed
+        for cas_body in [
+            "Disp approx(solve(x^2=4, x))",
+            "Return derivative(sin(t), t)",
+            "Return zeros(x^2+y^2-1, {x, y})",
+        ] {
+            let cas_routine = Routine {
+                name: "casok".into(),
+                params: vec![],
+                kind: if cas_body.starts_with("Disp") {
+                    Kind::Program
+                } else {
+                    Kind::Function
+                },
+                access: Access::Public,
+                body: cas_body.into(),
+            };
+            assert!(
+                validate_mcp_routine(&cas_routine).is_ok(),
+                "expected CAS binder routine '{cas_body}' to pass"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_dead_pid_bridge_is_cleaned_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = AppData::open(dir.path().to_path_buf()).unwrap();
+        data.write_bridge(&BridgeInfo {
+            port: 1,
+            token: "stale".into(),
+            pid: u32::MAX,
+        })
+        .unwrap();
+        assert!(data.read_bridge().unwrap().is_some());
+        assert!(send(&data, BridgeRequest::Ping).is_none());
+        assert!(data.read_bridge().unwrap().is_none());
     }
 }

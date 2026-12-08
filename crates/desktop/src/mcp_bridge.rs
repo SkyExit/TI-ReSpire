@@ -21,9 +21,9 @@ use ti_library::{AppData, BridgeInfo, Draft, DraftOrigin, Expected, fingerprint}
 use ti_tns::{Document, StoredSymbolKind};
 
 use crate::app::{AiActivity, App, Message, Page};
-use crate::calculator::CalcValue;
-use crate::editor::{Editor, stem};
-use crate::files::{Opened, open_local, save_document};
+use crate::calculator::rows_from_execution;
+use crate::editor::{CompileState, Editor, stem};
+use crate::files::{Opened, open_local, save_document_selected};
 
 #[derive(Debug, Clone)]
 pub enum BridgeEvent {
@@ -200,8 +200,8 @@ fn handle_connection(
     expected_token: &str,
     out: &mut iced::futures::channel::mpsc::Sender<BridgeEvent>,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let Ok(cloned) = stream.try_clone() else {
         return;
     };
@@ -222,7 +222,7 @@ fn handle_connection(
                     {
                         BridgeResponse::err("TI-ReSpire-Oberfläche wurde beendet")
                     } else {
-                        rx.recv_timeout(Duration::from_secs(12))
+                        rx.recv_timeout(Duration::from_secs(25))
                             .unwrap_or_else(|_| {
                                 BridgeResponse::err("Zeitüberschreitung in der Oberfläche")
                             })
@@ -279,13 +279,28 @@ pub fn cli_command_path() -> String {
     binary.to_owned()
 }
 
-pub fn mcp_config_json() -> String {
+pub fn mcp_config_json(data: Option<&AppData>) -> String {
+    let mut server = serde_json::json!({
+        "command": cli_command_path(),
+        "args": ["mcp"]
+    });
+    if let Some(app_data) = data
+        && let Some(obj) = server.as_object_mut()
+    {
+        let resolved = app_data
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| app_data.path().to_path_buf());
+        obj.insert(
+            "env".into(),
+            serde_json::json!({
+                "TI_RESPIRE_HOME": crate::editor::display_path(&resolved),
+            }),
+        );
+    }
     serde_json::to_string_pretty(&serde_json::json!({
         "mcpServers": {
-            "ti-respire": {
-                "command": cli_command_path(),
-                "args": ["mcp"]
-            }
+            "ti-respire": server
         }
     }))
     .unwrap_or_default()
@@ -429,7 +444,9 @@ impl App {
                 self.active_editor = Some(idx);
                 self.page = Page::Editor;
                 self.save_session();
-                Ok((document_summary(&self.editors[idx]), Task::none()))
+                let mut summary = document_summary(&self.editors[idx]);
+                summary["opened_in_editor"] = serde_json::json!(true);
+                Ok((summary, Task::none()))
             }
             BridgeRequest::CreateDocument {
                 name,
@@ -451,7 +468,8 @@ impl App {
                 let editor = &self.editors[idx];
                 let (p_idx, d_idx) = find_definition(&editor.document, problem, &name)?;
                 let def = &editor.document.problems[p_idx].definitions[d_idx];
-                Ok((definition_json(p_idx + 1, def), Task::none()))
+                let compiled = editor.compile_state(p_idx, d_idx) == CompileState::Compiled;
+                Ok((definition_json(p_idx + 1, def, compiled), Task::none()))
             }
             BridgeRequest::UpsertDefinition {
                 document,
@@ -572,29 +590,11 @@ impl App {
                     }
                 };
                 if persist {
-                    let mut rows: Vec<_> = exec
-                        .display
-                        .iter()
-                        .map(|values| {
-                            CalcValue::new(
-                                values
-                                    .iter()
-                                    .map(ToString::to_string)
-                                    .collect::<Vec<_>>()
-                                    .join("  "),
-                            )
-                        })
-                        .collect();
-                    let answer = exec.result.as_ref().map(ToString::to_string);
-                    if let Some(value) = answer.clone() {
-                        rows.push(CalcValue::new(value));
-                    }
-                    if rows.is_empty() {
-                        rows.push(CalcValue::new("Fertig".into()));
-                    }
+                    let (rows, answer) = rows_from_execution(&exec, true);
                     self.calculator.session = run_session;
                     self.calculator.error = None;
                     self.calculator.push_entry(expression.clone(), rows, answer);
+                    self.save_calculator_history();
                 }
                 Ok((
                     execution_json_with_settings(&expression, exec, Some(effective_settings)),
@@ -631,14 +631,22 @@ impl App {
                     Task::none(),
                 ))
             }
-            BridgeRequest::SaveDocument { document, path } => {
+            BridgeRequest::SaveDocument {
+                document,
+                path,
+                routine,
+            } => {
                 let idx = self.resolve_editor_index(document.as_deref())?;
-                let saved_path = self.live_save_editor(idx, path.as_deref())?;
+                let (saved_path, compiled) =
+                    self.live_save_editor(idx, path.as_deref(), routine.as_deref())?;
+                let uncompiled_remaining = self.editors[idx].uncompiled_count();
                 let task = self.refresh_local();
                 Ok((
                     serde_json::json!({
                         "saved": true,
                         "path": crate::editor::display_path(&saved_path),
+                        "compiled": compiled,
+                        "uncompiled_remaining": uncompiled_remaining,
                     }),
                     task,
                 ))
@@ -819,15 +827,27 @@ impl App {
             };
             ensure_target_missing(&target)?;
             let id = Draft::id();
-            let saved = save_document(doc, target, Expected::Missing, id.clone())
-                .map_err(|e| match e {
-                    crate::files::SaveFailure::Message(m) => m,
-                    crate::files::SaveFailure::Compile {
-                        routine,
-                        diagnostic,
-                        ..
-                    } => format!("{routine}: {diagnostic}"),
-                })?;
+            let compiled_mask: Vec<Vec<bool>> = doc
+                .problems
+                .iter()
+                .map(|p| vec![true; p.definitions.len()])
+                .collect();
+            let saved = save_document_selected(
+                doc,
+                target,
+                Expected::Missing,
+                id.clone(),
+                compiled_mask,
+                None,
+            )
+            .map_err(|e| match e {
+                crate::files::SaveFailure::Message(m) => m,
+                crate::files::SaveFailure::Compile {
+                    routine,
+                    diagnostic,
+                    ..
+                } => format!("{routine}: {diagnostic}"),
+            })?;
             let saved_path = saved.path.canonicalize().unwrap_or(saved.path);
             let mut editor = Editor::open(
                 stem(&saved_path),
@@ -836,6 +856,9 @@ impl App {
             );
             editor.id = id;
             editor.dirty = false;
+            if let Some(root) = self.library.as_ref().map(|l| l.root().to_path_buf()) {
+                self.catalog.scan_root(&root);
+            }
             (editor, Some(saved_path), self.refresh_local())
         } else {
             let mut editor = Editor::open(clean_stem.clone(), doc, DraftOrigin::New);
@@ -916,7 +939,9 @@ impl App {
             };
             validate_mcp_routine(&candidate)?;
             let editor = &mut self.editors[idx];
-            editor.select(p_idx, d_idx);
+            if editor.problem != p_idx || editor.definition != d_idx {
+                editor.select(p_idx, d_idx);
+            }
             editor.apply_metadata_live(new_name, kind, access, params);
             editor.set_body_live(clean_body);
             (d_idx, format!("KI-Änderung: {} aktualisiert", candidate.signature()))
@@ -982,7 +1007,9 @@ impl App {
         validate_mcp_routine(&candidate)?;
         let sig = candidate.signature();
         let editor = &mut self.editors[idx];
-        editor.select(p_idx, d_idx);
+        if editor.problem != p_idx || editor.definition != d_idx {
+            editor.select(p_idx, d_idx);
+        }
         editor.set_body_live(patched_body);
         self.finalize_live_edit(
             idx,
@@ -1013,29 +1040,99 @@ impl App {
 
         let mut task = Task::none();
         let mut saved_path = None;
+        let routine_name = self.editors[idx].document.problems[p_idx].definitions[d_idx]
+            .routine
+            .name
+            .clone();
         if save {
-            let path = self.live_save_editor(idx, None)?;
+            let (path, _) = self.live_save_editor(idx, None, Some(&routine_name))?;
             saved_path = Some(crate::editor::display_path(&path));
             task = self.refresh_local();
         }
         let def = &self.editors[idx].document.problems[p_idx].definitions[d_idx];
+        let compiled = self.editors[idx].compile_state(p_idx, d_idx) == CompileState::Compiled;
         Ok((
             serde_json::json!({
                 "updated": true,
                 "saved": saved_path.is_some(),
                 "saved_path": saved_path,
                 "dirty": self.editors[idx].dirty,
-                "definition": definition_json(p_idx + 1, def),
+                "definition": definition_json(p_idx + 1, def, compiled),
             }),
             task,
         ))
     }
 
-    fn live_save_editor(&mut self, idx: usize, path: Option<&str>) -> Result<PathBuf, String> {
+    fn live_save_editor(
+        &mut self,
+        idx: usize,
+        path: Option<&str>,
+        single_routine: Option<&str>,
+    ) -> Result<(PathBuf, Vec<String>), String> {
         let editor = &self.editors[idx];
         if let Some(reason) = editor.document.read_only() {
             return Err(reason.to_owned());
         }
+        let (compiled_mask, compiled_names, compiled_single) = if let Some(name) = single_routine {
+            let (p_idx, d_idx) = find_definition(&self.editors[idx].document, None, name)?;
+            let routine = self.editors[idx].document.problems[p_idx].definitions[d_idx]
+                .routine
+                .clone();
+            if p_idx != 0 && routine.access != Access::Local {
+                return Err(format!(
+                    "{} muss für LibPub oder LibPriv ins erste Problem",
+                    routine.name
+                ));
+            }
+            if let Err(diag) = compile(&routine) {
+                self.editors[idx].select(p_idx, d_idx);
+                self.editors[idx].set_compile_state(p_idx, d_idx, CompileState::Error);
+                self.editors[idx].diagnostic = Some(diag.clone());
+                self.editors[idx].checked = true;
+                return Err(format!("Problem {} · {} · {}", p_idx + 1, routine.name, diag));
+            }
+            let mut mask = self.editors[idx].compiled_mask();
+            if let Some(slot) = mask.get_mut(p_idx).and_then(|r| r.get_mut(d_idx)) {
+                *slot = true;
+            }
+            let r_name = routine.name;
+            (mask, vec![r_name.clone()], Some(r_name))
+        } else {
+            let mut names = Vec::new();
+            let mut mask = Vec::with_capacity(self.editors[idx].document.problems.len());
+            let mut first_error = None;
+            for (p_idx, prob) in self.editors[idx].document.problems.iter().enumerate() {
+                let mut row = Vec::with_capacity(prob.definitions.len());
+                for (d_idx, def) in prob.definitions.iter().enumerate() {
+                    if p_idx != 0 && def.routine.access != Access::Local {
+                        return Err(format!(
+                            "{} muss für LibPub oder LibPriv ins erste Problem",
+                            def.routine.name
+                        ));
+                    }
+                    if let Err(diag) = compile(&def.routine) {
+                        first_error = Some((p_idx, d_idx, def.routine.name.clone(), diag));
+                        break;
+                    }
+                    names.push(def.routine.name.clone());
+                    row.push(true);
+                }
+                if first_error.is_some() {
+                    break;
+                }
+                mask.push(row);
+            }
+            if let Some((p_idx, d_idx, r_name, diag)) = first_error {
+                self.editors[idx].select(p_idx, d_idx);
+                self.editors[idx].set_compile_state(p_idx, d_idx, CompileState::Error);
+                self.editors[idx].diagnostic = Some(diag.clone());
+                self.editors[idx].checked = true;
+                return Err(format!("Problem {} · {} · {}", p_idx + 1, r_name, diag));
+            }
+            (mask, names, None)
+        };
+
+        let editor = &self.editors[idx];
         let (target, expected) = if let Some(path) = path {
             let target = self.resolve_target_path(path, None)?;
             match &editor.origin {
@@ -1063,11 +1160,13 @@ impl App {
                 }
             }
         };
-        let saved = save_document(
+        let saved = save_document_selected(
             editor.document.clone(),
             target,
             expected,
             editor.id.clone(),
+            compiled_mask.clone(),
+            compiled_single,
         )
         .map_err(|e| match e {
             crate::files::SaveFailure::Message(m) => m,
@@ -1079,9 +1178,12 @@ impl App {
         })?;
         let id = saved.id.clone();
         let saved_path = saved.path.canonicalize().unwrap_or(saved.path);
-        self.editors[idx].save_as(saved.document, &saved_path);
+        self.editors[idx].apply_saved(saved.document, &saved_path, &compiled_mask);
         self.persist_editor_state(&id);
-        Ok(saved_path)
+        if let Some(root) = self.library.as_ref().map(|l| l.root().to_path_buf()) {
+            self.catalog.scan_root(&root);
+        }
+        Ok((saved_path, compiled_names))
     }
 }
 
@@ -1196,7 +1298,7 @@ fn editor_origin_json(origin: &DraftOrigin) -> serde_json::Value {
     }
 }
 
-fn definition_json(problem: usize, def: &ti_tns::Definition) -> serde_json::Value {
+fn definition_json(problem: usize, def: &ti_tns::Definition, compiled: bool) -> serde_json::Value {
     let r = &def.routine;
     serde_json::json!({
         "problem": problem,
@@ -1206,6 +1308,7 @@ fn definition_json(problem: usize, def: &ti_tns::Definition) -> serde_json::Valu
         "access": match r.access { Access::Local => "local", Access::Private => "private", Access::Public => "public" },
         "signature": r.signature(),
         "read_only": def.read_only,
+        "compiled": compiled,
         "body": r.body,
     })
 }
@@ -1215,11 +1318,17 @@ fn document_summary(editor: &Editor) -> serde_json::Value {
         .document
         .problems
         .iter()
-        .map(|prob| {
+        .enumerate()
+        .map(|(p_idx, prob)| {
             let defs: Vec<_> = prob
                 .definitions
                 .iter()
-                .map(|def| definition_json(prob.number, def))
+                .enumerate()
+                .map(|(d_idx, def)| {
+                    let compiled =
+                        editor.compile_state(p_idx, d_idx) == CompileState::Compiled;
+                    definition_json(prob.number, def, compiled)
+                })
                 .collect();
             let symbols: Vec<_> = prob
                 .symbols
@@ -1394,10 +1503,43 @@ mod tests {
         let (saved_default, _) = app.handle_live_request(BridgeRequest::SaveDocument {
             document: Some("kegel".into()),
             path: None,
+            routine: None,
         });
         assert!(saved_default.ok, "{:?}", saved_default.error);
         assert!(sub.join("kegel.tns").is_file());
         assert!(!lib.path().join("kegel.tns").exists());
+
+        // Single-routine compile & save preserves uncompiled sibling edits
+        let (added_broken, _) = app.handle_live_request(BridgeRequest::UpsertDefinition {
+            document: Some("kegel".into()),
+            problem: None,
+            name: "nochunfertig".into(),
+            new_name: None,
+            kind: Some(Kind::Function),
+            access: Some(Access::Public),
+            params: Some(vec!["rad1".into()]),
+            body: "Return rad1+1".into(),
+            save: None,
+        });
+        assert!(added_broken.ok);
+        let (saved_single, _) = app.handle_live_request(BridgeRequest::SaveDocument {
+            document: Some("kegel".into()),
+            path: None,
+            routine: Some("doppelt".into()),
+        });
+        assert!(saved_single.ok, "{:?}", saved_single.error);
+        assert_eq!(saved_single.data["compiled"], serde_json::json!(["doppelt"]));
+        assert_eq!(saved_single.data["uncompiled_remaining"], 1);
+        assert!(app.editors[0].dirty);
+
+        let (saved_all, _) = app.handle_live_request(BridgeRequest::SaveDocument {
+            document: Some("kegel".into()),
+            path: None,
+            routine: None,
+        });
+        assert!(saved_all.ok, "{:?}", saved_all.error);
+        assert_eq!(saved_all.data["uncompiled_remaining"], 0);
+        assert!(!app.editors[0].dirty);
 
         // 4. Explicit save: false draft mode
         let (draft_doc, _) = app.handle_live_request(BridgeRequest::CreateDocument {
@@ -1436,6 +1578,18 @@ mod tests {
         assert!(read_direct.ok);
         assert_eq!(read_direct.data["name"], "direkt.tns");
 
+        app.editors.retain(|editor| editor.name != "direkt");
+        let next_tab = app.editors.len();
+        app.active_editor = None;
+        app.page = Page::Calculator;
+        let (opened, _) = app.handle_live_request(BridgeRequest::OpenDocument {
+            path: direct_path.display().to_string(),
+        });
+        assert!(opened.ok, "{:?}", opened.error);
+        assert_eq!(opened.data["opened_in_editor"], true);
+        assert_eq!(app.active_editor, Some(next_tab));
+        assert_eq!(app.page, Page::Editor);
+
         // 6. Overwrite blockers: create_document and save_document must not overwrite existing files
         let before_bytes = std::fs::read(&direct_path).unwrap();
         let (blocked_create, _) = app.handle_live_request(BridgeRequest::CreateDocument {
@@ -1452,6 +1606,7 @@ mod tests {
         let (blocked_save_as, _) = app.handle_live_request(BridgeRequest::SaveDocument {
             document: Some("entwurf".into()),
             path: Some(direct_path.display().to_string()),
+            routine: None,
         });
         assert!(!blocked_save_as.ok);
         assert!(blocked_save_as.error.unwrap().contains("existiert bereits"));
@@ -1592,5 +1747,16 @@ mod tests {
             app.calculator.session.settings.complex_format,
             ti_basic::ComplexFormat::Rectangular
         );
+    }
+
+    #[test]
+    fn mcp_config_json_binds_desktop_home_without_client_specific_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = AppData::open(dir.path().to_path_buf()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&mcp_config_json(Some(&data))).unwrap();
+        let server = &json["mcpServers"]["ti-respire"];
+        assert_eq!(server["args"], serde_json::json!(["mcp"]));
+        let expected_home = crate::editor::display_path(&dir.path().canonicalize().unwrap());
+        assert_eq!(server["env"]["TI_RESPIRE_HOME"], expected_home);
     }
 }

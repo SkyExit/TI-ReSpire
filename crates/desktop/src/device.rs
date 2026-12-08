@@ -131,7 +131,11 @@ impl App {
         }))
     }
 
-    pub fn save_device_copy_and_upload(&mut self) -> Task<Message> {
+    pub fn save_device_copy_and_upload_selected(
+        &mut self,
+        compiled_mask: Vec<Vec<bool>>,
+        compiled_routine: Option<String>,
+    ) -> Task<Message> {
         if self.usb_busy {
             self.error("USB-Vorgang läuft bereits");
             return Task::none();
@@ -168,7 +172,13 @@ impl App {
         let serial = serial.clone();
         let local_copy = local_copy.clone();
         let data = self.data.clone();
-        let library = document.has_library();
+        let library = document.has_selected_library(|p, d| {
+            compiled_mask
+                .get(p)
+                .and_then(|row| row.get(d))
+                .copied()
+                .unwrap_or(false)
+        });
 
         self.flush_autosave_now();
         if matching_device.is_some() {
@@ -186,7 +196,13 @@ impl App {
                 {
                     return Err(ti_tns::Error::LibraryName(name).into());
                 }
-                let bytes = document.encode(&name)?;
+                let bytes = document.encode_selected(&name, |p, d| {
+                    compiled_mask
+                        .get(p)
+                        .and_then(|row| row.get(d))
+                        .copied()
+                        .unwrap_or(false)
+                })?;
                 let compiled_doc = Document::read(bytes)?;
                 let updated_copy = match &data {
                     Some(app_data) => Some(
@@ -206,6 +222,7 @@ impl App {
                     return Ok(DeviceSavedOutcome::CompiledOffline {
                         editor_id,
                         local_copy: updated_copy,
+                        compiled_mask,
                     });
                 };
 
@@ -235,6 +252,8 @@ impl App {
                     local_copy: updated_copy,
                     library,
                     backup,
+                    compiled_mask,
+                    compiled_routine,
                 }))
             })();
             Message::FileResult(FileResult::DeviceSaved(result))
@@ -309,6 +328,11 @@ impl App {
             }
         };
         let document = editor.document.clone();
+        let compiled_mask: Vec<Vec<bool>> = document
+            .problems
+            .iter()
+            .map(|p| vec![true; p.definitions.len()])
+            .collect();
         let data = self.data.clone();
         let library = document.has_library();
         let editor_id = editor.id.clone();
@@ -389,6 +413,8 @@ impl App {
                     local_copy,
                     library,
                     backup,
+                    compiled_mask,
+                    compiled_routine: None,
                 })
             })();
             Message::FileResult(FileResult::Transfer(result))
@@ -406,11 +432,12 @@ impl App {
             .find(|editor| editor.id == upload.editor_id)
             && !matches!(&editor.origin, DraftOrigin::Local(_))
         {
-            editor.save_as_device(
+            editor.apply_saved_device(
                 upload.document,
                 upload.path.to_string(),
                 upload.serial,
                 upload.local_copy,
+                &upload.compiled_mask,
             );
             self.persist_editor_state(&upload.editor_id);
         }

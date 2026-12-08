@@ -193,6 +193,11 @@ impl App {
             .map(restore_session)
             .unwrap_or((Vec::new(), None, Page::Local));
 
+        let mut calculator = Calculator::default();
+        if let Some(entries) = data.as_ref().and_then(|d| d.calculator_history().ok()) {
+            calculator.load_history(entries);
+        }
+
         let mut state = Self {
             page,
             data,
@@ -219,7 +224,7 @@ impl App {
             active_editor,
             problems_width: 230.0,
             dark_mode,
-            calculator: Calculator::default(),
+            calculator,
             notice,
             modal: None,
             new_release: None,
@@ -437,6 +442,9 @@ impl App {
                 if self.folder.as_ref() == Some(&folder) {
                     tasks.push(self.refresh_local());
                 }
+                if let Some(root) = self.library.as_ref().map(|l| l.root().to_path_buf()) {
+                    self.catalog.scan_root(&root);
+                }
                 self.reload_clean_editors_in(&folder);
                 Task::batch(tasks)
             }
@@ -498,6 +506,7 @@ impl App {
                         self.calculator.error = out.error;
                     }
                     self.calculator.push_entry(out.input, out.rows, out.answer);
+                    self.save_calculator_history();
                 }
                 Task::none()
             }
@@ -605,7 +614,7 @@ impl App {
                 if let Some(Modal::McpInfo { copied }) = &mut self.modal {
                     *copied = true;
                 }
-                iced::clipboard::write(mcp_bridge::mcp_config_json())
+                iced::clipboard::write(mcp_bridge::mcp_config_json(self.data.as_ref()))
             }
             Message::UndoAiActivity => {
                 self.ai_activity = None;
@@ -700,6 +709,13 @@ impl App {
         self.save_session();
     }
 
+    pub fn save_calculator_history(&self) {
+        let Some(data) = &self.data else {
+            return;
+        };
+        let _ = data.set_calculator_history(&self.calculator.to_history());
+    }
+
     fn save_all_sync(&mut self) {
         self.autosave_dirty_ids.clear();
         if let Some(data) = &self.data {
@@ -707,6 +723,7 @@ impl App {
                 let _ = data.write_draft_sync(&editor.draft(), &editor.base);
             }
         }
+        self.save_calculator_history();
         self.save_session();
         if let Some(writer) = &self.drafts {
             writer.flush();

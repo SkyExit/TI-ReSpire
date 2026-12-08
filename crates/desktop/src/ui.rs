@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use iced::advanced::text::{Paragraph as _, Renderer as _, Text as AdvText};
 use iced::advanced::widget::{Operation, Tree, Widget, tree};
 use iced::advanced::{Clipboard, Layout, Renderer as _, Shell, layout, mouse, overlay, renderer};
 use iced::widget::{
@@ -7,8 +8,8 @@ use iced::widget::{
     stack, text, text_input, tooltip,
 };
 use iced::{
-    Alignment, Border, Color, Element, Event, Font, Length, Rectangle, Renderer, Size,
-    Theme, Vector, color, font, theme,
+    Alignment, Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Renderer,
+    Size, Theme, Vector, alignment, color, font, theme,
 };
 
 use crate::app::{App, LIST_ID, Message, Page};
@@ -189,7 +190,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     ];
     let base = container(main).style(move |_| container::background(p.bg));
     let output: Element<'_, Message> = match app.modal.as_ref() {
-        Some(modal) => stack![base, opaque(dialog(modal, p))].into(),
+        Some(modal) => stack![base, opaque(dialog(app, modal, p))].into(),
         None => base.into(),
     };
     if let Some(started) = started {
@@ -366,14 +367,13 @@ fn rail(app: &App, p: Palette) -> Element<'_, Message> {
             let open_btn = button(
                 row![
                     icon::draw(Icon::Document, 15.0, close_color),
-                    container(
-                        text(format!("{}.tns", editor.name))
-                            .font(if active { SEMIBOLD } else { SANS })
-                            .size(13)
-                            .wrapping(iced::widget::text::Wrapping::None)
-                    )
-                    .width(Length::Fill)
-                    .clip(true),
+                    clipped_text(
+                        format!("{}.tns", editor.name),
+                        if active { SEMIBOLD } else { SANS },
+                        13.0,
+                        None,
+                        p,
+                    ),
                 ]
                 .extend(editor.dirty.then(|| {
                     text("*")
@@ -641,37 +641,21 @@ fn local(app: &App, p: Palette) -> Element<'_, Message> {
         action("Importieren …", Message::Files(File::Import), true, p),
     ]
     .spacing(8);
-    let location = if relative.as_os_str().is_empty() {
-        row![
-            text(full_root_path)
-                .font(SEMIBOLD)
-                .size(15)
-                .color(p.text)
-                .wrapping(iced::widget::text::Wrapping::None)
-        ]
+    let location: Element<'_, Message> = if relative.as_os_str().is_empty() {
+        clipped_text(full_root_path, SEMIBOLD, 15.0, Some(p.text), p).into()
     } else {
         row![
             quiet_action(full_root_path, Message::Files(File::Folder(root.to_owned())), p),
             text("›").size(16).color(p.muted),
-            text(display_path(relative))
-                .font(SEMIBOLD)
-                .size(15)
-                .color(p.text)
-                .wrapping(iced::widget::text::Wrapping::None),
+            clipped_text(display_path(relative), SEMIBOLD, 15.0, Some(p.text), p)
+                .into_with_tooltip(full_folder_path),
         ]
+        .align_y(Alignment::Center)
+        .spacing(6)
+        .width(Length::Fill)
+        .into()
     };
-    let location_bar = tooltip(
-        container(location.align_y(Alignment::Center).spacing(6))
-            .width(Length::Fill)
-            .clip(true),
-        container(text(full_folder_path).size(13).color(p.text))
-            .padding(6)
-            .style(move |_| {
-                container::background(p.panel)
-                    .border(Border::default().color(p.border).width(1).rounded(5))
-            }),
-        tooltip::Position::Bottom,
-    );
+    let location_bar = container(location).width(Length::Fill);
     let nav = row![
         icon::draw(Icon::Folder, 18.0, p.green),
         location_bar,
@@ -1167,16 +1151,12 @@ fn row_name(name: &str, folder: bool, action: File, p: Palette) -> Element<'stat
     button(
         row![
             icon::draw(icon, 19.0, p.green),
-            text(name.to_owned())
-                .font(SEMIBOLD)
-                .size(15)
-                .wrapping(iced::widget::text::Wrapping::None),
+            clipped_text(name.to_owned(), SEMIBOLD, 15.0, None, p),
         ]
         .align_y(Alignment::Center)
         .spacing(8),
     )
     .width(Length::Fill)
-    .clip(true)
     .padding([7, 5])
     .on_press(Message::Files(action))
     .style(move |_, status| button_style(Tone::Quiet, status, p))
@@ -1217,7 +1197,7 @@ fn empty(
     .into()
 }
 
-fn dialog(modal: &Modal, p: Palette) -> Element<'_, Message> {
+fn dialog<'a>(app: &'a App, modal: &'a Modal, p: Palette) -> Element<'a, Message> {
     if let Modal::Update {
         release,
         busy,
@@ -1292,15 +1272,19 @@ fn dialog(modal: &Modal, p: Palette) -> Element<'_, Message> {
             .into();
     }
     if let Modal::McpInfo { copied } = modal {
-        let config = crate::mcp_bridge::mcp_config_json();
-        let status_label = "Aktiv (Live-Vorschau im Editor und Dateisystem)";
+        let config = crate::mcp_bridge::mcp_config_json(app.data.as_ref());
+        let (status_label, status_color) = if app.bridge_active {
+            ("Aktiv (Live-Bridge bereit)", p.green)
+        } else {
+            ("Desktop-Bridge nicht aktiv", p.warning)
+        };
         let body = column![
             text("Lokaler MCP-Connector")
                 .font(SEMIBOLD)
                 .size(23)
                 .color(p.text),
-            text(status_label).size(13).color(p.green),
-            text("Trage diese Konfiguration in Claude Desktop, Gemini CLI / Antigravity oder ChatGPT Desktop ein. LLMs können damit .tns-Dateien und Entwürfe live bearbeiten sowie Programme und das CAS-System direkt im Rechner testen.")
+            text(status_label).size(13).color(status_color),
+            text("Kopiere diese JSON-Konfiguration und füge sie in Claude, Codex oder Gemini ein. KI-Assistenten können damit .tns-Dateien live im Editor bearbeiten, kompilieren, speichern und das CAS-System direkt testen.")
                 .size(13)
                 .color(p.muted),
             container(text(config).font(CODE).size(12).color(p.text))
@@ -1318,7 +1302,7 @@ fn dialog(modal: &Modal, p: Palette) -> Element<'_, Message> {
                     if *copied {
                         "Kopiert!"
                     } else {
-                        "Konfiguration kopieren"
+                        "JSON kopieren"
                     },
                     Message::CopyMcpConfig,
                     true,
@@ -1505,11 +1489,16 @@ pub fn action_if(
     } else {
         Tone::Secondary
     };
-    button(text(label.into()).font(SEMIBOLD).size(14))
-        .padding([8, 12])
-        .on_press_maybe(message)
-        .style(move |_, status| button_style(tone, status, p))
-        .into()
+    button(
+        text(label.into())
+            .font(SEMIBOLD)
+            .size(14)
+            .wrapping(iced::widget::text::Wrapping::None),
+    )
+    .padding([8, 12])
+    .on_press_maybe(message)
+    .style(move |_, status| button_style(tone, status, p))
+    .into()
 }
 
 pub fn quiet_action(
@@ -1517,11 +1506,16 @@ pub fn quiet_action(
     message: Message,
     p: Palette,
 ) -> Element<'static, Message> {
-    button(text(label.into()).font(SEMIBOLD).size(14))
-        .padding([6, 9])
-        .on_press(message)
-        .style(move |_, status| button_style(Tone::Quiet, status, p))
-        .into()
+    button(
+        text(label.into())
+            .font(SEMIBOLD)
+            .size(14)
+            .wrapping(iced::widget::text::Wrapping::None),
+    )
+    .padding([6, 9])
+    .on_press(message)
+    .style(move |_, status| button_style(Tone::Quiet, status, p))
+    .into()
 }
 
 #[derive(Clone, Copy)]
@@ -1562,5 +1556,302 @@ pub fn button_style(tone: Tone, status: button::Status, p: Palette) -> button::S
             radius: 5.0.into(),
         },
         ..Default::default()
+    }
+}
+
+pub struct ClippedText {
+    content: String,
+    tooltip: Option<String>,
+    font: Font,
+    size: f32,
+    color: Option<Color>,
+    palette: Palette,
+}
+
+impl ClippedText {
+    pub fn into_with_tooltip(mut self, tooltip: String) -> Element<'static, Message> {
+        self.tooltip = Some(tooltip);
+        Element::new(self)
+    }
+}
+
+impl From<ClippedText> for Element<'static, Message> {
+    fn from(value: ClippedText) -> Self {
+        Element::new(value)
+    }
+}
+
+pub fn clipped_text(
+    content: impl Into<String>,
+    font: Font,
+    size: f32,
+    color: Option<Color>,
+    palette: Palette,
+) -> ClippedText {
+    ClippedText {
+        content: content.into(),
+        tooltip: None,
+        font,
+        size,
+        color,
+        palette,
+    }
+}
+
+#[derive(Default)]
+struct ClippedState {
+    truncated: bool,
+    display: String,
+    cache_key: Option<(String, u32, u32)>,
+    measured_height: f32,
+    hovered: bool,
+}
+
+fn measure_single_line(text: &str, font: Font, size: f32) -> Size {
+    let p = <Renderer as iced::advanced::text::Renderer>::Paragraph::with_text(AdvText {
+        content: text,
+        bounds: Size::INFINITE,
+        size: Pixels(size),
+        line_height: iced::widget::text::LineHeight::default(),
+        font,
+        align_x: iced::widget::text::Alignment::Default,
+        align_y: alignment::Vertical::Top,
+        shaping: iced::widget::text::Shaping::Advanced,
+        wrapping: iced::widget::text::Wrapping::None,
+    });
+    p.min_bounds()
+}
+
+fn ellipsize(text: &str, font: Font, size: f32, max_width: f32) -> String {
+    if max_width <= 4.0 {
+        return "…".into();
+    }
+    if measure_single_line("…", font, size).width > max_width {
+        return String::new();
+    }
+    let indices: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let mut lo = 0usize;
+    let mut hi = indices.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let end = indices.get(mid).copied().unwrap_or(text.len());
+        let candidate = format!("{}…", &text[..end]);
+        if measure_single_line(&candidate, font, size).width <= max_width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let end = indices.get(lo).copied().unwrap_or(text.len());
+    format!("{}…", &text[..end])
+}
+
+impl Widget<Message, Theme, Renderer> for ClippedText {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<ClippedState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(ClippedState::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Shrink)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let raw_max = limits.max().width;
+        let finite_max = raw_max.is_finite().then(|| raw_max.max(0.0));
+        let width_key = finite_max.map_or(u32::MAX, |w| w.round() as u32);
+        let size_key = (self.size * 10.0).round() as u32;
+        let state = tree.state.downcast_mut::<ClippedState>();
+        let needs_recompute = state
+            .cache_key
+            .as_ref()
+            .is_none_or(|(s, w, sz)| s != &self.content || *w != width_key || *sz != size_key);
+        let node_width = if needs_recompute {
+            let natural = measure_single_line(&self.content, self.font, self.size);
+            state.measured_height = natural.height.max(self.size * 1.25);
+            match finite_max {
+                Some(max_width) => {
+                    state.truncated = natural.width > max_width + 0.5;
+                    state.display = if state.truncated {
+                        ellipsize(&self.content, self.font, self.size, max_width)
+                    } else {
+                        self.content.clone()
+                    };
+                    state.cache_key = Some((self.content.clone(), width_key, size_key));
+                    max_width
+                }
+                None => {
+                    state.truncated = false;
+                    state.display = self.content.clone();
+                    state.cache_key = Some((self.content.clone(), width_key, size_key));
+                    natural.width
+                }
+            }
+        } else {
+            finite_max.unwrap_or_else(|| {
+                measure_single_line(&self.content, self.font, self.size).width
+            })
+        };
+        layout::Node::new(Size::new(node_width, state.measured_height))
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if matches!(
+            event,
+            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)
+        ) {
+            let state = tree.state.downcast_mut::<ClippedState>();
+            let now_hovered = cursor.is_over(layout.bounds()) && cursor.is_over(*viewport);
+            if state.hovered != now_hovered {
+                state.hovered = now_hovered;
+                if state.truncated {
+                    shell.request_redraw();
+                }
+            }
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let Some(clip) = bounds.intersection(viewport) else {
+            return;
+        };
+        let state = tree.state.downcast_ref::<ClippedState>();
+        let y = bounds.y + ((bounds.height - state.measured_height) * 0.5).max(0.0);
+        renderer.fill_text(
+            AdvText {
+                content: state.display.clone(),
+                bounds: Size::new(bounds.width, state.measured_height),
+                size: Pixels(self.size),
+                line_height: iced::widget::text::LineHeight::default(),
+                font: self.font,
+                align_x: iced::widget::text::Alignment::Default,
+                align_y: alignment::Vertical::Top,
+                shaping: iced::widget::text::Shaping::Advanced,
+                wrapping: iced::widget::text::Wrapping::None,
+            },
+            Point::new(bounds.x, y),
+            self.color.unwrap_or(style.text_color),
+            clip,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        _renderer: &Renderer,
+        _viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        let state = tree.state.downcast_ref::<ClippedState>();
+        if !state.truncated || !state.hovered {
+            return None;
+        }
+        let tip = self.tooltip.as_deref().unwrap_or(&self.content);
+        Some(overlay::Element::new(Box::new(ClippedTooltipOverlay {
+            anchor: layout.bounds() + translation,
+            text: tip,
+            palette: self.palette,
+        })))
+    }
+}
+
+struct ClippedTooltipOverlay<'a> {
+    anchor: Rectangle,
+    text: &'a str,
+    palette: Palette,
+}
+
+impl overlay::Overlay<Message, Theme, Renderer> for ClippedTooltipOverlay<'_> {
+    fn layout(&mut self, _renderer: &Renderer, bounds: Size) -> layout::Node {
+        let max_text_w = 400.0_f32.min((bounds.width - 28.0).max(80.0));
+        let p = <Renderer as iced::advanced::text::Renderer>::Paragraph::with_text(AdvText {
+            content: self.text,
+            bounds: Size::new(max_text_w, f32::INFINITY),
+            size: Pixels(12.0),
+            line_height: iced::widget::text::LineHeight::default(),
+            font: SANS,
+            align_x: iced::widget::text::Alignment::Default,
+            align_y: alignment::Vertical::Top,
+            shaping: iced::widget::text::Shaping::Advanced,
+            wrapping: iced::widget::text::Wrapping::WordOrGlyph,
+        });
+        let text_size = p.min_bounds();
+        let pad_x = 8.0_f32;
+        let pad_y = 5.0_f32;
+        let box_w = text_size.width + pad_x * 2.0;
+        let box_h = text_size.height + pad_y * 2.0;
+        let x = self.anchor.x.clamp(6.0, (bounds.width - box_w - 6.0).max(6.0));
+        let below_y = self.anchor.y + self.anchor.height + 5.0;
+        let y = if below_y + box_h <= bounds.height - 6.0 {
+            below_y
+        } else {
+            (self.anchor.y - box_h - 5.0).max(6.0)
+        };
+        layout::Node::new(Size::new(box_w, box_h)).move_to(Point::new(x, y))
+    }
+
+    fn draw(
+        &self,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+    ) {
+        let bounds = layout.bounds();
+        let p = self.palette;
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds,
+                border: Border::default().color(p.border).width(1.0).rounded(5.0),
+                ..Default::default()
+            },
+            p.panel,
+        );
+        renderer.fill_text(
+            AdvText {
+                content: self.text.to_owned(),
+                bounds: Size::new((bounds.width - 16.0).max(1.0), (bounds.height - 10.0).max(1.0)),
+                size: Pixels(12.0),
+                line_height: iced::widget::text::LineHeight::default(),
+                font: SANS,
+                align_x: iced::widget::text::Alignment::Default,
+                align_y: alignment::Vertical::Top,
+                shaping: iced::widget::text::Shaping::Advanced,
+                wrapping: iced::widget::text::Wrapping::WordOrGlyph,
+            },
+            Point::new(bounds.x + 8.0, bounds.y + 5.0),
+            p.text,
+            bounds,
+        );
     }
 }

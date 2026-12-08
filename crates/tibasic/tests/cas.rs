@@ -492,3 +492,24 @@ fn cas_validation_v051_fixes() {
         "[[3, 0][0, 8]]"
     );
 }
+
+#[test]
+fn cas_solves_scaled_radical_equations_with_symbolic_constants() {
+    let orb = evaluate("approx(solve(2*π*sqrt(x^3/3.986004418E14)=9952.01405049,x))")
+        .unwrap()
+        .to_string();
+    let orb_val: f64 = orb.strip_prefix("x=").unwrap().parse().unwrap();
+    assert!((orb_val - 1.0e7).abs() < 1e-3, "got {orb}");
+
+    assert_eq!(
+        evaluate("solve(π*sqrt(x)=6*π, x)").unwrap().to_string(),
+        "x=36"
+    );
+
+    let pend = evaluate("approx(solve(2*π*sqrt(x/9.80665)=2, x))")
+        .unwrap()
+        .to_string();
+    let pend_val: f64 = pend.strip_prefix("x=").unwrap().parse().unwrap();
+    let expected = 9.80665 / (std::f64::consts::PI * std::f64::consts::PI);
+    assert!((pend_val - expected).abs() < 1e-8, "got {pend}");
+}

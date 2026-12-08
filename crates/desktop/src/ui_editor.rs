@@ -5,6 +5,7 @@ use iced::advanced::widget::{Operation, Tree, Widget, tree};
 use iced::advanced::{Clipboard, Layout, Renderer as _, Shell, layout, mouse, overlay, renderer};
 use iced::widget::{
     Column, Space, button, column, container, keyed_column, row, scrollable, text, text_editor,
+    tooltip,
 };
 use iced::{
     Alignment, Border, Color, Element, Event, Length, Pixels, Point, Rectangle, Renderer, Size,
@@ -14,14 +15,14 @@ use ti_basic::{Access, Kind};
 use ti_library::DraftOrigin;
 
 use crate::app::{App, CODE_ID, CODE_SCROLL_ID, EditorAction as Edit, Message};
-use crate::editor::{Editor, LINES_PER_PAGE, Mode, Template};
+use crate::editor::{CompileState, Editor, LINES_PER_PAGE, Mode, Template};
 use crate::files::FileAction as File;
 use crate::highlight::{TiBasicHighlightSettings, TiBasicHighlighter};
 use crate::icon::{self, Icon};
 use crate::math;
 use crate::ui::{
-    CODE, Palette, SEMIBOLD, Tone, action, action_if, button_style, content, divider, heading,
-    input, panel, quiet_action,
+    CODE, Palette, SANS, SEMIBOLD, Tone, action, action_if, button_style, clipped_text, content,
+    divider, heading, input, panel, quiet_action,
 };
 
 const CODE_FONT_SIZE: f32 = 15.0;
@@ -60,11 +61,13 @@ pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
             container(
                 row![
                     icon::draw(Icon::Check, 14.0, p.green),
-                    text(&activity.summary)
-                        .font(SEMIBOLD)
-                        .size(13)
-                        .color(p.green)
-                        .width(Length::Fill),
+                    clipped_text(
+                        activity.summary.clone(),
+                        SEMIBOLD,
+                        13.0,
+                        Some(p.green),
+                        p,
+                    ),
                     action_if(
                         "Rückgängig",
                         (activity.can_undo && editor.writable() && !app.file_busy)
@@ -95,7 +98,7 @@ pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
             })
         });
     let tools = row![
-        action_if(
+        toolbar_action_if(
             "Syntax prüfen",
             editor
                 .routine()
@@ -104,14 +107,14 @@ pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
             false,
             p,
         ),
-        action_if(
-            "Kopie …",
+        toolbar_action_if(
+            "Kopie speichern",
             (!app.file_busy).then_some(Message::Files(File::Save(true))),
             false,
             p,
         ),
-        action_if(
-            "Auf Gerät …",
+        toolbar_action_if(
+            "Auf Gerät senden",
             (!app.file_busy
                 && !app.usb_busy
                 && app.device().is_some()
@@ -120,14 +123,15 @@ pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
             false,
             p,
         ),
-        action_if(
+        toolbar_action_if(
             save_label,
             can_save.then_some(Message::Files(File::Save(false))),
             true,
             p,
         ),
     ]
-    .spacing(7);
+    .spacing(6)
+    .align_y(Alignment::Center);
 
     let split = Element::new(SplitPane {
         left: container(tree(editor, p)).clip(true).into(),
@@ -142,15 +146,44 @@ pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .clip(true);
-    content(
-        column![
-            row![heading(title, editor.origin_label(), p), tools]
-                .spacing(10)
-                .align_y(Alignment::Center),
+    let header = column![
+        row![
+            clipped_text(title, SEMIBOLD, 28.0, Some(p.text), p),
+            tools,
         ]
-        .extend(ai_banner.map(Element::from))
-        .push(dimensions),
+        .spacing(12)
+        .align_y(Alignment::Center),
+        clipped_text(editor.origin_label(), SANS, 13.0, Some(p.muted), p),
+    ]
+    .spacing(4);
+    content(
+        column![header]
+            .extend(ai_banner.map(Element::from))
+            .push(dimensions),
     )
+}
+
+fn toolbar_action_if(
+    label: impl Into<String>,
+    message: Option<Message>,
+    primary: bool,
+    p: Palette,
+) -> Element<'static, Message> {
+    let tone = if primary {
+        Tone::Primary
+    } else {
+        Tone::Secondary
+    };
+    button(
+        text(label.into())
+            .font(SEMIBOLD)
+            .size(13)
+            .wrapping(iced::widget::text::Wrapping::None),
+    )
+    .padding([7, 10])
+    .on_press_maybe(message)
+    .style(move |_, status| button_style(tone, status, p))
+    .into()
 }
 
 struct SplitPane<'a> {
@@ -484,14 +517,7 @@ fn tree(editor: &Editor, p: Palette) -> Element<'_, Message> {
 
         let problem_btn = button(
             row![
-                container(
-                    text(title)
-                        .font(SEMIBOLD)
-                        .size(14)
-                        .wrapping(iced::widget::text::Wrapping::None)
-                )
-                .width(Length::Fill)
-                .clip(true),
+                clipped_text(title, SEMIBOLD, 14.0, None, p),
                 text(problem.definitions.len().to_string())
                     .size(11)
                     .color(p.muted),
@@ -540,11 +566,13 @@ fn tree(editor: &Editor, p: Palette) -> Element<'_, Message> {
                     "›"
                 };
                 let selected = problem_active && editor.definition == index;
+                let compile_state = editor.compile_state(number, index);
                 branch = branch.push(tree_child_item(
                     format!("{symbol}  {}", routine.name),
                     Message::Editor(Edit::Select(number, index)),
                     selected,
                     access,
+                    compile_state,
                     p,
                 ));
             }
@@ -806,6 +834,7 @@ fn tree_child_item(
     message: Message,
     selected: bool,
     access: &'static str,
+    compile_state: CompileState,
     p: Palette,
 ) -> Element<'static, Message> {
     let tone = if selected {
@@ -813,15 +842,30 @@ fn tree_child_item(
     } else {
         Tone::Quiet
     };
+    let (star_color, star_tip) = match compile_state {
+        CompileState::Compiled => (p.green, "Kompiliert"),
+        CompileState::Uncompiled => (p.warning, "Nicht kompiliert"),
+        CompileState::Error => (p.danger_accent, "Kompilierfehler"),
+    };
+    let star = tooltip(
+        icon::draw(Icon::Star, 12.0, star_color),
+        container(text(star_tip).size(12).color(p.text))
+            .padding([4, 7])
+            .style(move |_| {
+                container::background(p.panel)
+                    .border(Border::default().color(p.border).width(1).rounded(5))
+            }),
+        tooltip::Position::Right,
+    );
     let mut header = row![
-        container(
-            text(label)
-                .font(if selected { SEMIBOLD } else { crate::ui::SANS })
-                .size(14)
-                .wrapping(iced::widget::text::Wrapping::None)
-        )
-        .width(Length::Fill)
-        .clip(true),
+        star,
+        clipped_text(
+            label,
+            if selected { SEMIBOLD } else { SANS },
+            14.0,
+            None,
+            p,
+        ),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
@@ -998,12 +1042,14 @@ fn code<'a>(app: &'a App, editor: &'a Editor, p: Palette) -> Element<'a, Message
         source_with_gutter(editor, &routine.body, app.dark_mode, p)
     };
 
-    let compile_status = if editor.dirty {
-        text("Nicht kompiliert (lokal gesichert)")
-            .size(12)
-            .color(p.warning)
-    } else {
-        text("Kompiliert").size(12).color(p.muted)
+    let compile_status = match editor.current_compile_state() {
+        CompileState::Compiled => text("Kompiliert").size(12).color(p.green),
+        CompileState::Uncompiled => {
+            text("Nicht kompiliert (lokal gesichert)")
+                .size(12)
+                .color(p.warning)
+        }
+        CompileState::Error => text("Kompilierfehler").size(12).color(p.danger_accent),
     };
 
     let diagnostics: Element<'a, Message> = if let Some(issue) = &editor.diagnostic {
@@ -1073,12 +1119,7 @@ fn code<'a>(app: &'a App, editor: &'a Editor, p: Palette) -> Element<'a, Message
         .into()
     };
     let title = row![
-        text(routine.signature())
-            .font(CODE)
-            .size(18)
-            .color(p.text)
-            .wrapping(iced::widget::text::Wrapping::None)
-            .width(Length::Fill),
+        clipped_text(routine.signature(), CODE, 17.0, Some(p.text), p),
         action("Lokal testen", Message::Editor(Edit::Try), false, p),
     ]
     .spacing(8)

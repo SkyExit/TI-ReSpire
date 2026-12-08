@@ -607,6 +607,9 @@ impl<'a> Parser<'a> {
         .find(|word| self.at_word(word))
         {
             self.bump();
+            if self.kind == Kind::Function && matches!(name, "Request" | "RequestStr") {
+                return Err(self.error(format!("{name} ist nur in Programmen (Prgm) erlaubt")));
+            }
             let args = if self.at_statement_end() {
                 Vec::new()
             } else {

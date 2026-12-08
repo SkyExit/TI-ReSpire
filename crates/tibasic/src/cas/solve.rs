@@ -491,17 +491,35 @@ fn try_solve_isolated(
         other => (other.clone(), SymExpr::zero()),
     };
 
-    // var_part = const_part -> strip constant multiplier k * f(u) = const_part
-    let (coeff, rest) = var_part.split_coeff();
-    let (base_term, rhs) = if !coeff.contains_var(var) && !coeff.is_one() {
-        let t = if rest.len() == 1 {
-            rest.into_iter().next().unwrap()
-        } else {
-            SymExpr::Mul(rest)
-        };
-        (t, simplify(SymExpr::div(const_part, coeff), settings)?)
-    } else {
-        (var_part, const_part)
+    // var_part = const_part -> strip all constant factors k * f(u) = const_part
+    let (base_term, rhs) = match &var_part {
+        SymExpr::Mul(factors) => {
+            let mut const_factors = Vec::new();
+            let mut var_factors = Vec::new();
+            for factor in factors {
+                if factor.contains_var(var) {
+                    var_factors.push(factor.clone());
+                } else {
+                    const_factors.push(factor.clone());
+                }
+            }
+            if !const_factors.is_empty() && !var_factors.is_empty() {
+                let const_prod = if const_factors.len() == 1 {
+                    const_factors.pop().unwrap()
+                } else {
+                    SymExpr::Mul(const_factors)
+                };
+                let term = if var_factors.len() == 1 {
+                    var_factors.pop().unwrap()
+                } else {
+                    SymExpr::Mul(var_factors)
+                };
+                (term, simplify(SymExpr::div(const_part, const_prod), settings)?)
+            } else {
+                (var_part, const_part)
+            }
+        }
+        _ => (var_part, const_part),
     };
 
     // Radical: sqrt(u) = rhs or u^(1/2) = rhs
@@ -795,6 +813,28 @@ fn try_solve_two_term_eq(
     Ok(None)
 }
 
+fn equation_scale(
+    zero_expr: &SymExpr,
+    var: &str,
+    cand: &SymExpr,
+    settings: CasSettings,
+) -> f64 {
+    let mut scale = 1.0_f64;
+    if let SymExpr::Add(terms) = zero_expr {
+        for term in terms {
+            if let Ok(val) = simplify(term.substitute(var, cand), settings)
+                && let Some((re, im)) = val.eval_complex(settings)
+            {
+                let mag = re.hypot(im);
+                if mag.is_finite() {
+                    scale = scale.max(mag);
+                }
+            }
+        }
+    }
+    scale
+}
+
 fn verify_candidates(
     zero_expr: &SymExpr,
     var: &str,
@@ -811,7 +851,8 @@ fn verify_candidates(
                 return true;
             }
             if let Some((re, im)) = val.eval_complex(settings) {
-                re.hypot(im) < 1e-9
+                let scale = equation_scale(zero_expr, var, cand, settings);
+                re.hypot(im) <= 1e-8 * scale.max(1.0)
             } else {
                 // Keep symbolic candidate if it could not be refuted numerically
                 true

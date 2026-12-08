@@ -18,6 +18,7 @@ pub enum Icon {
     ArrowUp,
     Check,
     Close,
+    Star,
 }
 
 pub fn draw(icon: Icon, size: f32, color: Color) -> Element<'static, Message> {
@@ -175,6 +176,19 @@ impl Widget<Message, Theme, Renderer> for Symbol {
             Icon::Close => {
                 stroke_line(7.0, 7.0, 17.0, 17.0, 2.1);
                 stroke_line(17.0, 7.0, 7.0, 17.0, 2.1);
+            }
+            Icon::Star => {
+                let cx = 12.0_f32;
+                let cy = 12.0_f32;
+                let r = 8.2_f32;
+                for k in 0..5 {
+                    let angle = -std::f32::consts::FRAC_PI_2
+                        + (k as f32) * (2.0 * std::f32::consts::PI / 5.0);
+                    let px = cx + r * angle.cos();
+                    let py = cy + r * angle.sin();
+                    stroke_line(cx, cy, px, py, 2.4);
+                }
+                quad([9.4, 9.4, 5.2, 5.2], 0.0, 2.6);
             }
         }
     }

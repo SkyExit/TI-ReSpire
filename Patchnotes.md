@@ -2,6 +2,13 @@
 
 This history summarizes the changes recorded in each beta version. The next version is still in development.
 
+## v0.5.3-BETA
+
+- **MCP-Connector**: Simplified the MCP Connector modal to show and copy the JSON configuration (`TI_RESPIRE_HOME` bound automatically) for Claude, Codex, or Gemini, added `opened_in_editor` reporting on `open_document`, added single-routine or full-document `save_document` compilation in both live and offline modes, allowed CAS binder variables (e.g. `solve(..., x)`) in MCP-authored expressions, and automatically cleaned up stale desktop bridge files when the UI process has exited.
+- **Calculator History**: Listed every `Request`/`RequestStr` prompt and answer plus every `Disp` string and result on its own line inside a single history register (separated by horizontal dividers), used a more compact font with line wrapping, showed prior inputs live during multi-prompt runs, and persisted the last 50 registers across restarts regardless of entry size.
+- **Editor & Per-Function Compilation**: Wrote out full toolbar button labels (**Kopie speichern**, **Auf Gerät senden**), added hover tooltips on truncated labels only when text is clipped, fixed **Kompilieren & Speichern** to open a Save dialog for unsaved temporary documents, compiled only the currently open function when saving while preserving uncompiled sibling functions, and added colored compile-status stars in the **Probleme** viewer.
+- **CAS & TI-Basic Fixes**: Fixed `solve` for radical equations scaled by symbolic constants (such as `2*π*sqrt(x^3/μ)=T`), switched candidate verification to relative equation scaling, and rejected `Request`/`RequestStr` inside `Func` definitions at compile time.
+
 ## v0.5.2-BETA
 
 - Close the desktop MCP bridge on exit while keeping independently started CLI sessions available. Retry a Windows update after the CLI from that installation has exited.

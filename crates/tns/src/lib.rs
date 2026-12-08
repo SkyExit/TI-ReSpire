@@ -178,16 +178,33 @@ impl Problem {
         Ok(index)
     }
 
-    fn metadata_valid(&self) -> Result<()> {
+    pub fn stored_name(&self, def_index: usize) -> Option<&str> {
+        let def = self.definitions.get(def_index)?;
+        let slot = def.slot?;
+        self.source
+            .as_ref()?
+            .stored
+            .get(slot)
+            .map(|stored| stored.routine.name.as_str())
+    }
+
+    fn metadata_valid_selected(&self, include: &dyn Fn(usize) -> bool) -> Result<()> {
         let mut names = self
             .source
             .as_ref()
             .map_or_else(HashSet::new, |source| source.other_names.clone());
-        for def in &self.definitions {
-            if !names.insert(name_key(&def.routine.name)) {
+        for (idx, def) in self.definitions.iter().enumerate() {
+            let name = if include(idx) {
+                &def.routine.name
+            } else if let Some(stored) = self.stored_name(idx) {
+                stored
+            } else {
+                continue;
+            };
+            if !names.insert(name_key(name)) {
                 return Err(Error::Problem {
                     problem: self.number,
-                    message: format!("Der Name {} ist bereits vergeben", def.routine.name),
+                    message: format!("Der Name {name} ist bereits vergeben"),
                 });
             }
         }
@@ -201,29 +218,29 @@ impl Problem {
             .is_none_or(|stored| stored.routine != definition.routine)
     }
 
-    fn updated_xml(&self) -> Result<Option<Vec<u8>>> {
+    fn updated_xml_selected(&self, include: &dyn Fn(usize) -> bool) -> Result<Option<Vec<u8>>> {
+        let edited = self
+            .definitions
+            .iter()
+            .enumerate()
+            .any(|(idx, definition)| include(idx) && self.changed(definition));
         if let Some(reason) = self.read_only.as_ref() {
-            if self
-                .definitions
-                .iter()
-                .any(|definition| self.changed(definition))
-            {
+            if edited {
                 return Err(Error::ReadOnly(reason.clone()));
             }
             return Ok(None);
         }
-        let edited = self
-            .definitions
-            .iter()
-            .any(|definition| self.changed(definition));
         if !edited && self.source.is_some() {
             return Ok(None);
         }
-        self.metadata_valid()?;
+        self.metadata_valid_selected(include)?;
         let mut new_symbols = String::new();
         let mut new_pages = String::new();
         let mut edits = Edits::new();
-        for definition in self.definitions.iter().filter(|def| self.changed(def)) {
+        for (idx, definition) in self.definitions.iter().enumerate() {
+            if !include(idx) || !self.changed(definition) {
+                continue;
+            }
             let routine = &definition.routine;
             if definition.read_only {
                 return Err(Error::ReadOnly(routine.name.clone()));
@@ -443,23 +460,99 @@ impl Document {
         Ok(index)
     }
 
+    pub fn has_selected_library(&self, include: impl Fn(usize, usize) -> bool) -> bool {
+        self.problems.first().is_some_and(|problem| {
+            problem.definitions.iter().enumerate().any(|(d_idx, def)| {
+                if include(0, d_idx) {
+                    def.routine.access != Access::Local
+                } else if let Some(slot) = def.slot
+                    && let Some(stored) = problem.source.as_ref().and_then(|s| s.stored.get(slot))
+                {
+                    stored.routine.access != Access::Local
+                } else {
+                    false
+                }
+            })
+        })
+    }
+
     pub fn encode(&self, document_name: &str) -> Result<Vec<u8>> {
+        self.encode_selected(document_name, |_, _| true)
+    }
+
+    pub fn encode_selected<F>(&self, document_name: &str, include: F) -> Result<Vec<u8>>
+    where
+        F: Fn(usize, usize) -> bool,
+    {
         if let Some(reason) = &self.read_only {
             return Err(Error::ReadOnly(reason.clone()));
         }
         let mut entries = BTreeMap::new();
-        for problem in &self.problems {
-            if let Some(xml) = problem.updated_xml()? {
+        for (p_idx, problem) in self.problems.iter().enumerate() {
+            if let Some(xml) = problem.updated_xml_selected(&|d_idx| include(p_idx, d_idx))? {
                 entries.insert(problem.entry.clone(), xml);
             }
         }
-        if self.has_library() && !valid_library_name(document_name) && !entries.is_empty() {
+        if self.has_selected_library(&include)
+            && !valid_library_name(document_name)
+            && !entries.is_empty()
+        {
             return Err(Error::LibraryName(document_name.into()));
         }
         if let Some(xml) = self.metadata()? {
             entries.insert(self.doc_entry.clone(), xml);
         }
         self.archive.write(entries)
+    }
+
+    pub fn merge_uncompiled_from(
+        &mut self,
+        previous: &Document,
+        compiled: &[Vec<bool>],
+    ) -> Result<()> {
+        for (p_idx, prev_prob) in previous.problems.iter().enumerate() {
+            while self.problems.len() <= p_idx {
+                self.add_problem()?;
+            }
+            let saved_defs = std::mem::take(&mut self.problems[p_idx].definitions);
+            let mut by_key: std::collections::HashMap<String, Definition> = saved_defs
+                .into_iter()
+                .map(|def| (name_key(&def.routine.name), def))
+                .collect();
+            let mut merged = Vec::with_capacity(prev_prob.definitions.len());
+            for (d_idx, prev_def) in prev_prob.definitions.iter().enumerate() {
+                let is_compiled = compiled
+                    .get(p_idx)
+                    .and_then(|row| row.get(d_idx))
+                    .copied()
+                    .unwrap_or(false);
+                if is_compiled {
+                    if let Some(saved) = by_key.remove(&name_key(&prev_def.routine.name)) {
+                        merged.push(saved);
+                    } else {
+                        merged.push(prev_def.clone());
+                    }
+                } else {
+                    let stored_key = prev_prob
+                        .stored_name(d_idx)
+                        .map(name_key)
+                        .unwrap_or_else(|| name_key(&prev_def.routine.name));
+                    if let Some(mut saved) = by_key.remove(&stored_key) {
+                        saved.routine = prev_def.routine.clone();
+                        merged.push(saved);
+                    } else {
+                        merged.push(Definition {
+                            routine: prev_def.routine.clone(),
+                            read_only: prev_def.read_only,
+                            slot: None,
+                        });
+                    }
+                }
+            }
+            merged.extend(by_key.into_values());
+            self.problems[p_idx].definitions = merged;
+        }
+        Ok(())
     }
 
     fn metadata(&self) -> Result<Option<Vec<u8>>> {

@@ -6,9 +6,15 @@ TI-ReSpire exposes a local **Model Context Protocol (MCP)** server (`ti-respire-
 
 ## 1. Live vs. Offline Execution
 
+Copy the JSON configuration from **MCP-Connector** in the desktop app and paste it into your MCP client (Claude, Codex, or Gemini). The copied snippet includes `TI_RESPIRE_HOME` so the CLI always connects to the running desktop profile.
+
+Run the local MCP client and the TI-ReSpire app on the same device. With the app open, `get_workspace_status` returns `mode: "live"`. If the desktop app closed unexpectedly, stale bridge metadata is detected and cleaned up automatically so MCP falls back cleanly to offline mode.
+
 - **Live mode** (`mode: "live"`): When the TI-ReSpire desktop app is running, MCP connects to it over the local bridge.
   - `create_document` opens an **unsaved temporary draft** by default (`save: false`).
   - Edits via `upsert_definition` and `patch_definition` appear immediately in the GUI editor (undoable) and are saved only when `save: true` or `save_document` is called.
+  - `open_document` reports `opened_in_editor: true` when it opens or activates an editor tab (`false` in offline mode).
+  - `save_document` compiles either a single `routine` or the entire document and saves it to disk (both in live and offline modes).
   - `run_expression` sees **all saved `.tns` documents in the local library AND all open unsaved drafts** in the editor.
 - **Offline mode** (`mode: "offline"`): When the desktop app is closed, MCP operates directly on disk and maintains an in-process calculator session for the lifetime of the MCP process (`run_expression` with `use_session: true`, `reset_calculator`, and `get_workspace_status`).
   - `create_document` requires `save` to be `true` or omitted.
@@ -89,7 +95,7 @@ All of the following run natively via `run_expression` (and inside `.tns` functi
 ## 5. Variable Naming Rules (Important!)
 
 - **Inside `.tns` edits (`create_document`, `upsert_definition`, `patch_definition`)**:
-  All MCP-authored parameter names, `Local`/`For`/`Request`/`DelVar` targets, and stored variable names must start with a letter and consist of **3 to 16 letters or digits** (no underscores), e.g. `rad1`, `rad2`, `vk1`, `hoehe1`, `summe2`.
+  All MCP-authored parameter names, `Local`/`For`/`Request`/`DelVar` targets, and stored variable names must start with a letter and consist of **3 to 16 letters or digits** (no underscores), e.g. `rad1`, `rad2`, `vk1`, `hoehe1`, `summe2`. Bound variables inside CAS functions (e.g. `solve(x^2=4, x)`, `derivative(sin(t), t)`) are exempt.
 - **Inside `run_expression` & `check_syntax`**:
   Standard TI-Basic / CAS names of any valid length are accepted freely (such as `x`, `y`, `t`, `λ`, `r1`, `x_0`).
 
@@ -111,7 +117,7 @@ All of the following run natively via `run_expression` (and inside `.tns` functi
 | `check_syntax` | Validates TI-Basic / CAS syntax for a standalone snippet (`code`) or stored routine (`document` + `name`). |
 | `run_expression` | Evaluates any CAS expression, session command, library routine, or interactive `Request` program (`inputs`, `angle_mode`, `calc_mode`, `complex_format`, `use_session`). |
 | `reset_calculator` | Clears persistent calculator session state and optionally sets CAS modes. |
-| `save_document` | Compiles and saves an unsaved/modified draft in live mode (never overwrites a different existing file). |
+| `save_document` | Compiles and saves a single routine (`routine`) or the entire document as a `.tns` file in both live and offline modes (never overwrites a different existing file). |
 
 ### Examples
 

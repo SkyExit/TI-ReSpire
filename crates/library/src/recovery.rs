@@ -28,12 +28,31 @@ pub enum DraftOrigin {
     },
 }
 
+pub const MAX_CALCULATOR_HISTORY: usize = 50;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CalculatorHistoryRow {
+    Request { prompt: String, answer: String },
+    Text { text: String },
+    Math { text: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalculatorHistoryEntry {
+    pub input: String,
+    #[serde(default)]
+    pub rows: Vec<CalculatorHistoryRow>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Draft {
     pub id: String,
     pub name: String,
     pub origin: DraftOrigin,
     pub problems: Vec<Vec<Routine>>,
+    #[serde(default)]
+    pub compiled: Vec<Vec<bool>>,
     pub has_base: bool,
     #[serde(default = "default_true")]
     pub dirty: bool,
@@ -196,6 +215,25 @@ impl AppData {
     pub fn set_session(&self, session: &Session) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(session)?;
         atomic_write(&self.path.join("session.json"), &bytes, None)
+    }
+
+    pub fn calculator_history(&self) -> Result<Vec<CalculatorHistoryEntry>> {
+        let path = self.path.join("calculator-history.json");
+        match read(&path) {
+            Ok(bytes) => {
+                let mut entries = serde_json::from_slice::<Vec<CalculatorHistoryEntry>>(&bytes)?;
+                entries.truncate(MAX_CALCULATOR_HISTORY);
+                Ok(entries)
+            }
+            Err(error) if error.is_missing() => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn set_calculator_history(&self, entries: &[CalculatorHistoryEntry]) -> Result<()> {
+        let capped = &entries[..entries.len().min(MAX_CALCULATOR_HISTORY)];
+        let bytes = serde_json::to_vec(capped)?;
+        atomic_write(&self.path.join("calculator-history.json"), &bytes, None)
     }
 
     pub fn device_copy_path(&self, id: &str, file_name: &str) -> Result<PathBuf> {
@@ -489,6 +527,7 @@ mod tests {
                 local_copy: Some(PathBuf::from("copy.tns")),
             },
             problems: Vec::new(),
+            compiled: vec![vec![true, false]],
             has_base: true,
             dirty: false,
             problem: 1,
@@ -500,8 +539,35 @@ mod tests {
         let recovered = data.recover("doc-1").unwrap();
         assert_eq!(recovered.base, b"base-v2");
         assert!(!recovered.draft.dirty);
+        assert_eq!(recovered.draft.compiled, vec![vec![true, false]]);
         assert_eq!(recovered.draft.problem, 1);
         assert_eq!(recovered.draft.definition, 2);
+    }
+
+    #[test]
+    fn calculator_history_persists_last_50_registers_regardless_of_size() {
+        let root = tempfile::tempdir().unwrap();
+        let data = AppData::open(root.path().to_path_buf()).unwrap();
+        assert!(data.calculator_history().unwrap().is_empty());
+
+        let mut entries = Vec::new();
+        for idx in 0..55 {
+            let rows = (0..25)
+                .map(|line| CalculatorHistoryRow::Text {
+                    text: format!("Register {idx} line {line}: {}", "x".repeat(120)),
+                })
+                .collect();
+            entries.push(CalculatorHistoryEntry {
+                input: format!("prog({idx})"),
+                rows,
+            });
+        }
+        data.set_calculator_history(&entries).unwrap();
+        let loaded = data.calculator_history().unwrap();
+        assert_eq!(loaded.len(), MAX_CALCULATOR_HISTORY);
+        assert_eq!(loaded[0].input, "prog(0)");
+        assert_eq!(loaded[49].input, "prog(49)");
+        assert_eq!(loaded[0].rows.len(), 25);
     }
 
     #[test]

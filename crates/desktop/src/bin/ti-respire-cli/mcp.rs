@@ -193,6 +193,9 @@ fn call_tool(data: &AppData, offline_session: &mut Session, name: &str, args: Va
     if let Some(live_result) = bridge::send(data, request.clone()) {
         return match live_result {
             Ok(resp) => response_to_mcp(resp, "live"),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => mcp_tool_error(&format!(
+                "Die lokale Verbindung zur TI-ReSpire-Oberfläche über 127.0.0.1 wurde verweigert ({err}). Starte den Server über die MCP-Einstellungen des lokalen Clients auf demselben Gerät wie die Oberfläche."
+            )),
             Err(err) => mcp_tool_error(&format!("Live-Bridge-Fehler: {err}")),
         };
     }
@@ -462,6 +465,7 @@ fn tool_to_request(name: &str, args: &Value) -> Result<BridgeRequest, String> {
         "save_document" => Ok(BridgeRequest::SaveDocument {
             document: str_opt("document"),
             path: str_opt("path"),
+            routine: str_opt("routine"),
         }),
         _ => Err(format!("Unbekanntes Tool: {name}")),
     }
@@ -500,7 +504,7 @@ fn execute_offline(
                     "variables": variables,
                     "user_routines": user_routines,
                 },
-                "hint": "The TI-ReSpire desktop app is closed. File operations run directly on disk with a persistent offline calculator session."
+                "hint": "The desktop bridge is unavailable. File operations run directly on disk with a persistent offline calculator session."
             }))
         }
         BridgeRequest::ListLibrary { subfolder } => {
@@ -526,7 +530,14 @@ fn execute_offline(
                 .collect();
             Ok(json!({ "folder": dir.display().to_string(), "entries": entries }))
         }
-        BridgeRequest::OpenDocument { path } | BridgeRequest::ReadDocument { document: Some(path) } => {
+        BridgeRequest::OpenDocument { path } => {
+            let resolved = resolve_offline_path(library.as_ref(), &path, None)?;
+            let doc = open_doc(&resolved)?;
+            let mut summary = offline_doc_json(&resolved, &doc);
+            summary["opened_in_editor"] = json!(false);
+            Ok(summary)
+        }
+        BridgeRequest::ReadDocument { document: Some(path) } => {
             let resolved = resolve_offline_path(library.as_ref(), &path, None)?;
             let doc = open_doc(&resolved)?;
             Ok(offline_doc_json(&resolved, &doc))
@@ -865,8 +876,73 @@ fn execute_offline(
             }
             Ok(json!({ "reset": true, "settings": offline_session.settings }))
         }
-        BridgeRequest::SaveDocument { .. } => {
-            Err("Offline edits are saved immediately".into())
+        BridgeRequest::SaveDocument {
+            document,
+            path,
+            routine,
+        } => {
+            let doc_ref = document
+                .as_deref()
+                .ok_or_else(|| "Provide 'document' in offline mode".to_owned())?;
+            let source_path = resolve_offline_path(library.as_ref(), doc_ref, None)?;
+            let doc = open_doc(&source_path)?;
+            if let Some(reason) = doc.read_only() {
+                return Err(reason.to_owned());
+            }
+            let base_fp = fingerprint(doc.original());
+            let target_path = if let Some(raw_path) = path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                resolve_offline_path(library.as_ref(), raw_path, None)?
+            } else {
+                source_path.clone()
+            };
+            let expected = if target_path == source_path {
+                Expected::Content(base_fp)
+            } else {
+                ensure_offline_target_missing(&target_path)?;
+                Expected::Missing
+            };
+            let mut compiled_names = Vec::new();
+            let mut target_coords = None;
+            if let Some(ref routine_name) = routine {
+                let (p_idx, d_idx) = find_def(&doc, None, routine_name)?;
+                let r = &doc.problems[p_idx].definitions[d_idx].routine;
+                if p_idx != 0 && r.access != Access::Local {
+                    return Err(format!(
+                        "{} muss für LibPub oder LibPriv ins erste Problem",
+                        r.name
+                    ));
+                }
+                compile(r).map_err(|diag| format!("Problem {} · {} · {diag}", p_idx + 1, r.name))?;
+                compiled_names.push(r.name.clone());
+                target_coords = Some((p_idx, d_idx));
+            } else {
+                for (p_idx, prob) in doc.problems.iter().enumerate() {
+                    for def in &prob.definitions {
+                        if p_idx != 0 && def.routine.access != Access::Local {
+                            return Err(format!(
+                                "{} muss für LibPub oder LibPriv ins erste Problem",
+                                def.routine.name
+                            ));
+                        }
+                        compile(&def.routine).map_err(|diag| {
+                            format!("Problem {} · {} · {diag}", p_idx + 1, def.routine.name)
+                        })?;
+                        compiled_names.push(def.routine.name.clone());
+                    }
+                }
+            }
+            let stem = doc_stem(&target_path)?;
+            let bytes = doc
+                .encode_selected(&stem, |p, d| {
+                    target_coords.is_none_or(|(tp, td)| tp == p && td == d)
+                })
+                .map_err(|e| e.to_string())?;
+            ti_library::save(&target_path, &bytes, expected).map_err(|e| e.to_string())?;
+            Ok(json!({
+                "saved": true,
+                "path": target_path.display().to_string(),
+                "compiled": compiled_names,
+            }))
         }
     }
 }
@@ -1076,7 +1152,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "open_document",
-            "description": "Opens a local .tns file in the running TI-ReSpire editor and returns its problems and definitions.",
+            "description": "Opens a local .tns file in the running TI-ReSpire editor and returns its problems and definitions. In offline mode it reads the file from disk. Check 'opened_in_editor' to verify the tab was opened or activated.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1230,12 +1306,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "save_document",
-            "description": "Compiles and saves the document as a .tns file. An unsaved document defaults to the active local library when 'path' is omitted. Saving to a different path cannot replace an existing file.",
+            "description": "Compiles and saves the document as a .tns file. When 'routine' is specified, only that function or program is compiled while saving the document; otherwise all definitions are compiled. An unsaved document defaults to the active local library when 'path' is omitted. Saving to a different path cannot replace an existing file.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "document": { "type": "string", "description": "Document name or path. Optional in live mode." },
-                    "path": { "type": "string", "description": "Optional destination path, relative to the active library or absolute." }
+                    "path": { "type": "string", "description": "Optional destination path, relative to the active library or absolute." },
+                    "routine": { "type": "string", "description": "Optional function or program name to compile individually." }
                 }
             }
         }
@@ -1317,6 +1394,30 @@ mod tests {
         );
         assert_eq!(created["isError"], false);
         assert!(lib.path().join("mathe.tns").is_file());
+
+        let opened = call_tool(
+            &data,
+            &mut session,
+            "open_document",
+            json!({ "path": "mathe.tns" }),
+        );
+        assert_eq!(opened["isError"], false);
+        let opened_json: Value =
+            serde_json::from_str(opened["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(opened_json["mode"], "offline");
+        assert_eq!(opened_json["opened_in_editor"], false);
+
+        let saved_offline = call_tool(
+            &data,
+            &mut session,
+            "save_document",
+            json!({ "document": "mathe.tns", "routine": "doppelt" }),
+        );
+        assert_eq!(saved_offline["isError"], false, "{saved_offline:?}");
+        let saved_json: Value =
+            serde_json::from_str(saved_offline["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(saved_json["saved"], true);
+        assert_eq!(saved_json["compiled"], json!(["doppelt"]));
 
         let patched = call_tool(
             &data,

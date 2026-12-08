@@ -285,3 +285,22 @@ fn interactive_request_evaluates_inputs_in_execution_order() {
     assert!(plain_exec.display.is_empty());
     assert!(plain_exec.events.is_empty());
 }
+
+#[test]
+fn request_commands_are_rejected_in_functions_at_compile_time() {
+    for stmt in [
+        "Request \"Wert\", val1\nReturn val1",
+        "RequestStr \"Name\", val1\nReturn val1",
+    ] {
+        let mut func = Routine::new("badfunc");
+        func.kind = Kind::Function;
+        func.body = stmt.into();
+        let err = compile(&func).unwrap_err();
+        assert!(err.message.contains("Prgm"), "unexpected: {}", err.message);
+
+        let mut prgm = Routine::new("goodprgm");
+        prgm.kind = Kind::Program;
+        prgm.body = stmt.replace("Return val1", "Disp val1");
+        assert!(compile(&prgm).is_ok());
+    }
+}

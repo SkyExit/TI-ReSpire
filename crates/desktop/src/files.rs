@@ -7,7 +7,7 @@ use ti_tns::Document;
 use ti_usb::{DeviceId, DevicePath};
 
 use crate::app::{App, Message, Page};
-use crate::editor::{Editor, stem};
+use crate::editor::{CompileState, Editor, stem};
 use crate::listing::{DeviceEntry, Listing, LocalEntry, format_date};
 
 #[derive(Debug, Clone)]
@@ -76,6 +76,8 @@ pub struct Saved {
     pub id: String,
     pub document: Document,
     pub path: PathBuf,
+    pub compiled_mask: Vec<Vec<bool>>,
+    pub compiled_routine: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +90,8 @@ pub struct Upload {
     pub local_copy: Option<PathBuf>,
     pub library: bool,
     pub backup: Option<PathBuf>,
+    pub compiled_mask: Vec<Vec<bool>>,
+    pub compiled_routine: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +100,7 @@ pub enum DeviceSavedOutcome {
     CompiledOffline {
         editor_id: String,
         local_copy: Option<PathBuf>,
+        compiled_mask: Vec<Vec<bool>>,
     },
 }
 
@@ -470,13 +475,36 @@ impl App {
                 self.file_busy = false;
                 match result {
                     Ok(Some(saved)) => {
+                        let mut uncompiled = 0;
                         if let Some(editor) =
                             self.editors.iter_mut().find(|editor| editor.id == saved.id)
                         {
-                            editor.save_as(saved.document, &saved.path);
+                            editor.apply_saved(
+                                saved.document,
+                                &saved.path,
+                                &saved.compiled_mask,
+                            );
+                            uncompiled = editor.uncompiled_count();
                         }
                         self.persist_editor_state(&saved.id);
-                        self.notice = None;
+                        if let Some(root) = self.library.as_ref().map(|l| l.root().to_path_buf()) {
+                            self.catalog.scan_root(&root);
+                        }
+                        let file_name = saved
+                            .path
+                            .file_name()
+                            .unwrap_or(saved.path.as_os_str())
+                            .to_string_lossy()
+                            .into_owned();
+                        if uncompiled > 0
+                            && let Some(routine) = saved.compiled_routine
+                        {
+                            self.success(format!(
+                                "{file_name} gespeichert ({routine} kompiliert, {uncompiled} weitere noch nicht kompiliert)"
+                            ));
+                        } else {
+                            self.success(format!("{file_name} kompiliert und gespeichert"));
+                        }
                         return self.refresh_local();
                     }
                     Ok(None) => {}
@@ -545,14 +573,33 @@ impl App {
                     Ok(DeviceSavedOutcome::CompiledOffline {
                         editor_id,
                         local_copy,
+                        compiled_mask,
                     }) => {
                         if let Some(editor) =
                             self.editors.iter_mut().find(|editor| editor.id == editor_id)
                             && let DraftOrigin::Device {
+                                path,
+                                serial,
+                                ..
+                            } = editor.origin.clone()
+                        {
+                            if let Some(ref copy_path) = local_copy
+                                && let Ok(bytes) = ti_library::read(copy_path)
+                                && let Ok(saved_doc) = Document::read(bytes)
+                            {
+                                editor.apply_saved_device(
+                                    saved_doc,
+                                    path,
+                                    serial,
+                                    local_copy,
+                                    &compiled_mask,
+                                );
+                            } else if let DraftOrigin::Device {
                                 local_copy: slot, ..
                             } = &mut editor.origin
-                        {
-                            *slot = local_copy;
+                            {
+                                *slot = local_copy;
+                            }
                         }
                         self.persist_editor_state(&editor_id);
                         self.error(
@@ -640,13 +687,6 @@ impl App {
         let Some(editor) = self.editor() else {
             return Task::none();
         };
-        if !copy && matches!(&editor.origin, DraftOrigin::Device { .. }) {
-            if let Some(reason) = editor.document.read_only() {
-                self.error(reason.to_owned());
-                return Task::none();
-            }
-            return self.save_device_copy_and_upload();
-        }
         if let Some(reason) = editor.document.read_only() {
             if copy {
                 let bytes = editor.document.original_shared();
@@ -666,7 +706,8 @@ impl App {
                                 if !ti_library::is_tns(&destination) {
                                     return Err("Der Dateiname muss mit .tns enden".into());
                                 }
-                                ti_library::save(&destination, &bytes, Expected::Missing)
+                                let expected = dialog_expected(&destination)?;
+                                ti_library::save(&destination, &bytes, expected)
                                     .map_err(|error| error.to_string())?;
                                 Ok(Some(destination))
                             })
@@ -680,45 +721,131 @@ impl App {
             self.error(reason.to_owned());
             return Task::none();
         }
+
+        // Compile only the currently open function/program before opening a dialog or writing.
+        let active_p = editor.problem;
+        let active_d = editor.definition;
+        let mut compiled_mask = editor.compiled_mask();
+        let mut compiled_routine = None;
+        if let Some(routine) = editor.routine().cloned() {
+            if active_p != 0 && routine.access != ti_basic::Access::Local {
+                return self.save_error(SaveFailure::Message(format!(
+                    "{} muss für LibPub oder LibPriv ins erste Problem",
+                    routine.name
+                )));
+            }
+            if let Err(diagnostic) = ti_basic::compile(&routine) {
+                return self.save_error(SaveFailure::Compile {
+                    problem: active_p + 1,
+                    routine: routine.name,
+                    diagnostic,
+                });
+            }
+            if let Some(slot) = compiled_mask
+                .get_mut(active_p)
+                .and_then(|row| row.get_mut(active_d))
+            {
+                *slot = true;
+            }
+            compiled_routine = Some(routine.name);
+        }
+
+        if !copy && matches!(&editor.origin, DraftOrigin::Device { .. }) {
+            return self.save_device_copy_and_upload_selected(compiled_mask, compiled_routine);
+        }
+
         let document = editor.document.clone();
         let base = editor.base.clone();
         let local = match &editor.origin {
-            DraftOrigin::Local(path) if !copy => Some(path.clone()),
+            DraftOrigin::Local(path) if !copy && path.exists() => Some(path.clone()),
             _ => None,
         };
         let name = editor.name.clone();
-        let folder = self.folder.clone();
+        let folder = self.folder.clone().filter(|p| p.is_dir());
         let id = editor.id.clone();
         self.file_busy = true;
         Task::future(async move {
-            let result = if let Some(path) = local {
-                blocking::unblock(move || {
-                    save_document(document, path, Expected::Content(fingerprint(&base)), id)
-                        .map(Some)
+            if let Some(path) = local {
+                let result = blocking::unblock(move || {
+                    save_document_selected(
+                        document,
+                        path,
+                        Expected::Content(fingerprint(&base)),
+                        id,
+                        compiled_mask,
+                        compiled_routine,
+                    )
+                    .map(Some)
                 })
-                .await
-            } else {
-                let pick = rfd::AsyncFileDialog::new()
-                    .add_filter("TI-Nspire-Dokumente", &["tns"])
-                    .set_title("TNS speichern")
-                    .set_file_name(format!("{name}.tns"));
-                let pick = if let Some(folder) = folder {
-                    pick.set_directory(folder)
+                .await;
+                return Message::FileResult(FileResult::Save(result));
+            }
+            let pick = rfd::AsyncFileDialog::new()
+                .add_filter("TI-Nspire-Dokumente", &["tns"])
+                .set_title(if copy {
+                    "Kopie speichern"
                 } else {
-                    pick
-                };
-                match pick.save_file().await {
+                    "TNS speichern"
+                })
+                .set_file_name(format!("{name}.tns"));
+            let pick = if let Some(folder) = folder {
+                pick.set_directory(folder)
+            } else {
+                pick
+            };
+            let handle = pick.save_file().await;
+            if copy {
+                let result = match handle {
                     Some(handle) => {
                         let target = tns_path(handle.path());
                         blocking::unblock(move || {
-                            save_document(document, target, Expected::Missing, id).map(Some)
+                            let expected = dialog_expected(&target)?;
+                            save_document_selected(
+                                document,
+                                target,
+                                expected,
+                                id,
+                                compiled_mask,
+                                compiled_routine,
+                            )
+                            .map(|saved| Some(saved.path))
+                            .map_err(|err| match err {
+                                SaveFailure::Message(m) => m,
+                                SaveFailure::Compile {
+                                    problem,
+                                    routine,
+                                    diagnostic,
+                                } => format!("Problem {problem} · {routine} · {diagnostic}"),
+                            })
                         })
                         .await
                     }
                     None => Ok(None),
-                }
-            };
-            Message::FileResult(FileResult::Save(result))
+                };
+                Message::FileResult(FileResult::Copy(result))
+            } else {
+                let result = match handle {
+                    Some(handle) => {
+                        let target = tns_path(handle.path());
+                        blocking::unblock(move || {
+                            let expected = dialog_expected(&target)
+                                .map_err(SaveFailure::Message)?;
+                            save_document_selected(
+                                document,
+                                target,
+                                expected,
+                                id,
+                                compiled_mask,
+                                compiled_routine,
+                            )
+                            .map(Some)
+                        })
+                        .await
+                    }
+                    None => Ok(None),
+                };
+                Message::FileResult(FileResult::Save(result))
+            }
         })
     }
 
@@ -742,6 +869,7 @@ impl App {
                     if editor.problem != problem - 1 || editor.definition != selected {
                         editor.select(problem - 1, selected);
                     }
+                    editor.set_compile_state(problem - 1, selected, CompileState::Error);
                     editor.checked = true;
                     editor.diagnostic = Some(diagnostic);
                     let focus_task = crate::app::focus_diagnostic_task(editor);
@@ -837,20 +965,43 @@ pub fn open_local(path: PathBuf) -> Result<Opened, String> {
     })
 }
 
-pub(crate) fn save_document(
+fn dialog_expected(target: &Path) -> Result<Expected, String> {
+    if target.is_file() {
+        let existing = ti_library::read(target).map_err(|error| error.to_string())?;
+        Ok(Expected::Content(fingerprint(&existing)))
+    } else {
+        Ok(Expected::Missing)
+    }
+}
+
+pub(crate) fn save_document_selected(
     document: Document,
     path: PathBuf,
     expected: Expected,
     id: String,
+    compiled_mask: Vec<Vec<bool>>,
+    compiled_routine: Option<String>,
 ) -> Result<Saved, SaveFailure> {
     if !ti_library::is_tns(&path) {
         return Err(SaveFailure::Message(
             "Der Dateiname muss mit .tns enden".into(),
         ));
     }
-    let bytes = document.encode(&stem(&path))?;
+    let bytes = document.encode_selected(&stem(&path), |p, d| {
+        compiled_mask
+            .get(p)
+            .and_then(|row| row.get(d))
+            .copied()
+            .unwrap_or(false)
+    })?;
     let document = Document::read(bytes)?;
     ti_library::save(&path, document.original(), expected)
         .map_err(|error| SaveFailure::Message(error.to_string()))?;
-    Ok(Saved { id, document, path })
+    Ok(Saved {
+        id,
+        document,
+        path,
+        compiled_mask,
+        compiled_routine,
+    })
 }

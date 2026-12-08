@@ -6,7 +6,7 @@ use iced::{Alignment, Border, Color, Element, Length, color};
 use text_editor::{Binding, KeyPress, Motion};
 
 use crate::app::{App, Message, Page};
-use crate::calculator::{Action as Calc, Calculator, INPUT_ID, PROMPT_INPUT_ID, Palette};
+use crate::calculator::{Action as Calc, CalcRow, Calculator, INPUT_ID, PROMPT_INPUT_ID, Palette};
 use crate::icon::{self, Icon};
 use crate::math;
 use crate::ui::{
@@ -75,7 +75,7 @@ fn display(calc: &Calculator) -> Element<'_, Message> {
     let (expression, preview_parts) = calc.preview_parts();
     let result = calc.results.first().and_then(|entry| {
         (entry.input == expression && calc.error.is_none() && calc.cancel.is_none())
-            .then(|| entry.values.last())
+            .then(|| entry.rows.last())
             .flatten()
     });
     let preview = if expression.is_empty() {
@@ -91,15 +91,30 @@ fn display(calc: &Calculator) -> Element<'_, Message> {
         ))
     };
     let mut preview = column![preview].spacing(3);
-    if let Some(value) = result {
-        preview = preview.push(math::scroll_formula(math::calculator_display(
-            &value.parts,
-            &value.text,
-            20,
-            LCD_INK,
-            false,
-            None,
-        )));
+    if let Some(row) = result {
+        let row_view = match row {
+            CalcRow::Math(value) => math::scroll_formula(math::calculator_display(
+                &value.parts,
+                &value.text,
+                18,
+                LCD_INK,
+                false,
+                None,
+            )),
+            CalcRow::Text(line) => text(line)
+                .font(CODE)
+                .size(15)
+                .color(LCD_INK)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+            CalcRow::Request { prompt, answer } => text(format!("{prompt}: {answer}"))
+                .font(CODE)
+                .size(13)
+                .color(LCD_INK)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+        };
+        preview = preview.push(row_view);
     }
     let mode = if calc.cancel.is_some() {
         "Rechnet …"
@@ -600,6 +615,38 @@ fn cap_style(cap: Cap, status: button::Status) -> button::Style {
     }
 }
 
+fn render_calc_row<'a>(calc_row: &'a CalcRow, p: UiPalette) -> Element<'a, Message> {
+    match calc_row {
+        CalcRow::Request { prompt, answer } => text(format!("{prompt}: {answer}"))
+            .font(CODE)
+            .size(13)
+            .color(p.muted)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+            .width(Length::Fill)
+            .into(),
+        CalcRow::Text(line) => text(line)
+            .font(CODE)
+            .size(14)
+            .color(p.text)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+            .width(Length::Fill)
+            .into(),
+        CalcRow::Math(value) => {
+            if matches!(value.parts.as_slice(), [math::Part::Text { .. }]) {
+                text(&value.text)
+                    .font(CODE)
+                    .size(15)
+                    .color(p.text)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill)
+                    .into()
+            } else {
+                math::scroll_formula(math::display_parts(&value.parts, &value.text, 16))
+            }
+        }
+    }
+}
+
 fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
     let calc = &app.calculator;
     let mut history = column![].width(Length::Fill);
@@ -609,29 +656,43 @@ fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
         } else {
             format!("Ausdruck → {}", req.variable)
         };
-        let prompt_box = column![
-            row![
-                text(&req.prompt).font(SEMIBOLD).size(15).color(p.text),
-                Space::new().width(Length::Fill),
-                text(kind_hint).font(CODE).size(12).color(p.muted),
-            ]
-            .align_y(Alignment::Center),
-            row![
-                text_input("Wert eingeben", &req.answer_input)
-                    .id(PROMPT_INPUT_ID)
-                    .font(CODE)
-                    .size(14)
-                    .padding([6, 10])
-                    .on_input(|s| Message::Calculator(Calc::PromptChanged(s)))
-                    .on_submit(Message::Calculator(Calc::PromptSubmit)),
-                action("OK", Message::Calculator(Calc::PromptSubmit), true, p),
-                quiet_action("Abbrechen", Message::Calculator(Calc::PromptCancel), p),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
+        let mut prompt_box = column![
+            text(&req.expression).font(CODE).size(12).color(p.green),
         ]
-        .spacing(8)
-        .padding([12, 17]);
+        .spacing(6)
+        .padding([10, 14]);
+        for prior in &req.partial_rows {
+            prompt_box = prompt_box.push(render_calc_row(prior, p));
+        }
+        prompt_box = prompt_box
+            .push(
+                row![
+                    text(&req.prompt)
+                        .font(SEMIBOLD)
+                        .size(14)
+                        .color(p.text)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                        .width(Length::Fill),
+                    text(kind_hint).font(CODE).size(12).color(p.muted),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .push(
+                row![
+                    text_input("Wert eingeben", &req.answer_input)
+                        .id(PROMPT_INPUT_ID)
+                        .font(CODE)
+                        .size(14)
+                        .padding([6, 10])
+                        .on_input(|s| Message::Calculator(Calc::PromptChanged(s)))
+                        .on_submit(Message::Calculator(Calc::PromptSubmit)),
+                    action("OK", Message::Calculator(Calc::PromptSubmit), true, p),
+                    quiet_action("Abbrechen", Message::Calculator(Calc::PromptCancel), p),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
         history = history
             .push(
                 container(prompt_box)
@@ -645,9 +706,9 @@ fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
     }
     if let Some(error) = &calc.error {
         history = history.push(
-            container(text(error.to_string()).size(15).color(p.danger))
+            container(text(error.to_string()).size(14).color(p.danger))
                 .width(Length::Fill)
-                .padding([12, 16]),
+                .padding([10, 14]),
         );
     }
     if calc.results.is_empty() && calc.palette.is_none() && calc.pending_request.is_none() {
@@ -687,22 +748,18 @@ fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
     }
     for (index, entry) in calc.results.iter().enumerate() {
         let mut result = column![
-            button(text(&entry.input).font(CODE).size(13))
+            button(text(&entry.input).font(CODE).size(12))
                 .on_press(Message::Calculator(Calc::Reuse(entry.input.clone())))
-                .padding([5, 0])
+                .padding([2, 0])
                 .style(move |_, status| button_style(Tone::Quiet, status, p)),
         ]
-        .spacing(7);
-        for value in &entry.values {
-            result = result.push(math::scroll_formula(math::display_parts(
-                &value.parts,
-                &value.text,
-                21,
-            )));
+        .spacing(4);
+        for row_item in &entry.rows {
+            result = result.push(render_calc_row(row_item, p));
         }
         history = history
             .push(
-                container(result.padding([13, 17]))
+                container(result.padding([10, 14]))
                     .width(Length::Fill)
                     .clip(true)
                     .style(move |_| {

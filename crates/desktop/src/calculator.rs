@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use iced::Task;
 use iced::widget::text_editor::{self, Edit, Motion};
-use ti_basic::{CalcMode, Diagnostic, Limits, RunOutcome, Session, run_in_session};
+use ti_basic::{CalcMode, Diagnostic, Limits, OutputEvent, RunOutcome, Session, Value, run_in_session};
+use ti_library::{CalculatorHistoryEntry, CalculatorHistoryRow, MAX_CALCULATOR_HISTORY};
 
 use crate::app::{App, Message};
 use crate::files::FileAction;
@@ -27,9 +28,16 @@ impl CalcValue {
 }
 
 #[derive(Debug, Clone)]
+pub enum CalcRow {
+    Request { prompt: String, answer: String },
+    Text(String),
+    Math(CalcValue),
+}
+
+#[derive(Debug, Clone)]
 pub struct CalcEntry {
     pub input: String,
-    pub values: Vec<CalcValue>,
+    pub rows: Vec<CalcRow>,
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +47,7 @@ pub struct PendingRequest {
     pub variable: String,
     pub is_string: bool,
     pub collected_inputs: Vec<String>,
+    pub partial_rows: Vec<CalcRow>,
     pub answer_input: String,
     pub approx_override: bool,
 }
@@ -47,11 +56,54 @@ pub struct PendingRequest {
 pub struct CalcOutput {
     pub generation: u64,
     pub input: String,
-    pub rows: Vec<CalcValue>,
+    pub rows: Vec<CalcRow>,
     pub answer: Option<String>,
     pub error: Option<Diagnostic>,
     pub session: Option<Session>,
     pub need_input: Option<PendingRequest>,
+}
+
+pub fn rows_from_execution(
+    output: &ti_basic::Execution,
+    include_done: bool,
+) -> (Vec<CalcRow>, Option<String>) {
+    let mut rows = Vec::new();
+    for event in &output.events {
+        match event {
+            OutputEvent::Request { prompt, input, .. } => {
+                rows.push(CalcRow::Request {
+                    prompt: prompt.clone(),
+                    answer: input.clone(),
+                });
+            }
+            OutputEvent::Disp(values) => {
+                for val in values {
+                    match val {
+                        Value::Text(s) => {
+                            for line in s.split('\n') {
+                                rows.push(CalcRow::Text(line.to_owned()));
+                            }
+                        }
+                        other => rows.push(CalcRow::Math(CalcValue::new(other.to_string()))),
+                    }
+                }
+            }
+        }
+    }
+    let answer = output.result.as_ref().map(ToString::to_string);
+    if let Some(ref value) = answer {
+        if matches!(output.result, Some(Value::Text(_))) {
+            for line in value.split('\n') {
+                rows.push(CalcRow::Text(line.to_owned()));
+            }
+        } else {
+            rows.push(CalcRow::Math(CalcValue::new(value.clone())));
+        }
+    }
+    if include_done && rows.is_empty() {
+        rows.push(CalcRow::Text("Fertig".into()));
+    }
+    (rows, answer)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,14 +205,59 @@ impl Calculator {
         }
     }
 
-    pub fn push_entry(&mut self, input: String, rows: Vec<CalcValue>, answer: Option<String>) {
+    pub fn push_entry(&mut self, input: String, rows: Vec<CalcRow>, answer: Option<String>) {
         if let Some(answer) = answer {
             self.answer = Some(answer);
         }
         if !rows.is_empty() {
-            self.results.insert(0, CalcEntry { input, values: rows });
-            self.results.truncate(24);
+            self.results.insert(0, CalcEntry { input, rows });
+            self.results.truncate(MAX_CALCULATOR_HISTORY);
         }
+    }
+
+    pub fn load_history(&mut self, entries: Vec<CalculatorHistoryEntry>) {
+        self.results = entries
+            .into_iter()
+            .take(MAX_CALCULATOR_HISTORY)
+            .map(|entry| CalcEntry {
+                input: entry.input,
+                rows: entry
+                    .rows
+                    .into_iter()
+                    .map(|row| match row {
+                        CalculatorHistoryRow::Request { prompt, answer } => {
+                            CalcRow::Request { prompt, answer }
+                        }
+                        CalculatorHistoryRow::Text { text } => CalcRow::Text(text),
+                        CalculatorHistoryRow::Math { text } => CalcRow::Math(CalcValue::new(text)),
+                    })
+                    .collect(),
+            })
+            .collect();
+    }
+
+    pub fn to_history(&self) -> Vec<CalculatorHistoryEntry> {
+        self.results
+            .iter()
+            .take(MAX_CALCULATOR_HISTORY)
+            .map(|entry| CalculatorHistoryEntry {
+                input: entry.input.clone(),
+                rows: entry
+                    .rows
+                    .iter()
+                    .map(|row| match row {
+                        CalcRow::Request { prompt, answer } => CalculatorHistoryRow::Request {
+                            prompt: prompt.clone(),
+                            answer: answer.clone(),
+                        },
+                        CalcRow::Text(text) => CalculatorHistoryRow::Text { text: text.clone() },
+                        CalcRow::Math(val) => CalculatorHistoryRow::Math {
+                            text: val.text.clone(),
+                        },
+                    })
+                    .collect(),
+            })
+            .collect()
     }
 
     fn replace(&mut self, value: &str) {
@@ -481,6 +578,7 @@ impl App {
             Action::ClearHistory => {
                 calc.results.clear();
                 calc.history = None;
+                self.save_calculator_history();
                 return Task::none();
             }
             Action::PromptChanged(val) => {
@@ -556,26 +654,7 @@ impl App {
                         if approx_override {
                             session.settings.calc_mode = original_calc_mode;
                         }
-                        let mut rows: Vec<_> = output
-                            .display
-                            .iter()
-                            .map(|values| {
-                                CalcValue::new(
-                                    values
-                                        .iter()
-                                        .map(ToString::to_string)
-                                        .collect::<Vec<_>>()
-                                        .join("  "),
-                                )
-                            })
-                            .collect();
-                        let answer = output.result.map(|value| value.to_string());
-                        if let Some(value) = answer.clone() {
-                            rows.push(CalcValue::new(value));
-                        }
-                        if rows.is_empty() {
-                            rows.push(CalcValue::new("Fertig".into()));
-                        }
+                        let (rows, answer) = rows_from_execution(&output, true);
                         Message::Output(CalcOutput {
                             generation,
                             input,
@@ -586,23 +665,27 @@ impl App {
                             need_input: None,
                         })
                     }
-                    Ok(RunOutcome::NeedsInput { prompt, .. }) => Message::Output(CalcOutput {
-                        generation,
-                        input: input.clone(),
-                        rows: Vec::new(),
-                        answer: None,
-                        error: None,
-                        session: None,
-                        need_input: Some(PendingRequest {
-                            expression: input,
-                            prompt: prompt.prompt,
-                            variable: prompt.variable,
-                            is_string: prompt.is_string,
-                            collected_inputs,
-                            answer_input: String::new(),
-                            approx_override,
-                        }),
-                    }),
+                    Ok(RunOutcome::NeedsInput { prompt, partial }) => {
+                        let (partial_rows, _) = rows_from_execution(&partial, false);
+                        Message::Output(CalcOutput {
+                            generation,
+                            input: input.clone(),
+                            rows: Vec::new(),
+                            answer: None,
+                            error: None,
+                            session: None,
+                            need_input: Some(PendingRequest {
+                                expression: input,
+                                prompt: prompt.prompt,
+                                variable: prompt.variable,
+                                is_string: prompt.is_string,
+                                collected_inputs,
+                                partial_rows,
+                                answer_input: String::new(),
+                                approx_override,
+                            }),
+                        })
+                    }
                     Err(error) => Message::Output(CalcOutput {
                         generation,
                         input,
@@ -676,5 +759,73 @@ mod tests {
             ti_basic::evaluate(&calc.expression()).unwrap().to_string(),
             "-2"
         );
+    }
+
+    #[test]
+    fn rows_from_execution_lists_requests_and_strings_per_line_in_one_register() {
+        let exec = ti_basic::Execution {
+            result: None,
+            display: vec![vec![Value::Text("Ergebnis [m/s]".into()), Value::Text("x=42".into())]],
+            events: vec![
+                OutputEvent::Request {
+                    prompt: "Delta-v [m/s]".into(),
+                    variable: "eing".into(),
+                    input: "x".into(),
+                    value: Value::Text("x".into()),
+                },
+                OutputEvent::Request {
+                    prompt: "Spezifischer Impuls [s]".into(),
+                    variable: "eing".into(),
+                    input: "300".into(),
+                    value: Value::Text("300".into()),
+                },
+                OutputEvent::Disp(vec![
+                    Value::Text("Ergebnis [m/s]".into()),
+                    Value::Text("x=42".into()),
+                ]),
+            ],
+        };
+        let (rows, answer) = rows_from_execution(&exec, true);
+        assert!(answer.is_none());
+        assert_eq!(rows.len(), 4);
+        assert!(matches!(
+            &rows[0],
+            CalcRow::Request { prompt, answer } if prompt == "Delta-v [m/s]" && answer == "x"
+        ));
+        assert!(matches!(
+            &rows[1],
+            CalcRow::Request { prompt, answer } if prompt == "Spezifischer Impuls [s]" && answer == "300"
+        ));
+        assert!(matches!(&rows[2], CalcRow::Text(s) if s == "Ergebnis [m/s]"));
+        assert!(matches!(&rows[3], CalcRow::Text(s) if s == "x=42"));
+    }
+
+    #[test]
+    fn calculator_keeps_last_50_registers_and_roundtrips_history() {
+        let mut calc = Calculator::default();
+        for i in 0..55 {
+            calc.push_entry(
+                format!("f({i})"),
+                vec![
+                    CalcRow::Request {
+                        prompt: format!("P{i}"),
+                        answer: format!("{i}"),
+                    },
+                    CalcRow::Text(format!("Zeile {}", "a".repeat(200))),
+                    CalcRow::Math(CalcValue::new(format!("{i}/2"))),
+                ],
+                Some(format!("{i}/2")),
+            );
+        }
+        assert_eq!(calc.results.len(), MAX_CALCULATOR_HISTORY);
+        assert_eq!(calc.results[0].input, "f(54)");
+        assert_eq!(calc.results[49].input, "f(5)");
+
+        let saved = calc.to_history();
+        let mut restored = Calculator::default();
+        restored.load_history(saved);
+        assert_eq!(restored.results.len(), MAX_CALCULATOR_HISTORY);
+        assert_eq!(restored.results[0].input, "f(54)");
+        assert_eq!(restored.results[0].rows.len(), 3);
     }
 }

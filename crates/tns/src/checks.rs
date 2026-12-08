@@ -216,3 +216,86 @@ fn reads_stored_variables_and_expression_functions_while_preserving_bytes() {
     );
     assert_eq!(doc.encode("test").unwrap(), archive_bytes);
 }
+
+#[test]
+fn encode_selected_compiles_only_requested_definition_and_preserves_uncompiled_edits() {
+    let mut doc = Document::new();
+    let mut r1 = make("eins", "Return x+1");
+    r1.access = Access::Public;
+    let mut r2 = make("zwei", "Return x+2");
+    r2.access = Access::Public;
+    doc.problems[0].add_definition(r1).unwrap();
+    doc.problems[0].add_definition(r2).unwrap();
+
+    // Brand-new document: compile only routine #1 (zwei), while #0 (eins) has invalid syntax!
+    doc.problems[0].definitions[0].routine.body = "Return (□)".into();
+    let bytes_first = doc
+        .encode_selected("demo", |p, d| p == 0 && d == 1)
+        .unwrap();
+    let mut saved_first = Document::read(bytes_first).unwrap();
+    assert_eq!(saved_first.problems[0].definitions.len(), 1);
+    assert_eq!(saved_first.problems[0].definitions[0].routine.name, "zwei");
+
+    saved_first
+        .merge_uncompiled_from(&doc, &[vec![false, true]])
+        .unwrap();
+    assert_eq!(saved_first.problems[0].definitions.len(), 2);
+    assert_eq!(saved_first.problems[0].definitions[0].routine.name, "eins");
+    assert_eq!(
+        saved_first.problems[0].definitions[0].routine.body,
+        "Return (□)"
+    );
+    assert_eq!(saved_first.problems[0].definitions[1].routine.name, "zwei");
+
+    // Fix eins and compile both
+    saved_first.problems[0].definitions[0].routine.body = "Return x*10".into();
+    let bytes_both = saved_first.encode("demo").unwrap();
+    let mut reopened = Document::read(bytes_both).unwrap();
+    assert_eq!(reopened.problems[0].definitions.len(), 2);
+
+    let eins_idx = reopened.problems[0]
+        .definitions
+        .iter()
+        .position(|d| d.routine.name == "eins")
+        .unwrap();
+    let zwei_idx = reopened.problems[0]
+        .definitions
+        .iter()
+        .position(|d| d.routine.name == "zwei")
+        .unwrap();
+
+    // Edit both: break eins again, update zwei, compile ONLY zwei
+    reopened.problems[0].definitions[eins_idx].routine.body = "Return (□)".into();
+    reopened.problems[0].definitions[zwei_idx].routine.body = "Return x+20".into();
+    let bytes_partial = reopened
+        .encode_selected("demo", |p, d| p == 0 && d == zwei_idx)
+        .unwrap();
+    let mut after_partial = Document::read(bytes_partial).unwrap();
+    let disk_eins = after_partial.problems[0]
+        .definitions
+        .iter()
+        .find(|d| d.routine.name == "eins")
+        .unwrap();
+    let disk_zwei = after_partial.problems[0]
+        .definitions
+        .iter()
+        .find(|d| d.routine.name == "zwei")
+        .unwrap();
+    // On disk, eins still has the last compiled version while zwei has the new version
+    assert_eq!(disk_eins.routine.body, "Return x*10");
+    assert_eq!(disk_zwei.routine.body, "Return x+20");
+
+    let mut m = vec![false, false];
+    m[zwei_idx] = true;
+    after_partial
+        .merge_uncompiled_from(&reopened, &[m])
+        .unwrap();
+    assert_eq!(
+        after_partial.problems[0].definitions[eins_idx].routine.body,
+        "Return (□)"
+    );
+    assert_eq!(
+        after_partial.problems[0].definitions[zwei_idx].routine.body,
+        "Return x+20"
+    );
+}

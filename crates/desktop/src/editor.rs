@@ -21,6 +21,13 @@ pub enum Mode {
     Source,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompileState {
+    Compiled,
+    Uncompiled,
+    Error,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Template {
     Fraction,
@@ -73,6 +80,7 @@ pub struct Editor {
     pub selected_fraction: Option<Range<usize>>,
     pub diagnostic: Option<Diagnostic>,
     pub checked: bool,
+    pub compile_states: Vec<Vec<CompileState>>,
     pub revision: u64,
     pub dirty: bool,
     lines: Vec<SourceLine>,
@@ -92,6 +100,16 @@ impl Editor {
     pub fn open(name: String, document: Document, origin: DraftOrigin) -> Self {
         let base = document.original_shared();
         let expanded_problems = (0..document.problems.len()).collect();
+        let initial_state = if matches!(origin, DraftOrigin::New) {
+            CompileState::Uncompiled
+        } else {
+            CompileState::Compiled
+        };
+        let compile_states = document
+            .problems
+            .iter()
+            .map(|p| vec![initial_state; p.definitions.len()])
+            .collect();
         let mut editor = Self {
             document,
             name,
@@ -109,6 +127,7 @@ impl Editor {
             selected_fraction: None,
             diagnostic: None,
             checked: false,
+            compile_states,
             revision: 0,
             dirty: false,
             lines: Vec::new(),
@@ -129,6 +148,11 @@ impl Editor {
         } else {
             Document::read(recovery.base)?
         };
+        let base_routines: Vec<Vec<Routine>> = document
+            .problems
+            .iter()
+            .map(|p| p.definitions.iter().map(|d| d.routine.clone()).collect())
+            .collect();
         let mut editor = Self::open(draft.name, document, draft.origin);
         for (index, definitions) in draft.problems.into_iter().enumerate() {
             if index >= editor.document.problems.len() {
@@ -153,6 +177,33 @@ impl Editor {
         } else {
             Mode::Inline
         };
+        editor.sync_compile_states();
+        for p_idx in 0..editor.document.problems.len() {
+            let d_len = editor.document.problems[p_idx].definitions.len();
+            for d_idx in 0..d_len {
+                let state = if let Some(saved) =
+                    draft.compiled.get(p_idx).and_then(|row| row.get(d_idx))
+                {
+                    if *saved {
+                        CompileState::Compiled
+                    } else {
+                        CompileState::Uncompiled
+                    }
+                } else if !draft.dirty
+                    || base_routines
+                        .get(p_idx)
+                        .and_then(|row| row.get(d_idx))
+                        .is_some_and(|base| {
+                            *base == editor.document.problems[p_idx].definitions[d_idx].routine
+                        })
+                {
+                    CompileState::Compiled
+                } else {
+                    CompileState::Uncompiled
+                };
+                editor.set_compile_state(p_idx, d_idx, state);
+            }
+        }
         let problem_count = editor.document.problems.len();
         editor.problem = draft.problem.min(problem_count.saturating_sub(1));
         let def_count = editor
@@ -183,6 +234,7 @@ impl Editor {
                         .collect()
                 })
                 .collect(),
+            compiled: self.compiled_mask(),
             has_base: !self.base.is_empty(),
             dirty: self.dirty,
             problem: self.problem,
@@ -306,11 +358,77 @@ impl Editor {
         Some(&mut self.document.problems[self.problem].definitions[self.definition].routine)
     }
 
+    pub fn sync_compile_states(&mut self) {
+        self.compile_states.resize_with(self.document.problems.len(), Vec::new);
+        for (p_idx, prob) in self.document.problems.iter().enumerate() {
+            let row = &mut self.compile_states[p_idx];
+            if row.len() < prob.definitions.len() {
+                row.resize(prob.definitions.len(), CompileState::Uncompiled);
+            } else if row.len() > prob.definitions.len() {
+                row.truncate(prob.definitions.len());
+            }
+        }
+    }
+
+    pub fn compile_state(&self, problem: usize, definition: usize) -> CompileState {
+        self.compile_states
+            .get(problem)
+            .and_then(|row| row.get(definition))
+            .copied()
+            .unwrap_or(CompileState::Uncompiled)
+    }
+
+    pub fn current_compile_state(&self) -> CompileState {
+        self.compile_state(self.problem, self.definition)
+    }
+
+    pub fn set_compile_state(&mut self, problem: usize, definition: usize, state: CompileState) {
+        self.sync_compile_states();
+        if let Some(row) = self.compile_states.get_mut(problem)
+            && let Some(slot) = row.get_mut(definition)
+        {
+            *slot = state;
+        }
+    }
+
+    pub fn compiled_mask(&self) -> Vec<Vec<bool>> {
+        self.document
+            .problems
+            .iter()
+            .enumerate()
+            .map(|(p_idx, prob)| {
+                (0..prob.definitions.len())
+                    .map(|d_idx| self.compile_state(p_idx, d_idx) == CompileState::Compiled)
+                    .collect()
+            })
+            .collect()
+    }
+
+    pub fn all_compiled(&self) -> bool {
+        self.document.problems.iter().enumerate().all(|(p_idx, prob)| {
+            (0..prob.definitions.len())
+                .all(|d_idx| self.compile_state(p_idx, d_idx) == CompileState::Compiled)
+        })
+    }
+
+    pub fn uncompiled_count(&self) -> usize {
+        self.document
+            .problems
+            .iter()
+            .enumerate()
+            .flat_map(|(p_idx, prob)| {
+                (0..prob.definitions.len())
+                    .filter(move |&d_idx| self.compile_state(p_idx, d_idx) != CompileState::Compiled)
+            })
+            .count()
+    }
+
     fn changed(&mut self) {
         self.dirty = true;
         self.revision += 1;
         self.diagnostic = None;
         self.checked = false;
+        self.set_compile_state(self.problem, self.definition, CompileState::Uncompiled);
     }
 
     pub fn name(&mut self, name: String) {
@@ -357,7 +475,11 @@ impl Editor {
         let problem = self.document.add_problem()?;
         self.expanded_problems.insert(problem);
         self.select(problem, 0);
-        self.changed();
+        self.sync_compile_states();
+        self.dirty = true;
+        self.revision += 1;
+        self.diagnostic = None;
+        self.checked = false;
         Ok(())
     }
 
@@ -821,11 +943,16 @@ impl Editor {
     }
 
     pub fn check(&mut self) {
-        let Some(routine) = self.routine() else {
+        let Some(routine) = self.routine().cloned() else {
             return;
         };
-        self.diagnostic = compile(routine).err();
+        self.diagnostic = compile(&routine).err();
         self.checked = true;
+        if self.diagnostic.is_some() {
+            self.set_compile_state(self.problem, self.definition, CompileState::Error);
+        } else if self.current_compile_state() == CompileState::Error {
+            self.set_compile_state(self.problem, self.definition, CompileState::Uncompiled);
+        }
     }
 
     pub fn goto(&mut self, line: usize, byte_column: usize) {
@@ -843,42 +970,80 @@ impl Editor {
         }
     }
 
-    pub fn save_as(&mut self, document: Document, path: &Path) {
+    pub fn apply_saved(
+        &mut self,
+        saved_doc: Document,
+        path: &Path,
+        compiled_mask: &[Vec<bool>],
+    ) {
+        let mut merged = saved_doc.clone();
+        let _ = merged.merge_uncompiled_from(&self.document, compiled_mask);
         self.name = stem(path);
         self.origin = DraftOrigin::Local(path.to_owned());
-        self.base = document.original_shared();
-        self.document = document;
+        self.base = saved_doc.original_shared();
+        self.document = merged;
+        self.apply_compile_mask(compiled_mask);
         self.refresh_body_view();
         self.selected_line = self.selected_line.min(self.line_count().saturating_sub(1));
         self.field = None;
         if self.mode == Mode::Source {
             self.goto(self.selected_line, 0);
         }
-        self.dirty = false;
+        if self.current_compile_state() == CompileState::Compiled {
+            self.diagnostic = None;
+            self.checked = true;
+        }
+        self.dirty = !self.all_compiled();
     }
 
-    pub fn save_as_device(
+    pub fn apply_saved_device(
         &mut self,
-        document: Document,
+        saved_doc: Document,
         path: String,
         serial: Option<String>,
         local_copy: Option<PathBuf>,
+        compiled_mask: &[Vec<bool>],
     ) {
+        let mut merged = saved_doc.clone();
+        let _ = merged.merge_uncompiled_from(&self.document, compiled_mask);
         self.name = stem(Path::new(&path));
         self.origin = DraftOrigin::Device {
             path,
             serial,
             local_copy,
         };
-        self.base = document.original_shared();
-        self.document = document;
+        self.base = saved_doc.original_shared();
+        self.document = merged;
+        self.apply_compile_mask(compiled_mask);
         self.refresh_body_view();
         self.selected_line = self.selected_line.min(self.line_count().saturating_sub(1));
         self.field = None;
         if self.mode == Mode::Source {
             self.goto(self.selected_line, 0);
         }
-        self.dirty = false;
+        if self.current_compile_state() == CompileState::Compiled {
+            self.diagnostic = None;
+            self.checked = true;
+        }
+        self.dirty = !self.all_compiled();
+    }
+
+    fn apply_compile_mask(&mut self, compiled_mask: &[Vec<bool>]) {
+        self.sync_compile_states();
+        for (p_idx, row) in self.compile_states.iter_mut().enumerate() {
+            for (d_idx, state) in row.iter_mut().enumerate() {
+                if compiled_mask
+                    .get(p_idx)
+                    .and_then(|r| r.get(d_idx))
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    *state = CompileState::Compiled;
+                } else if *state != CompileState::Error {
+                    *state = CompileState::Uncompiled;
+                }
+            }
+        }
     }
 }
 
@@ -1034,5 +1199,60 @@ mod tests {
         assert!(!editor.expanded_problems.contains(&0));
         editor.select(0, 0);
         assert!(editor.expanded_problems.contains(&0));
+    }
+
+    #[test]
+    fn per_function_compile_states_preserve_uncompiled_siblings_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("multi.tns");
+
+        let mut editor = Editor::open("multi".into(), Document::new(), DraftOrigin::New);
+        editor.add_routine().unwrap();
+        editor.name("alpha".into());
+        editor.set_body_live("Disp \"ok\"".into());
+        editor.add_routine().unwrap();
+        editor.name("beta".into());
+        editor.set_body_live("Return (□)".into());
+
+        assert_eq!(editor.compile_state(0, 0), CompileState::Uncompiled);
+        assert_eq!(editor.compile_state(0, 1), CompileState::Uncompiled);
+        editor.check();
+        assert_eq!(editor.compile_state(0, 1), CompileState::Error);
+
+        // Compile and save only alpha (0, 0), while beta (0, 1) remains broken/uncompiled
+        editor.select(0, 0);
+        let mask = vec![vec![true, false]];
+        let bytes = editor
+            .document
+            .encode_selected("multi", |p, d| mask[p][d])
+            .unwrap();
+        let saved_doc = Document::read(bytes).unwrap();
+        ti_library::save(&target, saved_doc.original(), ti_library::Expected::Missing).unwrap();
+        editor.apply_saved(saved_doc, &target, &mask);
+
+        assert_eq!(editor.compile_state(0, 0), CompileState::Compiled);
+        assert_eq!(editor.compile_state(0, 1), CompileState::Error);
+        assert!(editor.dirty);
+        assert_eq!(editor.uncompiled_count(), 1);
+        assert_eq!(
+            editor.document.problems[0].definitions[1].routine.body,
+            "Return (□)"
+        );
+
+        // Fix beta, check, then compile & save all
+        editor.select(0, 1);
+        editor.set_body_live("Disp 42".into());
+        editor.check();
+        assert_eq!(editor.compile_state(0, 1), CompileState::Uncompiled);
+        let mask_all = vec![vec![true, true]];
+        let bytes_all = editor
+            .document
+            .encode_selected("multi", |p, d| mask_all[p][d])
+            .unwrap();
+        let saved_all = Document::read(bytes_all).unwrap();
+        editor.apply_saved(saved_all, &target, &mask_all);
+        assert_eq!(editor.compile_state(0, 0), CompileState::Compiled);
+        assert_eq!(editor.compile_state(0, 1), CompileState::Compiled);
+        assert!(!editor.dirty);
     }
 }
