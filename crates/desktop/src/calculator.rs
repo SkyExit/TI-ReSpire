@@ -39,6 +39,7 @@ pub enum CalcRow {
     },
     Text(String),
     Math(CalcValue),
+    Done,
 }
 
 #[derive(Debug, Clone)]
@@ -82,27 +83,23 @@ pub struct CalcOutput {
     pub need_input: Option<PendingRequest>,
 }
 
-pub fn format_scientific_canonical(value: f64) -> String {
-    let v = if value == 0.0 { 0.0 } else { value };
-    format!("{v:.4E}")
-}
-
-pub fn format_scientific_display(canonical: &str, decimal_comma: bool) -> String {
-    if decimal_comma {
-        canonical.replace('.', ",")
-    } else {
-        canonical.to_owned()
-    }
-}
-
 pub fn is_plain_number_literal(raw: &str) -> bool {
     let s = raw.trim();
     let s = s.strip_prefix(['+', '-', '−']).unwrap_or(s);
     if s.is_empty() {
         return false;
     }
-    let (mantissa, exp) = match s.find(['e', 'E']) {
-        Some(idx) => (&s[..idx], Some(&s[idx + 1..])),
+    let (mantissa, exp) = match s.find(['e', 'E', '\u{f000}']) {
+        Some(idx) => {
+            let marker = s[idx..].chars().next().unwrap();
+            let prefix = &s[..idx];
+            let mantissa = if marker == 'E' {
+                prefix.strip_suffix('@').unwrap_or(prefix)
+            } else {
+                prefix
+            };
+            (mantissa, Some(&s[idx + marker.len_utf8()..]))
+        }
         None => (s, None),
     };
     if let Some(exp) = exp {
@@ -126,9 +123,7 @@ pub fn format_insert_scalar(value: &Value, f: f64) -> String {
         }
         return format!("({}/{})", r.numer(), r.denom());
     }
-    let v = if f == 0.0 { 0.0 } else { f };
-    let formatted = ti_basic::format_float(v);
-    clean_float_string(&formatted)
+    format!("{:#}", Value::Float(f))
 }
 
 fn clean_float_string(s: &str) -> String {
@@ -221,7 +216,7 @@ pub fn extract_text_numeric_assignment(line: &str) -> Option<(String, String)> {
 pub fn rows_from_execution(
     output: &ti_basic::Execution,
     settings: ti_basic::CasSettings,
-    done_label: Option<&str>,
+    include_done: bool,
 ) -> (Vec<CalcRow>, Option<String>) {
     let mut rows = Vec::new();
     for event in &output.events {
@@ -233,8 +228,8 @@ pub fn rows_from_execution(
                 ..
             } => {
                 let (solved, insert) = if let Some(f) = value.to_real_f64(settings) {
-                    let solved = (!is_plain_number_literal(input))
-                        .then(|| format_scientific_canonical(f));
+                    let solved =
+                        (!is_plain_number_literal(input)).then(|| format!("{:#}", Value::Float(f)));
                     let insert = Some(format_insert_scalar(value, f));
                     (solved, insert)
                 } else {
@@ -255,26 +250,24 @@ pub fn rows_from_execution(
                                 rows.push(CalcRow::Text(line.to_owned()));
                             }
                         }
-                        other => rows.push(CalcRow::Math(CalcValue::new(other.to_string()))),
+                        other => rows.push(CalcRow::Math(CalcValue::new(format!("{other:#}")))),
                     }
                 }
             }
         }
     }
     let answer = output.result.as_ref().map(ToString::to_string);
-    if let Some(ref value) = answer {
-        if matches!(output.result, Some(Value::Text(_))) {
-            for line in value.split('\n') {
+    if let Some(value) = &output.result {
+        if matches!(value, Value::Text(_)) {
+            for line in answer.as_deref().unwrap_or_default().split('\n') {
                 rows.push(CalcRow::Text(line.to_owned()));
             }
         } else {
-            rows.push(CalcRow::Math(CalcValue::new(value.clone())));
+            rows.push(CalcRow::Math(CalcValue::new(format!("{value:#}"))));
         }
     }
-    if let Some(done) = done_label
-        && rows.is_empty()
-    {
-        rows.push(CalcRow::Text(done.to_owned()));
+    if include_done && rows.is_empty() {
+        rows.push(CalcRow::Done);
     }
     (rows, answer)
 }
@@ -425,6 +418,7 @@ impl Calculator {
                         },
                         CalculatorHistoryRow::Text { text } => CalcRow::Text(text),
                         CalculatorHistoryRow::Math { text } => CalcRow::Math(CalcValue::new(text)),
+                        CalculatorHistoryRow::Done => CalcRow::Done,
                     })
                     .collect();
                 CalcEntry::new(entry.input, rows)
@@ -457,6 +451,7 @@ impl Calculator {
                         CalcRow::Math(val) => CalculatorHistoryRow::Math {
                             text: val.text.clone(),
                         },
+                        CalcRow::Done => CalculatorHistoryRow::Done,
                     })
                     .collect(),
             })
@@ -903,7 +898,6 @@ impl App {
         }
         let eval_settings = session.settings;
         let normalized = ti_basic::normalize_calculator_input(&input);
-        let done_label = self.language.strings().done;
         let cancel = Arc::new(AtomicBool::new(false));
         let calc = &mut self.calculator;
         if collected_inputs.is_empty() {
@@ -932,8 +926,7 @@ impl App {
                         if approx_override {
                             session.settings.calc_mode = original_calc_mode;
                         }
-                        let (rows, answer) =
-                            rows_from_execution(&output, eval_settings, Some(done_label));
+                        let (rows, answer) = rows_from_execution(&output, eval_settings, true);
                         Message::Output(CalcOutput {
                             generation,
                             input,
@@ -945,8 +938,7 @@ impl App {
                         })
                     }
                     Ok(RunOutcome::NeedsInput { prompt, partial }) => {
-                        let (partial_rows, _) =
-                            rows_from_execution(&partial, eval_settings, None);
+                        let (partial_rows, _) = rows_from_execution(&partial, eval_settings, false);
                         Message::Output(CalcOutput {
                             generation,
                             input: input.clone(),
@@ -1065,7 +1057,7 @@ mod tests {
                 ]),
             ],
         };
-        let (rows, answer) = rows_from_execution(&exec, ti_basic::CasSettings::default(), Some("Fertig"));
+        let (rows, answer) = rows_from_execution(&exec, ti_basic::CasSettings::default(), true);
         assert!(answer.is_none());
         assert_eq!(rows.len(), 4);
         assert!(matches!(
@@ -1206,21 +1198,11 @@ mod tests {
     }
 
     #[test]
-    fn scientific_formatting_plain_literals_and_request_solving() {
-        assert_eq!(format_scientific_canonical(70240.0), "7.0240E4");
-        assert_eq!(format_scientific_canonical(0.000012345), "1.2345E-5");
-        assert_eq!(format_scientific_canonical(-0.0), "0.0000E0");
-        assert_eq!(
-            format_scientific_display("1.2345E-5", true),
-            "1,2345E-5"
-        );
-        assert_eq!(
-            format_scientific_display("1.2345E-5", false),
-            "1.2345E-5"
-        );
-
+    fn plain_literals_and_request_solving_keep_canonical_values() {
         assert!(is_plain_number_literal("1,26"));
         assert!(is_plain_number_literal(" -1.26E-5 "));
+        assert!(is_plain_number_literal("1.2@E−3"));
+        assert!(is_plain_number_literal("1.2\u{f000}−3"));
         assert!(!is_plain_number_literal("0.7024*10^5"));
         assert!(!is_plain_number_literal("1/3"));
         assert!(!is_plain_number_literal("25+273.15"));
@@ -1256,14 +1238,14 @@ mod tests {
                 },
             ],
         };
-        let (rows, _) = rows_from_execution(&exec, ti_basic::CasSettings::default(), Some("Done"));
+        let (rows, _) = rows_from_execution(&exec, ti_basic::CasSettings::default(), true);
         assert!(matches!(
             &rows[0],
             CalcRow::Request {
                 solved: Some(s),
                 insert: Some(ins),
                 ..
-            } if s == "7.0240E4" && ins == "70240"
+            } if s == "7.024e4" && ins == "7.024e4"
         ));
         assert!(matches!(
             &rows[1],
@@ -1271,7 +1253,7 @@ mod tests {
                 solved: None,
                 insert: Some(ins),
                 ..
-            } if ins == "1.26"
+            } if ins == "1.26e0"
         ));
         assert!(matches!(
             &rows[2],
@@ -1289,6 +1271,80 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn existing_history_reformats_fallback_roots_and_request_answers() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = ti_library::AppData::open(directory.path().to_path_buf()).unwrap();
+        let mut calc = Calculator::default();
+        let input = "approx(solve(sin(x)/x=0.5,x))";
+        let outcome = run_in_session(
+            input,
+            &ti_basic::LibrarySet::empty(),
+            &mut calc.session,
+            &[],
+            &AtomicBool::new(false),
+            Limits::default(),
+        )
+        .unwrap();
+        let RunOutcome::Completed(output) = outcome else {
+            panic!("unexpected Request")
+        };
+        let (rows, answer) = rows_from_execution(&output, calc.session.settings, true);
+        calc.push_entry(input.to_owned(), rows, answer);
+
+        let request = ti_basic::Execution {
+            result: None,
+            display: Vec::new(),
+            events: vec![OutputEvent::Request {
+                prompt: "Eingabe".into(),
+                variable: "wert".into(),
+                input: "1/7".into(),
+                value: ti_basic::evaluate("1/7").unwrap(),
+            }],
+        };
+        let (rows, _) = rows_from_execution(&request, calc.session.settings, false);
+        calc.push_entry("mylibrary\\test()".into(), rows, None);
+        data.set_calculator_history(&calc.to_history()).unwrap();
+        let mut restored = Calculator::default();
+        restored.load_history(data.calculator_history().unwrap());
+        let settings = ti_library::NumberDisplay {
+            decimals: Some(3),
+            decimal_comma: true,
+            ..Default::default()
+        };
+        let CalcRow::Math(roots) = &restored.results[1].rows[0] else {
+            panic!("expected numeric roots")
+        };
+        assert_eq!(
+            crate::numbers::expression(&roots.text, settings),
+            "x=-1,895 or x=1,895"
+        );
+        let CalcRow::Request {
+            prompt,
+            answer,
+            solved: Some(solved),
+            insert: Some(insert),
+        } = &restored.results[0].rows[0]
+        else {
+            panic!("expected numeric Request")
+        };
+        assert_eq!(
+            (prompt.as_str(), answer.as_str(), insert.as_str()),
+            ("Eingabe", "1/7", "(1/7)")
+        );
+        assert_eq!(crate::numbers::approximate(solved, settings), "0,143");
+        assert_eq!(
+            crate::numbers::approximate(
+                solved,
+                ti_library::NumberDisplay {
+                    decimals: Some(9),
+                    ..settings
+                }
+            ),
+            "0,142857143"
+        );
     }
 
     #[test]

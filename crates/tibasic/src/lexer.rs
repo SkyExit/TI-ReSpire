@@ -60,7 +60,9 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 if c != '.' && chars.next_if(|&(_, c)| c == '.').is_some() {
                     while chars.next_if(|&(_, c)| c.is_ascii_digit()).is_some() {}
                 }
-                let exponent = chars.peek().is_some_and(|&(_, c)| c == '\u{f000}')
+                let ascii_exponent = chars.clone().take(2).map(|(_, c)| c).eq(['@', 'E']);
+                let exponent = ascii_exponent
+                    || chars.peek().is_some_and(|&(_, c)| c == '\u{f000}')
                     || chars.peek().is_some_and(|&(_, c)| matches!(c, 'e' | 'E'))
                         && {
                             let mut after = chars.clone().skip(1);
@@ -68,6 +70,9 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Token>, Diagnostic> {
                         };
                 if exponent {
                     chars.next();
+                    if ascii_exponent {
+                        chars.next();
+                    }
                     chars.next_if(|&(_, c)| matches!(c, '+' | '-' | '−'));
                     let mut found = false;
                     while chars.next_if(|&(_, c)| c.is_ascii_digit()).is_some() {
@@ -81,6 +86,7 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 let end = chars.peek().map_or(source.len(), |&(offset, _)| offset);
                 Number(
                     source[start..end]
+                        .replace("@E", "e")
                         .replace('\u{f000}', "e")
                         .replace('−', "-"),
                 )
@@ -99,8 +105,17 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Token>, Diagnostic> {
                     _ => unreachable!(),
                 }
             }
+            '\u{f002}' | 'ᵀ' => Symbol("^T"),
+            '@' if chars.next_if(|&(_, c)| c == 't').is_some() => Symbol("^T"),
+            '@' if chars.next_if(|&(_, c)| c == 'd').is_some() => Symbol("°"),
+            '@' if chars.next_if(|&(_, c)| c == '>').is_some() => Symbol("▶"),
+            '@' if chars.next_if(|&(_, c)| c == 'i').is_some() => Name("𝐢".into()),
+            '@' if chars.next_if(|&(_, c)| c == 'e').is_some() => Name("ℯ".into()),
             c if c.is_alphabetic() || matches!(c, '_' | '\u{f042}') => {
                 while let Some(&(_, next)) = chars.peek() {
+                    if next == 'ᵀ' {
+                        break;
+                    }
                     if next.is_alphanumeric() || matches!(next, '_' | '\\' | '.' | '\u{f005}') {
                         chars.next();
                     } else if next == '▶' {
@@ -129,10 +144,11 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Token>, Diagnostic> {
             '∑' => Name("∑".into()),
             '∏' => Name("∏".into()),
             '\u{f005}' => Symbol("^-1"),
-            '\u{f002}' | 'ᵀ' => Symbol("^T"),
             '▶' => Symbol("▶"),
             '°' => Symbol("°"),
             '%' => Symbol("%"),
+            '/' if chars.next_if(|&(_, c)| c == '=').is_some() => Symbol("!="),
+            '=' if chars.next_if(|&(_, c)| c == ':').is_some() => Symbol("→"),
             '\'' => Symbol("'"),
             ':' if chars.next_if(|&(_, c)| c == '=').is_some() => Symbol(":="),
             ':' => Separator,

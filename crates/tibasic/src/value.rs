@@ -4,7 +4,7 @@ use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, ToPrimitive, Zero};
 
-use crate::cas::expr::{CasSettings, LogicOp, MathConst, RelOp, SymExpr, format_float};
+use crate::cas::expr::{CasSettings, LogicOp, MathConst, RelOp, SymExpr, float_literal};
 use crate::cas::linalg::{
     mat_add, mat_add_scalar, mat_elem, mat_mul, mat_pow, mat_scale, mat_sub, transpose,
 };
@@ -30,7 +30,8 @@ impl fmt::Display for Value {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Number(n) => write!(out, "{n}"),
-            Self::Float(f) => out.write_str(&format_float(*f)),
+            Self::Float(f) => out.write_str(&float_literal(*f, out.alternate())),
+            Self::Expr(e) if out.alternate() => write!(out, "{e:#}"),
             Self::Expr(e) => write!(out, "{e}"),
             Self::Boolean(value) => out.write_str(if *value { "true" } else { "false" }),
             Self::Text(value) => write!(out, "\"{}\"", value.replace('"', "\"\"")),
@@ -58,7 +59,11 @@ fn separated<T: fmt::Display>(out: &mut fmt::Formatter<'_>, items: &[T], sep: &s
         if index != 0 {
             out.write_str(sep)?;
         }
-        write!(out, "{item}")?;
+        if out.alternate() {
+            write!(out, "{item:#}")?;
+        } else {
+            write!(out, "{item}")?;
+        }
     }
     Ok(())
 }

@@ -24,10 +24,6 @@ impl Language {
         }
     }
 
-    pub const fn uses_decimal_comma(self) -> bool {
-        matches!(self, Self::German)
-    }
-
     pub const fn strings(self) -> &'static Strings {
         match self {
             Self::German => &DE,
@@ -77,13 +73,6 @@ impl Language {
         match self {
             Self::German => format!("Paket: {asset} ({size})"),
             Self::English => format!("Package: {asset} ({size})"),
-        }
-    }
-
-    pub fn install_tooltip(self, asset: &str) -> String {
-        match self {
-            Self::German => format!("Installieren: {asset}"),
-            Self::English => format!("Install: {asset}"),
         }
     }
 
@@ -320,7 +309,26 @@ pub struct Strings {
     pub dark: &'static str,
     pub light: &'static str,
     pub theme_tooltip: &'static str,
-    pub language_tooltip: &'static str,
+    pub settings: &'static str,
+    pub language: &'static str,
+    pub theme: &'static str,
+    pub number_display: &'static str,
+    pub decimal_places: &'static str,
+    pub notation: &'static str,
+    pub notations: [&'static str; 4],
+    pub decimal_separator: &'static str,
+    pub separators: [&'static str; 2],
+    pub update: &'static str,
+    pub check_for_updates: &'static str,
+    pub checking_for_updates: &'static str,
+    pub no_update_available: &'static str,
+    pub update_check_failed: &'static str,
+    pub update_platform_unsupported: &'static str,
+    pub clear_cache: &'static str,
+    pub clearing_cache: &'static str,
+    pub cache_description: &'static str,
+    pub cache_cleared: &'static str,
+    pub cache_clear_error: &'static str,
     pub local_library: &'static str,
     pub device_library: &'static str,
     pub calculator_view: &'static str,
@@ -471,7 +479,26 @@ pub const DE: Strings = Strings {
     dark: "Dunkel",
     light: "Hell",
     theme_tooltip: "Hell- / Dunkelmodus wechseln",
-    language_tooltip: "Anzeigesprache wechseln",
+    settings: "Einstellungen",
+    language: "Sprache",
+    theme: "Design",
+    number_display: "Darstellung von Näherungswerten",
+    decimal_places: "Nachkommastellen",
+    notation: "Schreibweise",
+    notations: ["Automatisch", "Dezimal", "Wissenschaftlich", "Technisch"],
+    decimal_separator: "Dezimaltrennzeichen",
+    separators: ["Punkt (.)", "Komma (,)"],
+    update: "Update",
+    check_for_updates: "Nach Updates suchen",
+    checking_for_updates: "Suche nach Updates …",
+    no_update_available: "TI-ReSpire ist auf dem neuesten Stand.",
+    update_check_failed: "Update-Suche fehlgeschlagen.",
+    update_platform_unsupported: "Für diese Plattform sind keine automatischen Updates verfügbar.",
+    clear_cache: "Cache und temporäre Dateien löschen",
+    clearing_cache: "Wird bereinigt …",
+    cache_description: "Bereinigt den Bibliothekscache und temporäre Update-Dateien, die älter als 24 Stunden sind.",
+    cache_cleared: "Bereinigung abgeschlossen.",
+    cache_clear_error: "Bereinigung fehlgeschlagen.",
     local_library: "Lokale Bibliothek",
     device_library: "Gerätebibliothek",
     calculator_view: "Rechneransicht",
@@ -622,7 +649,26 @@ pub const EN: Strings = Strings {
     dark: "Dark",
     light: "Light",
     theme_tooltip: "Switch light / dark mode",
-    language_tooltip: "Switch display language",
+    settings: "Settings",
+    language: "Language",
+    theme: "Appearance",
+    number_display: "Approximate number display",
+    decimal_places: "Decimal places",
+    notation: "Notation",
+    notations: ["Automatic", "Decimal", "Scientific", "Engineering"],
+    decimal_separator: "Decimal separator",
+    separators: ["Point (.)", "Comma (,)"],
+    update: "Update",
+    check_for_updates: "Check for updates",
+    checking_for_updates: "Checking for updates …",
+    no_update_available: "TI-ReSpire is up to date.",
+    update_check_failed: "Could not check for updates.",
+    update_platform_unsupported: "Automatic updates are unavailable for this platform.",
+    clear_cache: "Clear cache and temporary files",
+    clearing_cache: "Clearing files …",
+    cache_description: "Clears the library cache and temporary update files older than 24 hours.",
+    cache_cleared: "Cleanup complete.",
+    cache_clear_error: "Cleanup failed.",
     local_library: "Local Library",
     device_library: "Device Library",
     calculator_view: "Calculator",

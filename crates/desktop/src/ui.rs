@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::{borrow::Borrow, fmt::Display, time::Instant};
 
 use iced::advanced::text::{Paragraph as _, Renderer as _, Text as AdvText};
 use iced::advanced::widget::{Operation, Tree, Widget, tree};
@@ -11,6 +11,7 @@ use iced::{
     Alignment, Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Renderer,
     Shadow, Size, Theme, Vector, alignment, color, font, theme,
 };
+use ti_library::{NumberDisplay, NumberNotation};
 
 use crate::app::{App, LIST_ID, Message, Page};
 use crate::editor::display_path;
@@ -170,25 +171,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
         Page::Calculator => crate::ui_calculator::view(app, p),
         Page::Variables => crate::ui_calculator::variables_view(app, p),
     };
-    let top_bar = container(
-        row![
-            Space::new().width(Length::Fill),
-            language_picker(app.language, p),
-            theme_toggle(app.dark_mode, app.language, p),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    )
-    .padding(iced::Padding {
-        top: 10.0,
-        right: 25.0,
-        bottom: 0.0,
-        left: 25.0,
-    })
-    .width(Length::Fill);
     let main = row![
         rail(app, p),
-        column![top_bar, area, status(app, p)]
+        column![area, status(app, p)]
             .width(Length::Fill)
             .height(Length::Fill)
     ];
@@ -203,11 +188,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
     output
 }
 
-fn language_picker(lang: Language, p: Palette) -> Element<'static, Message> {
-    let s = lang.strings();
-    let picker = pick_list(Language::ALL, Some(lang), Message::SetLanguage)
-        .text_size(12)
-        .padding([4, 8])
+fn settings_picker<'a, T: ToString + Clone + PartialEq + 'a>(
+    options: impl Borrow<[T]> + 'a,
+    selected: T,
+    on_select: impl Fn(T) -> Message + 'a,
+    p: Palette,
+) -> Element<'a, Message> {
+    pick_list(options, Some(selected), on_select)
+        .text_size(14)
+        .padding([5, 9])
+        .width(165)
         .style(move |_, status| {
             let hovered = matches!(
                 status,
@@ -232,18 +222,8 @@ fn language_picker(lang: Language, p: Palette) -> Element<'static, Message> {
             selected_text_color: p.green,
             selected_background: p.tint.into(),
             shadow: Shadow::default(),
-        });
-    tooltip(
-        picker,
-        container(text(s.language_tooltip).size(12).color(p.text))
-            .padding([5, 8])
-            .style(move |_| {
-                container::background(p.panel)
-                    .border(Border::default().color(p.border).width(1).rounded(5))
-            }),
-        tooltip::Position::Bottom,
-    )
-    .into()
+        })
+        .into()
 }
 
 fn theme_toggle(dark: bool, lang: Language, p: Palette) -> Element<'static, Message> {
@@ -514,62 +494,51 @@ fn rail(app: &App, p: Palette) -> Element<'_, Message> {
     let version = text(format!("v{}", updates::VERSION))
         .size(12)
         .color(p.rail_muted);
-    let mut footer = column![version].spacing(4);
     let mcp_dot = if app.bridge_active {
         color!(0x9ed4b2)
     } else {
         color!(0x879a90)
     };
-    footer = footer.push(
-        button(
-            row![
-                container(Space::new().width(6).height(6)).style(move |_| {
-                    container::background(mcp_dot).border(Border::default().rounded(3))
-                }),
-                text(s.mcp_connector).size(12).color(p.rail_muted),
-            ]
-            .align_y(Alignment::Center)
-            .spacing(6),
-        )
-        .padding([2, 0])
-        .on_press(Message::OpenMcpModal)
-        .style(move |_, status| button::Style {
-            text_color: if status == button::Status::Hovered {
-                p.rail_text
-            } else {
-                p.rail_muted
-            },
-            ..Default::default()
-        }),
-    );
-    if let Some(release) = &app.new_release {
-        footer = footer.push(tooltip(
-            button(
-                text(format!("Update · {}", release.tag))
-                    .font(SEMIBOLD)
-                    .size(13),
-            )
-            .padding([3, 6])
-            .on_press(Message::OpenUpdateModal)
-            .style(move |_, status| button::Style {
-                background: Some(
-                    if status == button::Status::Hovered {
-                        p.rail_active
-                    } else {
-                        p.rail_hover
-                    }
-                    .into(),
-                ),
-                text_color: if status == button::Status::Hovered {
-                    p.rail_text
-                } else {
-                    color!(0x9ed4b2)
-                },
-                border: Border::default().rounded(5),
-                ..Default::default()
+    let mcp = button(
+        row![
+            container(Space::new().width(6).height(6)).style(move |_| {
+                container::background(mcp_dot).border(Border::default().rounded(3))
             }),
+            text(s.mcp_connector).size(12).color(p.rail_muted),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(6),
+    )
+    .padding([2, 0])
+    .on_press(Message::OpenMcpModal)
+    .style(move |_, status| button::Style {
+        text_color: if status == button::Status::Hovered {
+            p.rail_text
+        } else {
+            p.rail_muted
+        },
+        ..Default::default()
+    });
+    let update = app.new_release.as_ref().map(|release| {
+        tooltip(
+            button(text(s.update).font(SEMIBOLD).size(12))
+                .padding([2, 6])
+                .on_press(Message::OpenUpdateModal)
+                .style(move |_, status| button::Style {
+                    background: Some(
+                        if status == button::Status::Hovered {
+                            color!(0x244d97)
+                        } else {
+                            color!(0x1e3d74)
+                        }
+                        .into(),
+                    ),
+                    text_color: color!(0xf0f6ff),
+                    border: Border::default().rounded(5),
+                    ..Default::default()
+                }),
             container(
-                text(app.language.install_tooltip(&release.asset_name))
+                text(app.language.update_available(&release.tag))
                     .size(13)
                     .color(p.text),
             )
@@ -579,8 +548,35 @@ fn rail(app: &App, p: Palette) -> Element<'_, Message> {
                         .border(Border::default().color(p.border).width(1).rounded(5))
                 }),
             tooltip::Position::Top,
-        ));
-    }
+        )
+    });
+    let gear = tooltip(
+        button(icon::draw(Icon::Settings, 20.0, p.rail_text))
+            .padding(5)
+            .on_press(Message::OpenSettings)
+            .style(move |_, status| rail_item_style(false, status, p)),
+        container(text(s.settings).size(13).color(p.text))
+            .padding([4, 8])
+            .style(move |_| {
+                container::background(p.panel)
+                    .border(Border::default().color(p.border).width(1).rounded(5))
+            }),
+        tooltip::Position::Top,
+    );
+    let footer = row![
+        column![
+            row![version]
+                .extend(update.map(Element::from))
+                .spacing(8)
+                .align_y(Alignment::Center),
+            mcp
+        ]
+        .spacing(3)
+        .width(Length::Fill),
+        gear,
+    ]
+    .align_y(Alignment::Center)
+    .spacing(6);
     container(list.push(container(footer).padding([4, 6])).spacing(4))
         .style(move |_| container::background(p.rail))
         .padding([23, 12])
@@ -1267,8 +1263,238 @@ fn empty(
     .into()
 }
 
+#[derive(Clone, PartialEq)]
+struct SettingValue<T> {
+    value: T,
+    label: String,
+}
+
+impl<T> SettingValue<T> {
+    fn new(value: T, label: impl Into<String>) -> Self {
+        Self {
+            value,
+            label: label.into(),
+        }
+    }
+}
+
+impl<T> Display for SettingValue<T> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.label)
+    }
+}
+
+fn setting_row<'a>(
+    label: &'static str,
+    control: Element<'a, Message>,
+    p: Palette,
+) -> Element<'a, Message> {
+    row![
+        text(label).size(15).color(p.text).width(Length::Fill),
+        control
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn settings(app: &App, p: Palette) -> Element<'_, Message> {
+    let s = app.language.strings();
+    let format = app.number_display;
+    let notations: Vec<_> = [
+        NumberNotation::Auto,
+        NumberNotation::Decimal,
+        NumberNotation::Scientific,
+        NumberNotation::Engineering,
+    ]
+    .into_iter()
+    .zip(s.notations)
+    .map(|(value, label)| SettingValue::new(value, label))
+    .collect();
+    let places: Vec<_> = std::iter::once(SettingValue::new(None, s.notations[0]))
+        .chain((0..=NumberDisplay::MAX_DECIMALS).map(|n| SettingValue::new(Some(n), n.to_string())))
+        .collect();
+    let separators = [
+        SettingValue::new(false, s.separators[0]),
+        SettingValue::new(true, s.separators[1]),
+    ];
+    let notation = notations
+        .iter()
+        .find(|item| item.value == format.notation)
+        .unwrap()
+        .clone();
+    let decimals = places[format.decimals.map_or(0, |n| usize::from(n) + 1)].clone();
+    let separator = separators[usize::from(format.decimal_comma)].clone();
+
+    let (release_label, release_color) = if app.checking_release {
+        (s.checking_for_updates.to_owned(), p.muted)
+    } else if let Some(error) = app.release_check_error {
+        let label = match error {
+            updates::CheckError::UnsupportedPlatform => s.update_platform_unsupported,
+            updates::CheckError::Unavailable => s.update_check_failed,
+        };
+        (label.to_owned(), p.warning)
+    } else if let Some(release) = &app.new_release {
+        (app.language.update_available(&release.tag), p.green)
+    } else {
+        (s.no_update_available.to_owned(), p.muted)
+    };
+    let update_buttons = row![action_if(
+        s.check_for_updates,
+        (!app.checking_release).then_some(Message::CheckForUpdates),
+        false,
+        p,
+    )]
+    .extend(
+        app.new_release
+            .as_ref()
+            .map(|_| action(s.update, Message::OpenUpdateModal, true, p)),
+    )
+    .spacing(8);
+    let mut body = column![
+        setting_row(
+            s.language,
+            settings_picker(Language::ALL, app.language, Message::SetLanguage, p),
+            p
+        ),
+        setting_row(s.theme, theme_toggle(app.dark_mode, app.language, p), p),
+        divider(p.border),
+        text(s.number_display).font(SEMIBOLD).size(16).color(p.text),
+        setting_row(
+            s.decimal_places,
+            settings_picker(
+                places,
+                decimals,
+                move |choice| Message::SetNumberDisplay(NumberDisplay {
+                    decimals: choice.value,
+                    ..format
+                }),
+                p
+            ),
+            p
+        ),
+        setting_row(
+            s.notation,
+            settings_picker(
+                notations,
+                notation,
+                move |choice| Message::SetNumberDisplay(NumberDisplay {
+                    notation: choice.value,
+                    ..format
+                }),
+                p
+            ),
+            p
+        ),
+        setting_row(
+            s.decimal_separator,
+            settings_picker(
+                separators.to_vec(),
+                separator,
+                move |choice| Message::SetNumberDisplay(NumberDisplay {
+                    decimal_comma: choice.value,
+                    ..format
+                }),
+                p
+            ),
+            p
+        ),
+        divider(p.border),
+        update_buttons,
+        text(release_label).size(13).color(release_color),
+        divider(p.border),
+        action_if(
+            if app.clearing_cache {
+                s.clearing_cache
+            } else {
+                s.clear_cache
+            },
+            (!app.clearing_cache).then_some(Message::ClearCache),
+            false,
+            p,
+        ),
+        text(s.cache_description).size(13).color(p.muted),
+    ]
+    .spacing(10);
+    if let Some(result) = &app.cache_result {
+        let (label, color) = match result {
+            Ok(()) => (s.cache_cleared.to_owned(), p.green),
+            Err(error) => (format!("{} {error}", s.cache_clear_error), p.danger),
+        };
+        body = body.push(text(label).size(13).color(color));
+    }
+    popout(app, s.settings, body.into(), 500, p)
+}
+
+fn popout<'a>(
+    app: &'a App,
+    title: &'static str,
+    body: Element<'a, Message>,
+    width: u32,
+    p: Palette,
+) -> Element<'a, Message> {
+    let visibility = app.popout_visibility();
+    let close = Message::Files(File::CloseModal);
+    let backdrop = mouse_area(
+        container(Space::new().width(Length::Fill).height(Length::Fill))
+            .style(move |_| container::background(p.backdrop.scale_alpha(visibility))),
+    )
+    .on_press(close.clone());
+    let titlebar = row![
+        text(title)
+            .font(SEMIBOLD)
+            .size(24)
+            .color(p.text)
+            .width(Length::Fill),
+        tooltip(
+            icon_action(Icon::Close, close, p),
+            text(app.language.strings().close).size(13),
+            tooltip::Position::Bottom
+        ),
+    ]
+    .align_y(Alignment::Center)
+    .spacing(8);
+    let contents = column![titlebar, divider(p.border), scrollable(body)]
+        .spacing(12)
+        .padding(20);
+    let card = container(contents)
+        .width(width)
+        .max_height(545)
+        .style(move |_| container::Style {
+            background: Some(p.panel.into()),
+            text_color: Some(p.text),
+            border: Border::default().color(p.border).width(1).rounded(13),
+            shadow: Shadow {
+                color: Color::BLACK.scale_alpha(0.35 * visibility),
+                offset: Vector::new(0.0, 10.0),
+                blur_radius: 28.0,
+            },
+            ..Default::default()
+        });
+    let card = container(opaque(card))
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .padding(iced::Padding {
+            top: (1.0 - visibility) * 32.0,
+            ..Default::default()
+        });
+    if app.popout_closing() {
+        stack![
+            backdrop,
+            card,
+            opaque(Space::new().width(Length::Fill).height(Length::Fill))
+        ]
+        .into()
+    } else {
+        stack![backdrop, card].into()
+    }
+}
+
 fn dialog<'a>(app: &'a App, modal: &'a Modal, p: Palette) -> Element<'a, Message> {
     let s = app.language.strings();
+    if matches!(modal, Modal::Settings) {
+        return settings(app, p);
+    }
     if let Modal::Update {
         release,
         busy,
@@ -1345,23 +1571,24 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal, p: Palette) -> Element<'a, Message
             (s.mcp_inactive_status, p.warning)
         };
         let body = column![
-            text(s.local_mcp_connector)
-                .font(SEMIBOLD)
-                .size(23)
-                .color(p.text),
             text(status_label).size(13).color(status_color),
             text(s.mcp_instructions_desc).size(13).color(p.muted),
-            container(text(config).font(CODE).size(12).color(p.text))
-                .padding(10)
-                .width(Length::Fill)
-                .style(move |_| container::Style {
-                    background: Some(p.field.into()),
-                    border: Border::default().width(1).rounded(6).color(p.border),
-                    ..Default::default()
-                }),
+            container(
+                text(config)
+                    .font(CODE)
+                    .size(12)
+                    .color(p.text)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(p.field.into()),
+                border: Border::default().width(1).rounded(6).color(p.border),
+                ..Default::default()
+            }),
             row![
                 Space::new().width(Length::Fill),
-                action(s.close, Message::Files(File::CloseModal), false, p),
                 action(
                     if *copied { s.copied } else { s.copy_json },
                     Message::CopyMcpConfig,
@@ -1373,12 +1600,7 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal, p: Palette) -> Element<'a, Message
             .padding([8, 0]),
         ]
         .spacing(10);
-        let dialog = panel(body.padding(21), p.panel, p.border, 12).width(540);
-        return container(dialog)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .style(move |_| container::background(p.backdrop))
-            .into();
+        return popout(app, s.local_mcp_connector, body.into(), 540, p);
     }
     let (heading, label, name, submit) = match modal {
         Modal::Folder { name } | Modal::DeviceFolder { name } => {
@@ -1391,10 +1613,8 @@ fn dialog<'a>(app: &'a App, modal: &'a Modal, p: Palette) -> Element<'a, Message
             s.apply_btn,
         ),
         Modal::Move { name, .. } => (s.move_file_title, s.file_name_label, name, s.apply_btn),
-        Modal::Transfer { name, .. } => {
-            (s.transfer_title, s.file_name_label, name, s.transfer_btn)
-        }
-        Modal::Update { .. } | Modal::McpInfo { .. } => unreachable!(),
+        Modal::Transfer { name, .. } => (s.transfer_title, s.file_name_label, name, s.transfer_btn),
+        Modal::Settings | Modal::Update { .. } | Modal::McpInfo { .. } => unreachable!(),
     };
     let mut fields = column![
         text(heading).font(SEMIBOLD).size(25).color(p.text),
@@ -1653,14 +1873,17 @@ pub fn clipped_text(
 #[derive(Default)]
 struct ClippedState {
     truncated: bool,
-    display: String,
-    cache_key: Option<(String, u32, u32)>,
-    measured_height: f32,
+    paragraph: <Renderer as iced::advanced::text::Renderer>::Paragraph,
+    cache_key: Option<(String, Font, u32, u32)>,
     hovered: bool,
 }
 
-fn measure_single_line(text: &str, font: Font, size: f32) -> Size {
-    let p = <Renderer as iced::advanced::text::Renderer>::Paragraph::with_text(AdvText {
+fn single_line(
+    text: &str,
+    font: Font,
+    size: f32,
+) -> <Renderer as iced::advanced::text::Renderer>::Paragraph {
+    <Renderer as iced::advanced::text::Renderer>::Paragraph::with_text(AdvText {
         content: text,
         bounds: Size::INFINITE,
         size: Pixels(size),
@@ -1670,17 +1893,10 @@ fn measure_single_line(text: &str, font: Font, size: f32) -> Size {
         align_y: alignment::Vertical::Top,
         shaping: iced::widget::text::Shaping::Advanced,
         wrapping: iced::widget::text::Wrapping::None,
-    });
-    p.min_bounds()
+    })
 }
 
 fn ellipsize(text: &str, font: Font, size: f32, max_width: f32) -> String {
-    if max_width <= 4.0 {
-        return "…".into();
-    }
-    if measure_single_line("…", font, size).width > max_width {
-        return String::new();
-    }
     let indices: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
     let mut lo = 0usize;
     let mut hi = indices.len();
@@ -1688,7 +1904,7 @@ fn ellipsize(text: &str, font: Font, size: f32, max_width: f32) -> String {
         let mid = lo + (hi - lo).div_ceil(2);
         let end = indices.get(mid).copied().unwrap_or(text.len());
         let candidate = format!("{}…", &text[..end]);
-        if measure_single_line(&candidate, font, size).width <= max_width {
+        if single_line(&candidate, font, size).min_width() <= max_width {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -1719,40 +1935,26 @@ impl Widget<Message, Theme, Renderer> for ClippedText {
     ) -> layout::Node {
         let raw_max = limits.max().width;
         let finite_max = raw_max.is_finite().then(|| raw_max.max(0.0));
-        let width_key = finite_max.map_or(u32::MAX, |w| w.round() as u32);
-        let size_key = (self.size * 10.0).round() as u32;
+        let width_key = raw_max.to_bits();
+        let size_key = self.size.to_bits();
         let state = tree.state.downcast_mut::<ClippedState>();
-        let needs_recompute = state
-            .cache_key
-            .as_ref()
-            .is_none_or(|(s, w, sz)| s != &self.content || *w != width_key || *sz != size_key);
-        let node_width = if needs_recompute {
-            let natural = measure_single_line(&self.content, self.font, self.size);
-            state.measured_height = natural.height.max(self.size * 1.25);
-            match finite_max {
-                Some(max_width) => {
-                    state.truncated = natural.width > max_width + 0.5;
-                    state.display = if state.truncated {
-                        ellipsize(&self.content, self.font, self.size, max_width)
-                    } else {
-                        self.content.clone()
-                    };
-                    state.cache_key = Some((self.content.clone(), width_key, size_key));
-                    max_width
-                }
-                None => {
-                    state.truncated = false;
-                    state.display = self.content.clone();
-                    state.cache_key = Some((self.content.clone(), width_key, size_key));
-                    natural.width
-                }
+        let needs_recompute = state.cache_key.as_ref().is_none_or(|(s, font, w, sz)| {
+            s != &self.content || *font != self.font || *w != width_key || *sz != size_key
+        });
+        if needs_recompute {
+            state.paragraph = single_line(&self.content, self.font, self.size);
+            state.truncated = state.paragraph.min_width() > raw_max;
+            if state.truncated {
+                let display = ellipsize(&self.content, self.font, self.size, raw_max);
+                state.paragraph = single_line(&display, self.font, self.size);
             }
-        } else {
-            finite_max.unwrap_or_else(|| {
-                measure_single_line(&self.content, self.font, self.size).width
-            })
-        };
-        layout::Node::new(Size::new(node_width, state.measured_height))
+            state.cache_key = Some((self.content.clone(), self.font, width_key, size_key));
+        }
+        let height = state.paragraph.min_height().max(self.size * 1.25);
+        layout::Node::new(Size::new(
+            finite_max.unwrap_or(state.paragraph.min_width()),
+            height,
+        ))
     }
 
     fn update(
@@ -1796,19 +1998,9 @@ impl Widget<Message, Theme, Renderer> for ClippedText {
             return;
         };
         let state = tree.state.downcast_ref::<ClippedState>();
-        let y = bounds.y + ((bounds.height - state.measured_height) * 0.5).max(0.0);
-        renderer.fill_text(
-            AdvText {
-                content: state.display.clone(),
-                bounds: Size::new(bounds.width, state.measured_height),
-                size: Pixels(self.size),
-                line_height: iced::widget::text::LineHeight::default(),
-                font: self.font,
-                align_x: iced::widget::text::Alignment::Default,
-                align_y: alignment::Vertical::Top,
-                shaping: iced::widget::text::Shaping::Advanced,
-                wrapping: iced::widget::text::Wrapping::None,
-            },
+        let y = bounds.y + ((bounds.height - state.paragraph.min_height()) * 0.5).max(0.0);
+        renderer.fill_paragraph(
+            &state.paragraph,
             Point::new(bounds.x, y),
             self.color.unwrap_or(style.text_color),
             clip,
@@ -1840,6 +2032,88 @@ struct ClippedTooltipOverlay<'a> {
     anchor: Rectangle,
     text: &'a str,
     palette: Palette,
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use iced::advanced::renderer::Headless;
+
+    pub(crate) fn renderer() -> Renderer {
+        static FONTS: std::sync::Once = std::sync::Once::new();
+        FONTS.call_once(|| {
+            let mut fonts = iced::advanced::graphics::text::font_system()
+                .write()
+                .unwrap();
+            for font in [
+                include_bytes!("../assets/fonts/Barlow-Regular.ttf").as_slice(),
+                include_bytes!("../assets/fonts/Barlow-SemiBold.ttf").as_slice(),
+                include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf").as_slice(),
+            ] {
+                fonts.load_font(font.into());
+            }
+        });
+        futures_lite::future::block_on(Renderer::new(SANS, Pixels(16.0), Some("tiny-skia")))
+            .unwrap()
+    }
+
+    #[test]
+    fn both_popouts_capture_background_clicks_and_leave_interior_clicks_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::test_app(directory.path());
+        let renderer = renderer();
+        let size = Size::new(920.0, 610.0);
+        let viewport = Rectangle::with_size(size);
+        for modal in [Modal::Settings, Modal::McpInfo { copied: false }] {
+            for dark in [false, true] {
+                app.dark_mode = dark;
+                let mut widget = dialog(&app, &modal, palette(dark));
+                let mut tree = Tree::new(&widget);
+                let node = widget.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, size),
+                );
+                let parent = Layout::new(&node);
+                let card = parent.children().nth(1).unwrap().children().next().unwrap();
+                let card_bounds = card.bounds();
+                assert!(card_bounds.height <= 545.0);
+                assert!(card_bounds.y > 0.0 && card_bounds.y + card_bounds.height < size.height);
+                assert!((card_bounds.center().x - size.width / 2.0).abs() < 1.0);
+                assert!((card_bounds.center().y - size.height / 2.0).abs() < 1.0);
+                let contents = card.children().next().unwrap();
+                let titlebar = contents.children().next().unwrap();
+                let close_button = titlebar.children().last().unwrap().bounds();
+                for (location, close) in [
+                    (Point::new(card_bounds.x + 3.0, card_bounds.y + 24.0), false),
+                    (Point::new(28.0, 24.0), true),
+                    (close_button.center(), true),
+                ] {
+                    let mut messages = Vec::new();
+                    for event in [
+                        mouse::Event::ButtonPressed(mouse::Button::Left),
+                        mouse::Event::ButtonReleased(mouse::Button::Left),
+                    ] {
+                        let mut shell = Shell::new(&mut messages);
+                        widget.as_widget_mut().update(
+                            &mut tree,
+                            &Event::Mouse(event),
+                            parent,
+                            mouse::Cursor::Available(location),
+                            &renderer,
+                            &mut iced::advanced::clipboard::Null,
+                            &mut shell,
+                            &viewport,
+                        );
+                    }
+                    assert_eq!(messages.len(), usize::from(close), "{location:?}");
+                    if close {
+                        assert!(matches!(messages[0], Message::Files(File::CloseModal)));
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl overlay::Overlay<Message, Theme, Renderer> for ClippedTooltipOverlay<'_> {

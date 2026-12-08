@@ -8,6 +8,7 @@ use iced::{
     mouse,
 };
 use ti_basic::{Expr, ExprKind, expression_layout};
+use ti_library::NumberDisplay;
 
 use crate::app::{EditorAction, Message};
 use crate::calculator::Action as Calc;
@@ -331,6 +332,7 @@ pub fn line(
         ink: None,
         input: false,
         selection,
+        numbers: None,
     };
     let formula = builder.row(pieces, full);
     if full {
@@ -352,8 +354,14 @@ pub fn scroll_formula(formula: Element<'static, Message>) -> Element<'static, Me
         .into()
 }
 
-pub fn display_parts(parts: &[Part], source: &str, font_size: u32) -> Element<'static, Message> {
-    display(parts, source, font_size, None, false, None)
+pub fn result_display(
+    parts: &[Part],
+    source: &str,
+    font_size: u32,
+    ink: Option<Color>,
+    numbers: NumberDisplay,
+) -> Element<'static, Message> {
+    display(parts, source, font_size, ink, false, None, Some(numbers))
 }
 
 pub fn calculator_display(
@@ -364,7 +372,7 @@ pub fn calculator_display(
     input: bool,
     selection: Option<Range<usize>>,
 ) -> Element<'static, Message> {
-    display(parts, source, font_size, Some(ink), input, selection)
+    display(parts, source, font_size, Some(ink), input, selection, None)
 }
 
 fn display(
@@ -374,6 +382,7 @@ fn display(
     ink: Option<Color>,
     input: bool,
     selection: Option<Range<usize>>,
+    numbers: Option<NumberDisplay>,
 ) -> Element<'static, Message> {
     let mut builder = Render {
         source,
@@ -387,6 +396,7 @@ fn display(
         ink,
         input,
         selection,
+        numbers,
     };
     builder.row(parts, false)
 }
@@ -403,6 +413,7 @@ struct Render<'a> {
     ink: Option<Color>,
     input: bool,
     selection: Option<Range<usize>>,
+    numbers: Option<NumberDisplay>,
 }
 
 impl Render<'_> {
@@ -456,7 +467,11 @@ impl Render<'_> {
                     } else {
                         value
                     };
-                    let label = text(value.to_owned())
+                    let value = self.numbers.map_or_else(
+                        || value.to_owned(),
+                        |display| crate::numbers::expression(value, display),
+                    );
+                    let label = text(value)
                         .font(CODE)
                         .size(self.font_size)
                         .wrapping(text::Wrapping::None);

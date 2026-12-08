@@ -39,6 +39,7 @@ pub enum FileAction {
 
 #[derive(Debug, Clone)]
 pub enum Modal {
+    Settings,
     Folder {
         name: String,
     },
@@ -374,7 +375,7 @@ impl App {
                         | Modal::Move { name, .. }
                         | Modal::Transfer { name, .. },
                     ) => *name = value,
-                    Some(Modal::Update { .. } | Modal::McpInfo { .. }) | None => {}
+                    Some(Modal::Settings | Modal::Update { .. } | Modal::McpInfo { .. }) | None => {}
                 }
                 Task::none()
             }
@@ -406,9 +407,7 @@ impl App {
             }
             FileAction::Confirm => self.confirm_modal(),
             FileAction::CloseModal => {
-                if !matches!(self.modal, Some(Modal::Update { busy: true, .. })) {
-                    self.modal = None;
-                }
+                self.close_modal();
                 Task::none()
             }
         }
@@ -981,7 +980,7 @@ impl App {
                 folder,
                 replace,
             } => return self.transfer(name, folder, *replace),
-            Modal::Update { .. } | Modal::McpInfo { .. } => {
+            Modal::Settings | Modal::Update { .. } | Modal::McpInfo { .. } => {
                 self.modal = Some(modal);
                 return Task::none();
             }

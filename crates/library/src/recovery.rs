@@ -30,6 +30,33 @@ pub enum DraftOrigin {
 
 pub const MAX_CALCULATOR_HISTORY: usize = 50;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NumberNotation {
+    #[default]
+    Auto,
+    Decimal,
+    Scientific,
+    Engineering,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NumberDisplay {
+    pub decimals: Option<u8>,
+    pub notation: NumberNotation,
+    pub decimal_comma: bool,
+}
+
+impl NumberDisplay {
+    pub const MAX_DECIMALS: u8 = 12;
+
+    pub fn normalized(mut self) -> Self {
+        self.decimals = self.decimals.map(|places| places.min(Self::MAX_DECIMALS));
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CalculatorHistoryRow {
@@ -41,8 +68,13 @@ pub enum CalculatorHistoryRow {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         insert: Option<String>,
     },
-    Text { text: String },
-    Math { text: String },
+    Text {
+        text: String,
+    },
+    Math {
+        text: String,
+    },
+    Done,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +237,8 @@ struct Preferences {
     dark_mode: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     language: Option<String>,
+    #[serde(default)]
+    number_display: NumberDisplay,
 }
 
 impl AppData {
@@ -304,6 +338,24 @@ impl AppData {
         let mut prefs = self.preferences()?;
         prefs.language = Some(language.to_owned());
         self.save_preferences(&prefs)
+    }
+
+    pub fn number_display(&self) -> Result<NumberDisplay> {
+        Ok(self.preferences()?.number_display.normalized())
+    }
+
+    pub fn set_number_display(&self, display: NumberDisplay) -> Result<()> {
+        let mut prefs = self.preferences()?;
+        prefs.number_display = display.normalized();
+        self.save_preferences(&prefs)
+    }
+
+    pub fn clear_cache(&self) -> Result<()> {
+        match fs::remove_dir_all(self.path.join("cache")) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub fn session(&self) -> Result<Session> {
@@ -587,6 +639,53 @@ fn write_pending(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_preferences_and_cache_cleanup_preserve_user_data() {
+        let root = tempfile::tempdir().unwrap();
+        let data = AppData::open(root.path().to_path_buf()).unwrap();
+        fs::write(
+            root.path().join("settings.json"),
+            r#"{"dark_mode":true,"language":"en"}"#,
+        )
+        .unwrap();
+        assert_eq!(data.number_display().unwrap(), NumberDisplay::default());
+        let display = NumberDisplay {
+            decimals: Some(3),
+            notation: NumberNotation::Engineering,
+            decimal_comma: true,
+        };
+        data.set_number_display(display).unwrap();
+        data.set_language("de").unwrap();
+        let cache = root.path().join("cache");
+        fs::create_dir(&cache).unwrap();
+        fs::write(cache.join("index"), b"cache").unwrap();
+        for path in [
+            "drafts/unsaved",
+            "backups/saved",
+            "device-copies/document",
+            "calculator-history.json",
+            "calculator-session.json",
+        ] {
+            fs::write(root.path().join(path), b"keep").unwrap();
+        }
+        data.clear_cache().unwrap();
+        data.clear_cache().unwrap();
+        assert!(!cache.exists());
+        let reopened = AppData::open(root.path().to_path_buf()).unwrap();
+        assert_eq!(reopened.number_display().unwrap(), display);
+        assert_eq!(reopened.language().unwrap().as_deref(), Some("de"));
+        assert!(reopened.dark_mode().unwrap());
+        for path in [
+            "drafts/unsaved",
+            "backups/saved",
+            "device-copies/document",
+            "calculator-history.json",
+            "calculator-session.json",
+        ] {
+            assert_eq!(fs::read(root.path().join(path)).unwrap(), b"keep");
+        }
+    }
 
     #[test]
     fn session_and_device_copy_roundtrip() {

@@ -33,6 +33,76 @@ const CODE_PAD_BOTTOM: f32 = 11.0;
 const CODE_PAD_LEFT: f32 = 10.0;
 const CODE_PAD_RIGHT: f32 = 12.0;
 
+#[cfg(test)]
+mod problem_tree_tests {
+    use super::*;
+    use iced::advanced::renderer::Headless;
+
+    #[test]
+    fn narrow_routine_rows_draw_text_for_both_themes() {
+        for dark in [false, true] {
+            let p = crate::ui::palette(dark);
+            let theme = Theme::custom(
+                "Test".to_owned(),
+                iced::theme::Palette {
+                    background: p.field,
+                    text: p.text,
+                    primary: p.green,
+                    success: p.green,
+                    warning: p.warning,
+                    danger: p.danger,
+                },
+            );
+            for width in [102, 117, 153, 167, 229] {
+                let frame = Size::new(width, 32);
+                let viewport = Rectangle::with_size(Size::new(width as f32, 32.0));
+                let draw = |name| {
+                    let mut renderer = crate::ui::tests::renderer();
+                    let mut item = tree_child_item(
+                        name,
+                        Message::Editor(Edit::Select(0, 0)),
+                        true,
+                        "LibPriv",
+                        CompileState::Uncompiled,
+                        Language::German,
+                        p,
+                    );
+                    let mut tree = Tree::new(&item);
+                    let node = item.as_widget_mut().layout(
+                        &mut tree,
+                        &renderer,
+                        &layout::Limits::new(Size::ZERO, viewport.size()),
+                    );
+                    item.as_widget().draw(
+                        &tree,
+                        &mut renderer,
+                        &theme,
+                        &renderer::Style { text_color: p.text },
+                        Layout::new(&node),
+                        mouse::Cursor::Unavailable,
+                        &viewport,
+                    );
+                    renderer.screenshot(frame, 1.0, p.field)
+                };
+                let labeled = draw("ƒ  äußerstlangefun".to_owned());
+                let empty = draw(String::new());
+                let different = labeled
+                    .chunks_exact(4)
+                    .zip(empty.chunks_exact(4))
+                    .enumerate()
+                    .any(|(position, (left, right))| {
+                        let x = position % width as usize;
+                        (26..width as usize - 47).contains(&x) && left != right
+                    });
+                assert!(
+                    different,
+                    "routine name disappeared at width {width}, dark mode {dark}"
+                );
+            }
+        }
+    }
+}
+
 pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
     let lang = app.language;
     let s = lang.strings();
@@ -554,7 +624,8 @@ fn tree(editor: &Editor, lang: Language, p: Palette) -> Element<'_, Message> {
                 clipped_text(title, SEMIBOLD, 14.0, None, p),
                 text(problem.definitions.len().to_string())
                     .size(11)
-                    .color(p.muted),
+                    .color(p.muted)
+                    .wrapping(text::Wrapping::None),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -913,6 +984,7 @@ fn tree_child_item(
                 text(access)
                     .size(11)
                     .font(SEMIBOLD)
+                    .wrapping(text::Wrapping::None)
                     .color(if selected { p.green } else { p.muted }),
             )
             .padding([1, 5])

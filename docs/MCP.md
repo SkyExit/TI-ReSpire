@@ -50,6 +50,7 @@ All of the following run natively via `run_expression` (and inside `.tns` functi
 
 ### Constants, Operators & Syntax
 - Constants: `π`, `ℯ` (`\u{f03f}`), `𝐢` / `ⅈ` (`\u{f02f}` / `\u{f03e}`), `∞`, `undef`, `ans`, `errCode`.
+- Keyboard aliases include `@e`, `@i`, `@d` (degrees), `@t` (transpose), `@E` (exponent), `@>` (conversion), `/=` (not equal), and `=:` (store).
 - Placeholders / CAS symbols: `\u{f042}1` (`@n1` integer parameter), `?` (anonymous substitution variable).
 - Postfix & operators: `!`, `^-1`, `^T` (or `ᵀ` / `\u{f002}`), `°`, `%`, `'`, `:=` / `→`, `| expr_or_eq` (constraint / substitution, including **matrix polynomial substitution** `p(x) | x = M`), `&` (string concatenation), `=`/`≠`/`!=`/`<`/`<=`/`≤`/`>`/`>=`/`≥`, chained comparisons (`0<=x<=5`), `and`/`or`/`xor`/`not`.
 - Element-wise list/matrix operators: `.+`, `.-`, `.*`, `./`, `.^`.
@@ -60,7 +61,8 @@ All of the following run natively via `run_expression` (and inside `.tns` functi
   - Scalar addition/subtraction on square matrices applies to the diagonal: `det([[1, 2][3, 4]] - λ)` returns `λ^2 - 5*λ - 2`.
 
 ### Algebra & Transformations
-`expand`, `factor`, `cFactor`, `comDenom`, `propFrac`, `getNum`, `getDenom`, `completeSquare`, `tExpand`, `tCollect`, `left`, `right`, `▶approx` / `approx`, `▶frac` / `exact`, `▶rect`, `▶polar`, `real`, `imag`, `conj`, `angle`.
+`expand`, `factor`, `cFactor`, `comDenom`, `propFrac`, `getNum`, `getDenom`, `completeSquare`, `tExpand`, `tCollect`, `polyEval`, `left`, `right`, `▶approx` / `approx`, `▶frac` / `exact`, `▶rect`, `▶polar`, `real`, `imag`, `conj`, `angle`.
+- `polyEval` accepts descending coefficients and an expression or a list of inputs. `exact` also accepts lists and matrices and can take an optional nonnegative tolerance.
 
 ### Equations, Inequalities & Solvers
 `solve`, `cSolve`, `zeros`, `cZeros` (single variable **or variable list** `zeros(expr, {v1, v2})`), `linSolve`, `nSolve` (with optional guess or `{a, b}` bounds), `polyRoots`, `cPolyRoots`, `deSolve` (1st/2nd order ODEs), systems (`and` / list `{eq1, eq2}`), real power equations (`b(x)^p = c`), and inequalities (`-2<x and x<2`).

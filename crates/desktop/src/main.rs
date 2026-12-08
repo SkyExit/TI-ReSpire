@@ -11,11 +11,14 @@ mod icon;
 mod listing;
 mod math;
 mod mcp_bridge;
+mod numbers;
 mod perf;
 mod ui;
 mod ui_calculator;
 mod ui_editor;
 mod updates;
+
+const DEFAULT_WINDOW_SIZE: iced::Size = iced::Size::new(1230.0, 960.0);
 
 fn main() -> iced::Result {
     if matches!(
@@ -34,10 +37,15 @@ fn main() -> iced::Result {
         .default_font(ui::SANS)
         .subscription(app::App::subscription)
         .window(iced::window::Settings {
-            size: iced::Size::new(1230.0, 840.0),
+            size: DEFAULT_WINDOW_SIZE,
             min_size: Some(iced::Size::new(920.0, 610.0)),
             position: iced::window::Position::Centered,
             icon: icon::window(),
+            #[cfg(target_os = "linux")]
+            platform_specific: iced::window::settings::PlatformSpecific {
+                application_id: "ti-respire".into(),
+                ..Default::default()
+            },
             exit_on_close_request: false,
             ..Default::default()
         })

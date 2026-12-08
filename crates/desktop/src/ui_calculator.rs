@@ -5,19 +5,20 @@ use iced::widget::{
 };
 use iced::{Alignment, Border, Color, Element, Length, color};
 use text_editor::{Binding, KeyPress, Motion};
+use ti_library::NumberDisplay;
 
 use crate::app::{App, Message, Page};
 use crate::calculator::{
     Action as Calc, CalcRow, Calculator, ClickableMath, INPUT_ID, PROMPT_INPUT_ID, Palette,
-    extract_clickable_math, extract_text_numeric_assignment, format_scientific_display,
+    extract_clickable_math, extract_text_numeric_assignment, is_plain_number_literal,
 };
 use crate::i18n::Language;
 use crate::icon::{self, Icon};
-use crate::math;
 use crate::ui::{
     CODE, Palette as UiPalette, SEMIBOLD, Tone, action, action_if, button_style, content, divider,
     heading, panel, quiet_action,
 };
+use crate::{math, numbers};
 
 const CASE: Color = color!(0x242726);
 const TRIM: Color = color!(0x454947);
@@ -33,7 +34,13 @@ pub fn view(app: &App, p: UiPalette) -> Element<'_, Message> {
     let s = app.language.strings();
     let active = app.editor().map_or_else(
         || s.local_preview.to_owned(),
-        |editor| format!("{}.tns  /  Problem {}", editor.name, editor.problem + 1),
+        |editor| {
+            format!(
+                "{}.tns  /  {}",
+                editor.name,
+                app.language.problem_title(editor.problem + 1, "")
+            )
+        },
     );
     let title = row![heading(s.calculator_view, active, p)]
         .extend(
@@ -59,7 +66,7 @@ fn handheld(app: &App) -> Element<'_, Message> {
     .align_y(Alignment::Center);
     let fascia = column![
         mark,
-        display(calc, lang),
+        display(calc, lang, app.number_display),
         navigation(app),
         modifiers(calc),
         math_keys(calc, lang),
@@ -78,7 +85,7 @@ fn handheld(app: &App) -> Element<'_, Message> {
         .into()
 }
 
-fn display(calc: &Calculator, lang: Language) -> Element<'_, Message> {
+fn display(calc: &Calculator, lang: Language, format: NumberDisplay) -> Element<'_, Message> {
     let s = lang.strings();
     let (expression, preview_parts) = calc.preview_parts();
     let (preview, result): (Element<'_, Message>, Option<&CalcRow>) = if !expression.is_empty() {
@@ -127,13 +134,12 @@ fn display(calc: &Calculator, lang: Language) -> Element<'_, Message> {
     let mut preview = column![preview].spacing(3);
     if let Some(row) = result {
         let row_view = match row {
-            CalcRow::Math(value) => math::scroll_formula(math::calculator_display(
+            CalcRow::Math(value) => math::scroll_formula(math::result_display(
                 &value.parts,
                 &value.text,
                 18,
-                LCD_INK,
-                false,
-                None,
+                Some(LCD_INK),
+                format,
             )),
             CalcRow::Text(line) => text(line)
                 .font(CODE)
@@ -141,18 +147,22 @@ fn display(calc: &Calculator, lang: Language) -> Element<'_, Message> {
                 .color(LCD_INK)
                 .wrapping(iced::widget::text::Wrapping::None)
                 .into(),
+            CalcRow::Done => text(s.done).font(CODE).size(15).color(LCD_INK).into(),
             CalcRow::Request {
                 prompt,
                 answer,
                 solved,
-                ..
+                insert,
             } => {
                 let line = match solved {
                     Some(sci) => format!(
                         "{prompt}: {answer} = {}",
-                        format_scientific_display(sci, lang.uses_decimal_comma())
+                        numbers::request_result(sci, insert.as_deref(), format)
                     ),
-                    None => format!("{prompt}: {answer}"),
+                    None => format!(
+                        "{prompt}: {}",
+                        request_answer(answer, insert.is_some(), format)
+                    ),
                 };
                 text(line)
                     .font(CODE)
@@ -743,11 +753,23 @@ fn math_chip(
     chip_tooltip(btn, &insert_val, has_pending_prompt, lang, p)
 }
 
+fn request_answer(answer: &str, numeric: bool, format: NumberDisplay) -> String {
+    if numeric
+        && is_plain_number_literal(answer)
+        && answer.contains(['.', ',', 'e', 'E', '\u{f000}'])
+    {
+        numbers::approximate(answer.trim(), format)
+    } else {
+        answer.to_owned()
+    }
+}
+
 fn render_calc_row<'a>(
     calc_row: &'a CalcRow,
     has_pending_prompt: bool,
     lang: Language,
     p: UiPalette,
+    format: NumberDisplay,
 ) -> Element<'a, Message> {
     match calc_row {
         CalcRow::Request {
@@ -757,7 +779,7 @@ fn render_calc_row<'a>(
             insert,
         } => match (solved, insert) {
             (Some(sci), Some(ins)) => {
-                let sci_display = format_scientific_display(sci, lang.uses_decimal_comma());
+                let sci_display = numbers::request_result(sci, Some(ins), format);
                 row![
                     text(format!("{prompt}: {answer} ="))
                         .font(CODE)
@@ -785,7 +807,7 @@ fn render_calc_row<'a>(
                     .size(13)
                     .color(p.muted),
                 value_chip(
-                    answer.clone(),
+                    request_answer(answer, true, format),
                     ins.clone(),
                     13,
                     p.text,
@@ -828,6 +850,11 @@ fn render_calc_row<'a>(
                     .into()
             }
         }
+        CalcRow::Done => text(lang.strings().done)
+            .font(CODE)
+            .size(14)
+            .color(p.text)
+            .into(),
         CalcRow::Math(value) => {
             let is_plain_text = matches!(value.parts.as_slice(), [math::Part::Text { .. }]);
             match extract_clickable_math(&value.text) {
@@ -843,7 +870,7 @@ fn render_calc_row<'a>(
                             );
                         }
                         items_row = items_row.push(value_chip(
-                            clause,
+                            numbers::expression(&clause, format),
                             insert_val,
                             15,
                             p.text,
@@ -858,7 +885,13 @@ fn render_calc_row<'a>(
                     if items.len() == 1 {
                         let (_, insert_val) = &items[0];
                         math_chip(
-                            math::scroll_formula(math::display_parts(&value.parts, &value.text, 16)),
+                            math::scroll_formula(math::result_display(
+                                &value.parts,
+                                &value.text,
+                                16,
+                                None,
+                                format,
+                            )),
                             insert_val.clone(),
                             has_pending_prompt,
                             lang,
@@ -877,7 +910,7 @@ fn render_calc_row<'a>(
                             }
                             let parts = math::layout(&clause);
                             items_row = items_row.push(math_chip(
-                                math::display_parts(&parts, &clause, 15),
+                                math::result_display(&parts, &clause, 15, None, format),
                                 insert_val,
                                 has_pending_prompt,
                                 lang,
@@ -888,7 +921,7 @@ fn render_calc_row<'a>(
                     }
                 }
                 ClickableMath::Single(insert_val) if is_plain_text => value_chip(
-                    value.text.clone(),
+                    numbers::expression(&value.text, format),
                     insert_val,
                     15,
                     p.text,
@@ -897,22 +930,34 @@ fn render_calc_row<'a>(
                     p,
                 ),
                 ClickableMath::Single(insert_val) => math_chip(
-                    math::scroll_formula(math::display_parts(&value.parts, &value.text, 16)),
+                    math::scroll_formula(math::result_display(
+                        &value.parts,
+                        &value.text,
+                        16,
+                        None,
+                        format,
+                    )),
                     insert_val,
                     has_pending_prompt,
                     lang,
                     p,
                 ),
-                ClickableMath::None if is_plain_text => text(&value.text)
-                    .font(CODE)
-                    .size(15)
-                    .color(p.text)
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .width(Length::Fill)
-                    .into(),
-                ClickableMath::None => {
-                    math::scroll_formula(math::display_parts(&value.parts, &value.text, 16))
+                ClickableMath::None if is_plain_text => {
+                    text(numbers::expression(&value.text, format))
+                        .font(CODE)
+                        .size(15)
+                        .color(p.text)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                        .width(Length::Fill)
+                        .into()
                 }
+                ClickableMath::None => math::scroll_formula(math::result_display(
+                    &value.parts,
+                    &value.text,
+                    16,
+                    None,
+                    format,
+                )),
             }
         }
     }
@@ -923,6 +968,7 @@ fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
     let lang = app.language;
     let s = lang.strings();
     let has_pending_prompt = calc.pending_request.is_some();
+    let format = app.number_display;
     let mut history = column![].width(Length::Fill);
     if let Some(req) = &calc.pending_request {
         let kind_hint = if req.is_string {
@@ -936,7 +982,8 @@ fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
         .spacing(6)
         .padding([10, 14]);
         for prior in &req.partial_rows {
-            prompt_box = prompt_box.push(render_calc_row(prior, has_pending_prompt, lang, p));
+            prompt_box =
+                prompt_box.push(render_calc_row(prior, has_pending_prompt, lang, p, format));
         }
         prompt_box = prompt_box
             .push(
@@ -1025,7 +1072,13 @@ fn log(app: &App, p: UiPalette) -> Element<'_, Message> {
         ]
         .spacing(4);
         for row_item in &entry.rows {
-            result = result.push(render_calc_row(row_item, has_pending_prompt, lang, p));
+            result = result.push(render_calc_row(
+                row_item,
+                has_pending_prompt,
+                lang,
+                p,
+                format,
+            ));
         }
         history = history
             .push(
@@ -1333,7 +1386,7 @@ pub fn variables_view(app: &App, p: UiPalette) -> Element<'_, Message> {
                     .size(14)
                     .color(p.green)
                     .width(140),
-                text(value)
+                text(numbers::expression(&value, app.number_display))
                     .font(CODE)
                     .size(14)
                     .color(p.text)
@@ -1419,4 +1472,40 @@ pub fn variables_view(app: &App, p: UiPalette) -> Element<'_, Message> {
     .width(Length::Fill);
 
     content(column![header, body])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::Size;
+    use iced::advanced::{Layout, layout, widget::Tree};
+
+    #[test]
+    fn default_viewport_fits_the_full_calculator() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::test_app(directory.path());
+        let renderer = crate::ui::tests::renderer();
+        for lang in Language::ALL {
+            app.language = *lang;
+            let p = crate::ui::palette(false);
+            let mut calculator = view(&app, p);
+            let mut tree = Tree::new(&calculator);
+            let size = crate::DEFAULT_WINDOW_SIZE - Size::new(236.0, 0.0);
+            let node = calculator.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, size),
+            );
+            let column = Layout::new(&node).children().next().unwrap();
+            let body = column.children().nth(1).unwrap();
+            let scroll = body.children().next().unwrap();
+            let handheld = scroll.children().next().unwrap();
+            assert!(
+                handheld.bounds().height <= scroll.bounds().height,
+                "handheld {:?}, viewport {:?}",
+                handheld.bounds(),
+                scroll.bounds()
+            );
+        }
+    }
 }

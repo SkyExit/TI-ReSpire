@@ -799,6 +799,29 @@ pub(crate) fn eval_special_builtin(
             }
             Ok(Some(Value::List(out)))
         }
+        "exact" | "▶frac" => {
+            let [value, rest @ ..] = args else {
+                return Err(make_diag(source, span, "Ausdruck für exact erwartet"));
+            };
+            let tolerance = match rest {
+                [] => BigRational::zero(),
+                [tolerance] if key == "exact" => scalar(rt.expr(source, tolerance, frame)?)
+                    .ok()
+                    .filter(|value| !value.is_negative())
+                    .ok_or_else(|| make_diag(source, span, "Nichtnegative Toleranz erwartet"))?,
+                _ => return Err(make_diag(source, span, "Zu viele Argumente für exact")),
+            };
+            rt.session.settings.calc_mode = CalcMode::Exact;
+            let result = rt.expr(source, value, frame);
+            rt.session.settings.calc_mode = settings.calc_mode;
+            let exact = CasSettings {
+                calc_mode: CalcMode::Exact,
+                ..settings
+            };
+            exact_value(result?, &tolerance, exact)
+                .map(Some)
+                .map_err(|error| make_diag(source, span, error))
+        }
         "approx" | "▶approx" | "▶decimal" => {
             if args.len() != 1 {
                 return Err(make_diag(source, span, format!("{name} erwartet genau 1 Argument")));
@@ -928,10 +951,6 @@ pub(crate) fn eval_builtin(
             }
             "approx" | "▶approx" | "▶decimal" => {
                 return rt.apply_approx(arg.clone()).map_err(err);
-            }
-            "exact" | "▶frac" => {
-                let s = to_sym_arg(arg.clone(), source, span)?;
-                return exact_convert(s, settings).map(Value::from_sym).map_err(err);
             }
             "▶rect" => {
                 let s = to_sym_arg(arg.clone(), source, span)?;
@@ -1571,6 +1590,47 @@ pub(crate) fn eval_builtin(
                 .map(|v| Value::List(v.into_iter().map(Value::from_sym).collect()))
                 .map_err(err);
         }
+        ("polyeval", [Value::List(coefficients), input]) => {
+            let coefficients = coefficients
+                .iter()
+                .cloned()
+                .map(|value| to_sym_arg(value, source, span))
+                .collect::<Result<Vec<_>, _>>()?;
+            if coefficients.is_empty() {
+                return Err(err(
+                    "polyEval erwartet mindestens einen Koeffizienten".into()
+                ));
+            }
+            let mut evaluate = |input: &Value| {
+                let input = to_sym_arg(input.clone(), source, span)?;
+                let mut terms = Vec::with_capacity(coefficients.len());
+                for (degree, coefficient) in coefficients.iter().rev().enumerate() {
+                    rt.tick(source, span)?;
+                    let term = if degree == 0 {
+                        coefficient.clone()
+                    } else {
+                        let power = simplify(
+                            SymExpr::pow(input.clone(), SymExpr::int(degree as i64)),
+                            settings,
+                        )
+                        .map_err(err)?;
+                        SymExpr::mul(coefficient.clone(), power)
+                    };
+                    terms.push(term);
+                }
+                simplify(SymExpr::Add(terms), settings)
+                    .map(Value::from_sym)
+                    .map_err(err)
+            };
+            return match input {
+                Value::List(items) => items
+                    .iter()
+                    .map(&mut evaluate)
+                    .collect::<Result<_, _>>()
+                    .map(Value::List),
+                other => evaluate(other),
+            };
+        }
         ("instring", [Value::Text(hay), Value::Text(needle), ..]) if args.len() <= 3 => {
             let start_1 = match args.get(2) {
                 Some(v) => scalar(v.clone())
@@ -1619,7 +1679,7 @@ pub(crate) fn eval_builtin(
             let len = items.len();
             return Ok(Value::List(items[len.saturating_sub(n)..].to_vec()));
         }
-        ("mid", [Value::Text(s), start_v, ..]) if args.len() <= 3 => {
+        ("mid", [value @ (Value::Text(_) | Value::List(_)), start_v, ..]) if args.len() <= 3 => {
             let start_1 = scalar(start_v.clone())
                 .ok()
                 .and_then(|r| r.is_integer().then(|| r.to_integer().to_usize()).flatten())
@@ -1629,10 +1689,16 @@ pub(crate) fn eval_builtin(
                 Some(c) => scalar(c.clone())
                     .ok()
                     .and_then(|r| r.is_integer().then(|| r.to_integer().to_usize()).flatten())
-                    .unwrap_or(usize::MAX),
+                    .ok_or_else(|| err("Anzahl muss eine Ganzzahl >= 0 sein".into()))?,
                 None => usize::MAX,
             };
-            return Ok(Value::Text(s.chars().skip(start_1).take(count).collect()));
+            return Ok(match value {
+                Value::Text(s) => Value::Text(s.chars().skip(start_1).take(count).collect()),
+                Value::List(items) => {
+                    Value::List(items.iter().skip(start_1).take(count).cloned().collect())
+                }
+                _ => unreachable!(),
+            });
         }
         ("randint", [lo_v, hi_v]) => {
             let lo = scalar(lo_v.clone())
@@ -1716,56 +1782,105 @@ fn apply_elementwise_unary(
     }
 }
 
-fn exact_convert(expr: SymExpr, settings: CasSettings) -> Result<SymExpr, String> {
-    match expr {
+fn exact_value(
+    value: Value,
+    tolerance: &BigRational,
+    settings: CasSettings,
+) -> Result<Value, String> {
+    match value {
+        Value::List(items) => items
+            .into_iter()
+            .map(|value| exact_value(value, tolerance, settings))
+            .collect::<Result<_, _>>()
+            .map(Value::List),
+        Value::Matrix(rows) => rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|value| exact_value(value, tolerance, settings))
+                    .collect()
+            })
+            .collect::<Result<_, _>>()
+            .map(Value::Matrix),
+        other => {
+            let expr = other
+                .to_sym()
+                .ok_or_else(|| "Zahl oder Ausdruck erwartet".to_owned())?;
+            exact_convert(expr, tolerance, settings).map(Value::from_sym)
+        }
+    }
+}
+
+fn exact_convert(
+    expr: SymExpr,
+    tolerance: &BigRational,
+    settings: CasSettings,
+) -> Result<SymExpr, String> {
+    let converted = match expr {
         SymExpr::Float(f) => {
             let r = crate::value::approx_to_rat(f)?;
-            Ok(SymExpr::Rat(r))
+            return Ok(SymExpr::Rat(rational_within(r, tolerance)));
         }
-        SymExpr::Add(items) => {
-            let mapped = items
-                .into_iter()
-                .map(|i| exact_convert(i, settings))
-                .collect::<Result<Vec<_>, _>>()?;
-            simplify(
-                SymExpr::Add(mapped),
-                CasSettings {
-                    calc_mode: CalcMode::Exact,
-                    ..settings
-                },
-            )
-        }
-        SymExpr::Mul(items) => {
-            let mapped = items
-                .into_iter()
-                .map(|i| exact_convert(i, settings))
-                .collect::<Result<Vec<_>, _>>()?;
-            simplify(
-                SymExpr::Mul(mapped),
-                CasSettings {
-                    calc_mode: CalcMode::Exact,
-                    ..settings
-                },
-            )
-        }
-        SymExpr::Pow(b, e) => simplify(
-            SymExpr::Pow(
-                Box::new(exact_convert(*b, settings)?),
-                Box::new(exact_convert(*e, settings)?),
-            ),
-            CasSettings {
-                calc_mode: CalcMode::Exact,
-                ..settings
-            },
+        SymExpr::Add(items) => SymExpr::Add(exact_arguments(items, tolerance, settings)?),
+        SymExpr::Mul(items) => SymExpr::Mul(exact_arguments(items, tolerance, settings)?),
+        SymExpr::Pow(b, e) => SymExpr::pow(
+            exact_convert(*b, tolerance, settings)?,
+            exact_convert(*e, tolerance, settings)?,
         ),
-        other => simplify(
-            other,
-            CasSettings {
-                calc_mode: CalcMode::Exact,
-                ..settings
-            },
+        SymExpr::Func(name, items) => {
+            SymExpr::Func(name, exact_arguments(items, tolerance, settings)?)
+        }
+        SymExpr::Rel(op, left, right) => SymExpr::Rel(
+            op,
+            Box::new(exact_convert(*left, tolerance, settings)?),
+            Box::new(exact_convert(*right, tolerance, settings)?),
         ),
+        SymExpr::Logic(op, items) => {
+            SymExpr::Logic(op, exact_arguments(items, tolerance, settings)?)
+        }
+        other => other,
+    };
+    simplify(converted, settings)
+}
+
+fn exact_arguments(
+    args: Vec<SymExpr>,
+    tolerance: &BigRational,
+    settings: CasSettings,
+) -> Result<Vec<SymExpr>, String> {
+    args.into_iter()
+        .map(|value| exact_convert(value, tolerance, settings))
+        .collect()
+}
+
+fn rational_within(value: BigRational, tolerance: &BigRational) -> BigRational {
+    if tolerance.is_zero() {
+        return value;
     }
+    let negative = value.is_negative();
+    let magnitude = value.abs();
+    let mut lower = &magnitude - tolerance;
+    if lower <= BigRational::zero() {
+        return BigRational::zero();
+    }
+    let mut upper = magnitude + tolerance;
+    let mut parts = Vec::new();
+    // Keep inverting the shared fractional interval until it contains an integer.
+    let mut result = loop {
+        let next_integer = lower.ceil();
+        if next_integer <= upper {
+            break next_integer;
+        }
+        let whole = lower.floor();
+        let next_lower = (upper - &whole).recip();
+        upper = (lower - &whole).recip();
+        lower = next_lower;
+        parts.push(whole);
+    };
+    for whole in parts.into_iter().rev() {
+        result = whole + result.recip();
+    }
+    if negative { -result } else { result }
 }
 
 fn extract_vector(val: &Value) -> Result<Vec<SymExpr>, String> {

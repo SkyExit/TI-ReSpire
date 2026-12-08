@@ -33,6 +33,75 @@ fn eval_with_mode(
 }
 
 #[test]
+fn ti_keyboard_spellings_and_postfixes() {
+    for (source, expected) in [
+        ("[[1,2,3][4,5,6]]ᵀ", "[[1, 4][2, 5][3, 6]]"),
+        ("[[1,2][3,4]]\u{f002}", "[[1, 3][2, 4]]"),
+        ("[[1,2][3,4]]=:mat:mat@t", "[[1, 3][2, 4]]"),
+        ("[[1,2][3,4]]=:mat:matᵀ", "[[1, 3][2, 4]]"),
+        ("sin(30@d)", "1/2"),
+        ("ln(@e^3)+@i^2", "2"),
+        ("2/=1", "true"),
+        ("1.2@E−3", "0.0012"),
+        ("1.2\u{f000}−3", "0.0012"),
+        ("(1/8)@>Decimal", "0.125"),
+        (r#""@e @t @>Decimal""#, r#""@e @t @>Decimal""#),
+    ] {
+        let actual = evaluate(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(actual.to_string(), expected, "{source}");
+    }
+    assert!(evaluate("1@E+").is_err());
+}
+
+#[test]
+fn ti_reference_catalog_examples_and_edges() {
+    for (source, expected) in [
+        ("polyEval({1,2,3,4},2)", "26"),
+        ("polyEval({1,2,3,4},{2,-7})", "{26, -262}"),
+        ("polyEval({1,0,1},x)", "x^2 + 1"),
+        ("polyEval({3},{})", "{}"),
+        ("mid({9,8,7,6},3)", "{7, 6}"),
+        ("mid({9,8,7,6},2,0)", "{}"),
+        (r#"mid({"A","B","C"},2,10)"#, r#"{"B", "C"}"#),
+        (r#"mid("äπö",2,1)"#, r#""π""#),
+        ("mid({1,2},10)", "{}"),
+        ("exact({0.2,0.33,4.125})", "{1/5, 33/100, 33/8}"),
+        ("exact(0.333333,0.001)", "1/3"),
+        ("exact(-0.333333,0.001)", "-1/3"),
+        ("exact([[0.333333,0.2][0.01,3]],0.02)", "[[1/3, 1/5][0, 3]]"),
+        ("part(x+y,0)", r#""+""#),
+        ("fPart(-7/3)", "-1/3"),
+        ("left(x^2=2)", "x^2"),
+        ("right(x^2=2)", "2"),
+        ("constructMat(i+2*j,i,j,2,3)", "[[3, 5, 7][4, 6, 8]]"),
+        ("mat▶list([[1,2][3,4]])", "{1, 2, 3, 4}"),
+        ("list▶mat({1,2,3},2)", "[[1, 2][3, 0]]"),
+    ] {
+        let actual = evaluate(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(actual.to_string(), expected, "{source}");
+    }
+    for source in [
+        "polyEval({},1)",
+        "polyEval({1},[[1]])",
+        "mid({1,2},0)",
+        "mid({1,2},1,-1)",
+        r#"mid("abc",1,1/2)"#,
+        "exact(0.5,-0.1)",
+    ] {
+        assert!(evaluate(source).is_err(), "{source}");
+    }
+    assert_eq!(
+        eval_with_mode(
+            "exact(sqrt(2))",
+            AngleMode::Radian,
+            CalcMode::Approx,
+            ComplexFormat::Real
+        ),
+        "sqrt(2)"
+    );
+}
+
+#[test]
 fn cas_exact_arithmetic_radicals_and_complex() {
     assert_eq!(evaluate("sqrt(8) + sqrt(18)").unwrap().to_string(), "5*sqrt(2)");
     assert_eq!(evaluate("1/sqrt(2)").unwrap().to_string(), "sqrt(2)/2");

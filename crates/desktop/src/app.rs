@@ -7,7 +7,7 @@ use iced::futures::{SinkExt, StreamExt};
 use iced::widget::text_editor;
 use iced::{Subscription, Task};
 use ti_basic::{Access, Kind};
-use ti_library::{AppData, DraftOrigin, DraftWriter, Library, Session};
+use ti_library::{AppData, DraftOrigin, DraftWriter, Library, NumberDisplay, Session};
 use ti_tns::Document;
 use ti_usb::{Device, DeviceId, DevicePath};
 
@@ -90,6 +90,12 @@ pub enum Message {
     ResizeProblems(f32),
     ToggleTheme,
     SetLanguage(Language),
+    SetNumberDisplay(NumberDisplay),
+    OpenSettings,
+    PopoutFrame(Instant),
+    ClearCache,
+    CacheCleared(Result<(), String>),
+    Shortcut(Box<Message>),
     Calculator(calculator::Action),
     Search(String),
     Scroll(usize, usize),
@@ -103,7 +109,8 @@ pub enum Message {
     Output(CalcOutput),
     Dismiss,
     FocusNext(bool),
-    ReleaseChecked(Option<updates::Release>),
+    CheckForUpdates,
+    ReleaseChecked(Result<Option<updates::Release>, updates::CheckError>),
     OpenUpdateModal,
     InstallUpdate,
     UpdateDownloaded(Result<PathBuf, String>),
@@ -134,6 +141,26 @@ pub struct AiActivity {
 pub const LIST_ID: &str = "library-list";
 pub const CODE_ID: &str = "code-editor";
 pub const CODE_SCROLL_ID: &str = "code-editor-scroll";
+const POPOUT_DURATION: Duration = Duration::from_millis(160);
+
+struct PopoutMotion {
+    started: Instant,
+    from: f32,
+    closing: bool,
+}
+
+impl PopoutMotion {
+    fn visibility(&self, now: Instant) -> f32 {
+        let progress = (now.saturating_duration_since(self.started).as_secs_f32()
+            / POPOUT_DURATION.as_secs_f32())
+        .min(1.0);
+        if self.closing {
+            self.from * (1.0 - progress * progress)
+        } else {
+            1.0 - (1.0 - progress).powi(3)
+        }
+    }
+}
 
 pub struct App {
     pub page: Page,
@@ -162,10 +189,16 @@ pub struct App {
     pub problems_width: f32,
     pub dark_mode: bool,
     pub language: Language,
+    pub number_display: NumberDisplay,
     pub calculator: Calculator,
     pub notice: Option<Notice>,
     pub modal: Option<Modal>,
+    popout_motion: Option<PopoutMotion>,
     pub new_release: Option<updates::Release>,
+    pub checking_release: bool,
+    pub release_check_error: Option<updates::CheckError>,
+    pub clearing_cache: bool,
+    pub cache_result: Option<Result<(), String>>,
     pub bridge_active: bool,
     bridge_shutdown: mcp_bridge::Shutdown,
     pub ai_activity: Option<AiActivity>,
@@ -199,6 +232,10 @@ impl App {
             .as_ref()
             .and_then(|data| data.language().ok().flatten())
             .map(|code| Language::from_code(&code))
+            .unwrap_or_default();
+        let number_display = data
+            .as_ref()
+            .and_then(|data| data.number_display().ok())
             .unwrap_or_default();
         let (editors, active_editor, page) = data
             .as_ref()
@@ -240,10 +277,16 @@ impl App {
             problems_width: 230.0,
             dark_mode,
             language,
+            number_display,
             calculator,
             notice,
             modal: None,
+            popout_motion: None,
             new_release: None,
+            checking_release: false,
+            release_check_error: None,
+            clearing_cache: false,
+            cache_result: None,
             bridge_active: false,
             bridge_shutdown: mcp_bridge::Shutdown::default(),
             ai_activity: None,
@@ -253,10 +296,7 @@ impl App {
             last_edit_at: None,
         };
 
-        let mut jobs = vec![
-            state.refresh_local(),
-            Task::perform(blocking::unblock(updates::check), Message::ReleaseChecked),
-        ];
+        let mut jobs = vec![state.refresh_local(), state.check_for_updates()];
         if let Some(path) = std::env::args_os()
             .nth(1)
             .map(PathBuf::from)
@@ -269,6 +309,54 @@ impl App {
 
     pub fn editor(&self) -> Option<&Editor> {
         self.active_editor.and_then(|index| self.editors.get(index))
+    }
+
+    pub fn popout_visibility(&self) -> f32 {
+        self.popout_motion
+            .as_ref()
+            .map_or(1.0, |motion| motion.visibility(Instant::now()))
+    }
+
+    pub fn popout_closing(&self) -> bool {
+        self.popout_motion
+            .as_ref()
+            .is_some_and(|motion| motion.closing)
+    }
+
+    fn open_popout(&mut self, modal: Modal) -> Task<Message> {
+        if self.modal.is_some() {
+            return Task::none();
+        }
+        self.modal = Some(modal);
+        self.popout_motion = Some(PopoutMotion {
+            started: Instant::now(),
+            from: 0.0,
+            closing: false,
+        });
+        iced::advanced::widget::operate(iced::advanced::widget::operation::focusable::unfocus())
+    }
+
+    pub fn close_modal(&mut self) {
+        match self.modal {
+            Some(Modal::Settings | Modal::McpInfo { .. }) if !self.popout_closing() => {
+                self.popout_motion = Some(PopoutMotion {
+                    started: Instant::now(),
+                    from: self.popout_visibility(),
+                    closing: true,
+                });
+            }
+            Some(Modal::Settings | Modal::McpInfo { .. } | Modal::Update { busy: true, .. }) => {}
+            _ => self.modal = None,
+        }
+    }
+
+    fn check_for_updates(&mut self) -> Task<Message> {
+        if self.checking_release {
+            return Task::none();
+        }
+        self.checking_release = true;
+        self.release_check_error = None;
+        Task::perform(blocking::unblock(updates::check), Message::ReleaseChecked)
     }
 
     pub fn editor_mut(&mut self) -> Option<&mut Editor> {
@@ -365,6 +453,66 @@ impl App {
             self.error(format!("Lokale Autospeicherung: {error}"));
         }
         match message {
+            Message::Shortcut(shortcut) => {
+                if self.modal.is_none()
+                    || matches!(*shortcut, Message::Files(FileAction::CloseModal))
+                {
+                    self.handle_message(*shortcut)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::OpenSettings => self.open_popout(Modal::Settings),
+            Message::PopoutFrame(at) => {
+                if self.popout_motion.as_ref().is_some_and(|motion| {
+                    at.saturating_duration_since(motion.started) >= POPOUT_DURATION
+                }) {
+                    let closing = self.popout_closing();
+                    self.popout_motion = None;
+                    if closing
+                        && matches!(self.modal, Some(Modal::Settings | Modal::McpInfo { .. }))
+                    {
+                        self.modal = None;
+                        if self.page == Page::Calculator {
+                            let id = if self.calculator.pending_request.is_some() {
+                                PROMPT_INPUT_ID
+                            } else {
+                                calculator::INPUT_ID
+                            };
+                            return iced::widget::operation::focus(id);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::ClearCache => {
+                if self.clearing_cache {
+                    return Task::none();
+                }
+                self.clearing_cache = true;
+                self.cache_result = None;
+                self.catalog.clear();
+                let data = self.data.clone();
+                Task::perform(
+                    blocking::unblock(move || {
+                        let cache = data.as_ref().map_or(Ok(()), AppData::clear_cache);
+                        let downloads = updates::clear_stale_downloads();
+                        cache.map_err(|error| error.to_string())?;
+                        downloads.map_err(|error| error.to_string())
+                    }),
+                    Message::CacheCleared,
+                )
+            }
+            Message::CacheCleared(result) => {
+                self.clearing_cache = false;
+                self.cache_result = Some(result);
+                if self.page == Page::Calculator
+                    && let Some(library) = &self.library
+                {
+                    self.catalog.scan_root(library.root());
+                }
+                Task::none()
+            }
             Message::PerfFrame(at) => {
                 self.perf.record_frame(at);
                 Task::none()
@@ -450,6 +598,15 @@ impl App {
                 }
                 Task::none()
             }
+            Message::SetNumberDisplay(display) => {
+                self.number_display = display.normalized();
+                if let Some(data) = &self.data
+                    && let Err(error) = data.set_number_display(self.number_display)
+                {
+                    self.error(error.to_string());
+                }
+                Task::none()
+            }
             Message::Calculator(action) => self.calculate(action),
             Message::Search(text) => {
                 self.set_search(text);
@@ -526,14 +683,18 @@ impl App {
                     }
                     if let Some(req) = out.need_input {
                         self.calculator.pending_request = Some(req);
-                        return iced::widget::operation::focus(PROMPT_INPUT_ID);
+                        return if self.modal.is_none() {
+                            iced::widget::operation::focus(PROMPT_INPUT_ID)
+                        } else {
+                            Task::none()
+                        };
                     }
                     if !self.calculator.edited_since_run {
                         self.calculator.error = out.error;
                     }
                     self.calculator.push_entry(out.input, out.rows, out.answer);
                     self.save_calculator_history();
-                    if self.page == Page::Calculator {
+                    if self.page == Page::Calculator && self.modal.is_none() {
                         return iced::widget::operation::focus(calculator::INPUT_ID);
                     }
                 }
@@ -550,12 +711,18 @@ impl App {
                     iced::widget::operation::focus_next()
                 }
             }
-            Message::ReleaseChecked(release) => {
-                self.new_release = release;
+            Message::CheckForUpdates => self.check_for_updates(),
+            Message::ReleaseChecked(result) => {
+                self.checking_release = false;
+                match result {
+                    Ok(release) => self.new_release = release,
+                    Err(error) => self.release_check_error = Some(error),
+                }
                 Task::none()
             }
             Message::OpenUpdateModal => {
                 if let Some(release) = self.new_release.clone() {
+                    self.popout_motion = None;
                     self.modal = Some(Modal::Update {
                         release,
                         busy: false,
@@ -635,10 +802,7 @@ impl App {
                 live.respond(response);
                 task
             }
-            Message::OpenMcpModal => {
-                self.modal = Some(Modal::McpInfo { copied: false });
-                Task::none()
-            }
+            Message::OpenMcpModal => self.open_popout(Modal::McpInfo { copied: false }),
             Message::CopyMcpConfig => {
                 if let Some(Modal::McpInfo { copied }) = &mut self.modal {
                     *copied = true;
@@ -659,11 +823,16 @@ impl App {
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
             Subscription::run(watch_usb),
-            iced::event::listen_with(shortcuts),
+            iced::event::listen_with(|event, status, id| {
+                shortcuts(event, status, id).map(|message| Message::Shortcut(Box::new(message)))
+            }),
             iced::window::close_requests().map(Message::CloseRequested),
         ];
         if perf::enabled() {
             subscriptions.push(iced::window::frames().map(Message::PerfFrame));
+        }
+        if self.popout_motion.is_some() {
+            subscriptions.push(iced::window::frames().map(Message::PopoutFrame));
         }
         if let Some(folder) = &self.folder {
             subscriptions.push(Subscription::run_with(folder.clone(), |folder| {
@@ -1258,10 +1427,16 @@ impl App {
             problems_width: 230.0,
             dark_mode: false,
             language: Language::German,
+            number_display: NumberDisplay::default(),
             calculator: Calculator::default(),
             notice: None,
             modal: None,
+            popout_motion: None,
             new_release: None,
+            checking_release: false,
+            release_check_error: None,
+            clearing_cache: false,
+            cache_result: None,
             bridge_active: false,
             bridge_shutdown: mcp_bridge::Shutdown::default(),
             ai_activity: None,
@@ -1276,6 +1451,28 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popouts_stay_modal_until_the_close_animation_finishes() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::test_app(directory.path());
+        for open in [Message::OpenSettings, Message::OpenMcpModal] {
+            let _ = app.update(open);
+            let opened = app.popout_motion.as_ref().unwrap().started;
+            let _ = app.update(Message::PopoutFrame(opened + POPOUT_DURATION));
+            assert_eq!(app.popout_visibility(), 1.0);
+            let _ = app.update(Message::Shortcut(Box::new(Message::New)));
+            assert!(app.editors.is_empty());
+            let _ = app.update(Message::Files(FileAction::CloseModal));
+            let started = app.popout_motion.as_ref().unwrap().started;
+            let _ = app.update(Message::PopoutFrame(started + POPOUT_DURATION / 2));
+            assert!(app.popout_closing());
+            assert!(app.modal.is_some());
+            let _ = app.update(Message::PopoutFrame(started + POPOUT_DURATION));
+            assert!(app.modal.is_none());
+            assert!(!app.popout_closing());
+        }
+    }
 
     #[test]
     fn restore_session_reopens_clean_local_dirty_and_device_editors() {

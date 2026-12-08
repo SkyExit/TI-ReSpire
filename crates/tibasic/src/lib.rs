@@ -174,6 +174,26 @@ pub fn expression_layout(line: &str) -> Vec<Expr> {
     parser::layout(line)
 }
 
+/// Visits numeric literals that have a decimal point or exponent, outside identifiers and strings.
+pub fn map_decimal_literals(source: &str, mut map: impl FnMut(&str) -> String) -> String {
+    let Ok(tokens) = lexer::tokenize(source) else {
+        return source.to_owned();
+    };
+    let mut result = String::new();
+    let mut offset = 0;
+    for token in tokens {
+        if let lexer::TokenKind::Number(number) = token.kind
+            && number.contains(['.', 'e', 'E'])
+        {
+            result.push_str(&source[offset..token.span.start]);
+            result.push_str(&map(&number));
+            offset = token.span.end;
+        }
+    }
+    result.push_str(&source[offset..]);
+    result
+}
+
 /// Normalizes operator spellings outside strings and comments for the handheld.
 pub fn native_source(source: &str) -> Result<String, Diagnostic> {
     use lexer::TokenKind::{Punctuation, Symbol};

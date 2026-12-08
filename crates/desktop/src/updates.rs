@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use semver::Version;
@@ -40,8 +41,14 @@ struct ApiAsset {
     size: u64,
 }
 
-pub fn check() -> Option<Release> {
-    let suffix = platform_asset_suffix()?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckError {
+    UnsupportedPlatform,
+    Unavailable,
+}
+
+pub fn check() -> std::result::Result<Option<Release>, CheckError> {
+    let suffix = platform_asset_suffix().ok_or(CheckError::UnsupportedPlatform)?;
     let response = command(if cfg!(windows) { "curl.exe" } else { "curl" })
         .args([
             "--disable",
@@ -60,17 +67,17 @@ pub fn check() -> Option<Release> {
             API,
         ])
         .output()
-        .ok()?;
+        .map_err(|_| CheckError::Unavailable)?;
     if !response.status.success() {
-        return None;
+        return Err(CheckError::Unavailable);
     }
-    newer_release_for_suffix(&response.stdout, suffix)
+    let releases = serde_json::from_slice(&response.stdout).map_err(|_| CheckError::Unavailable)?;
+    Ok(newer_release_for_suffix(releases, suffix))
 }
 
-fn newer_release_for_suffix(response: &[u8], suffix: &str) -> Option<Release> {
+fn newer_release_for_suffix(releases: Vec<ApiRelease>, suffix: &str) -> Option<Release> {
     let current = Version::parse(&VERSION.to_ascii_lowercase()).ok()?;
-    serde_json::from_slice::<Vec<ApiRelease>>(response)
-        .ok()?
+    releases
         .into_iter()
         .filter(|release| !release.draft)
         .filter_map(|release| {
@@ -145,7 +152,7 @@ pub fn download(release: &Release) -> Result<PathBuf> {
     }
     let file_name = ti_library::component(&release.asset_name)
         .context("Ungültiger Dateiname des Update-Pakets")?;
-    let update_root = std::env::temp_dir().join("ti-respire-update");
+    let update_root = update_root();
     fs::create_dir_all(&update_root)?;
     let dir = tempfile::Builder::new()
         .prefix("update-")
@@ -187,6 +194,40 @@ pub fn download(release: &Release) -> Result<PathBuf> {
     }
     let _ = dir.keep();
     Ok(target)
+}
+
+fn update_root() -> PathBuf {
+    std::env::temp_dir().join("ti-respire-update")
+}
+
+pub fn clear_stale_downloads() -> std::io::Result<()> {
+    clear_stale_downloads_in(&update_root(), SystemTime::now())
+}
+
+fn clear_stale_downloads_in(root: &Path, now: SystemTime) -> std::io::Result<()> {
+    let entries = match fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.is_dir() => fs::read_dir(root)?,
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with("update-") && entry.file_type()?.is_dir()
+        {
+            let modified = entry.metadata()?.modified()?;
+            // A live download or an installer waiting for confirmation may still need the package.
+            if now
+                .duration_since(modified)
+                .is_ok_and(|age| age >= Duration::from_secs(86_400))
+                && let Err(error) = fs::remove_dir_all(entry.path())
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn install_and_restart(package: &Path) -> Result<()> {
@@ -339,6 +380,23 @@ fn command(program: &str) -> Command {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cleanup_preserves_recent_and_unrelated_temporary_files() {
+        let root = tempfile::tempdir().unwrap();
+        let download = root.path().join("update-download");
+        let unrelated = root.path().join("another-app");
+        for path in [&download, &unrelated] {
+            fs::create_dir(path).unwrap();
+            fs::write(path.join("payload"), "test").unwrap();
+        }
+        let now = SystemTime::now();
+        clear_stale_downloads_in(root.path(), now).unwrap();
+        assert!(download.join("payload").exists());
+        clear_stale_downloads_in(root.path(), now + Duration::from_secs(90_000)).unwrap();
+        assert!(!download.exists());
+        assert!(unrelated.join("payload").exists());
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_update_process_runs_its_script() {
@@ -390,7 +448,7 @@ mod tests {
             },
         ]);
         assert_eq!(
-            newer_release_for_suffix(older.to_string().as_bytes(), suffix),
+            newer_release_for_suffix(serde_json::from_value(older).unwrap(), suffix),
             None
         );
 
@@ -410,7 +468,8 @@ mod tests {
                 ]
             },
         ]);
-        let found = newer_release_for_suffix(releases.to_string().as_bytes(), suffix).unwrap();
+        let found =
+            newer_release_for_suffix(serde_json::from_value(releases).unwrap(), suffix).unwrap();
         assert_eq!(found.tag, next_beta);
         assert_eq!(found.asset_name, format!("TI-ReSpire-x{suffix}"));
         assert_eq!(found.download_url, valid_url);

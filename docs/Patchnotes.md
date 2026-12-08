@@ -2,6 +2,14 @@
 
 This history summarizes the changes recorded in each beta version. The next version is still in development.
 
+## v0.6.0-BETA
+
+- The main window opens at 1230 × 960 logical pixels so the calculator keypad fits in the default view.
+- The gear beside the version opens Settings for update checks, interface language, light or dark mode, number display, and cache cleanup. Settings and the MCP Connector close with a short animation via the close button, Escape, or a click outside the dialog.
+- Calculator results, numerical fallback results, and numeric Request values share the same decimal-place, notation, and separator settings. The calculator reapplies these settings to existing history. Exact fractions and program text retain their original form.
+- Routine labels in the Problems viewer stay on one line and truncate with a tooltip as the panel narrows. Linux builds supply the application ID used by the desktop launcher for the window icon.
+- Added `polyEval`, list support for `mid`, and list, matrix, and tolerance support for `exact`. Fixed Unicode transpose and added TI keyboard shortcuts including `@t`, `@E`, and `@>Decimal`.
+
 ## v0.5.5-BETA
 
 - **Scalar Decimal Comma Input**: Both `,` and `.` are now accepted seamlessly as decimal separators for scalar expressions in interactive `Request` prompts and calculator input (while preserving list/matrix separators, multi-argument function calls, and `RequestStr` strings).

@@ -615,9 +615,7 @@ impl App {
                     }
                 };
                 if persist {
-                    let done_label = self.language.strings().done;
-                    let (rows, answer) =
-                        rows_from_execution(&exec, effective_settings, Some(done_label));
+                    let (rows, answer) = rows_from_execution(&exec, effective_settings, true);
                     self.calculator.session = run_session;
                     self.calculator.error = None;
                     self.calculator.push_entry(expression.clone(), rows, answer);

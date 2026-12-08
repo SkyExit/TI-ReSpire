@@ -984,6 +984,14 @@ pub fn format_float(f: f64) -> String {
     }
 }
 
+pub(crate) fn float_literal(f: f64, full_precision: bool) -> String {
+    if full_precision && f.is_finite() {
+        format!("{:e}", if f == 0.0 { 0.0 } else { f })
+    } else {
+        format_float(f)
+    }
+}
+
 impl fmt::Display for SymExpr {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.fmt_prec(out, 0)
@@ -1005,7 +1013,7 @@ impl SymExpr {
                 }
             }
             Self::Float(f) => {
-                let s = format_float(*f);
+                let s = float_literal(*f, out.alternate());
                 if parent_prec > 7 && s.starts_with('-') {
                     write!(out, "({s})")
                 } else {
