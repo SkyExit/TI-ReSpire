@@ -11,6 +11,7 @@ pub enum Icon {
     Device,
     Document,
     Calculator,
+    Variables,
     Search,
     Space,
     ChevronRight,
@@ -143,6 +144,13 @@ impl Widget<Message, Theme, Renderer> for Symbol {
                     quad([8.3, 12.0, 7.4, 1.55], 0.0, 0.5);
                     quad([8.3, 15.9, 4.7, 1.55], 0.0, 0.5);
                 }
+            }
+            Icon::Variables => {
+                quad([4.0, 4.0, 16.0, 16.0], 1.65, 2.5);
+                quad([7.5, 8.0, 2.2, 2.2], 0.0, 0.6);
+                quad([11.2, 8.35, 5.5, 1.5], 0.0, 0.5);
+                quad([7.5, 13.8, 2.2, 2.2], 0.0, 0.6);
+                quad([11.2, 14.15, 5.5, 1.5], 0.0, 0.5);
             }
             Icon::Search => {
                 quad([3.3, 3.4, 13.3, 13.3], 1.75, 6.6);

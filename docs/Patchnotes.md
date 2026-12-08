@@ -2,6 +2,14 @@
 
 This history summarizes the changes recorded in each beta version. The next version is still in development.
 
+## v0.5.4-BETA
+
+- **MCP-Connector & Authoring**: Added `delete_definition`, `reorder_definitions`, `batch_upsert_definitions` (atomic multi-routine updates with single-step undo in live mode), `position` support in `upsert_definition`, compact `include_bodies: false` mode in `read_document`, and `document` filtering in `list_callable_programs`. Updated `docs/MCP.md` and the MCP server `instructions` with binding conventions for formula libraries.
+- **Editor Compile All**: Added **Alles kompilieren** and **Alles kompilieren & speichern** (**Alles kompilieren & hochladen** for device documents) to compile every definition across all problems in one step, update all status stars in the **Probleme** tree simultaneously, and focus the first failing routine.
+- **Calculator Input & History**: Cleared the input field immediately after submitting an expression while keeping the executed command and its result visible on the LCD and in the history log, and ensured `↑`/`↓` history browsing steps only through executed commands (never interactive `Request` answers).
+- **Persistent Variables & Functions**: Persisted global calculator variables, inline `Define`d functions, `ans`, and CAS mode settings across restarts in `AppData`, and added the **Variablen und Funktionen** sidebar panel with per-entry deletion, one-click **`a–z` löschen** for single-letter variables, and **Alles löschen** (preserving command history).
+- **CAS Solver**: Added unexpanded term isolation for nested equations in `solve` and a controlled multi-scale numerical fallback for univariate equations inside `approx(solve(..., x))` when symbolic solving cannot isolate transcendental expressions.
+
 ## v0.5.3-BETA
 
 - **MCP-Connector**: Simplified the MCP Connector modal to show and copy the JSON configuration (`TI_RESPIRE_HOME` bound automatically) for Claude, Codex, or Gemini, added `opened_in_editor` reporting on `open_document`, added single-routine or full-document `save_document` compilation in both live and offline modes, allowed CAS binder variables (e.g. `solve(..., x)`) in MCP-authored expressions, and automatically cleaned up stale desktop bridge files when the UI process has exited.

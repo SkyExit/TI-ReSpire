@@ -27,6 +27,7 @@ pub enum FileAction {
     Import,
     Export(PathBuf),
     Save(bool),
+    SaveAll,
     Transfer,
     EditName(String),
     EditDeviceFolder(String),
@@ -363,6 +364,7 @@ impl App {
                 })
             }
             FileAction::Save(copy) => self.save(copy),
+            FileAction::SaveAll => self.save_all(),
             FileAction::Transfer => self.transfer_modal(),
             FileAction::EditName(value) => {
                 match self.modal.as_mut() {
@@ -683,6 +685,36 @@ impl App {
         }))
     }
 
+    fn save_all(&mut self) -> Task<Message> {
+        let Some(editor) = self.editor_mut() else {
+            return Task::none();
+        };
+        if let Some(reason) = editor.document.read_only() {
+            let msg = reason.to_owned();
+            self.error(msg);
+            return Task::none();
+        }
+        let report = editor.compile_all();
+        if let Some((p_idx, _, routine, diag)) = report.first_error {
+            let focus_task = crate::app::focus_diagnostic_task(editor);
+            self.error(format!(
+                "{} Kompilierfehler – Problem {} · {} · {}",
+                report.error_count,
+                p_idx + 1,
+                routine,
+                diag
+            ));
+            return Task::batch([focus_task, self.mark_autosave_dirty()]);
+        }
+        let compiled_mask: Vec<Vec<bool>> = editor
+            .document
+            .problems
+            .iter()
+            .map(|p| vec![true; p.definitions.len()])
+            .collect();
+        self.save_with_selection(false, compiled_mask, None)
+    }
+
     fn save(&mut self, copy: bool) -> Task<Message> {
         let Some(editor) = self.editor() else {
             return Task::none();
@@ -749,6 +781,19 @@ impl App {
             }
             compiled_routine = Some(routine.name);
         }
+
+        self.save_with_selection(copy, compiled_mask, compiled_routine)
+    }
+
+    fn save_with_selection(
+        &mut self,
+        copy: bool,
+        compiled_mask: Vec<Vec<bool>>,
+        compiled_routine: Option<String>,
+    ) -> Task<Message> {
+        let Some(editor) = self.editor() else {
+            return Task::none();
+        };
 
         if !copy && matches!(&editor.origin, DraftOrigin::Device { .. }) {
             return self.save_device_copy_and_upload_selected(compiled_mask, compiled_routine);

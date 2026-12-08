@@ -178,6 +178,57 @@ impl Problem {
         Ok(index)
     }
 
+    pub fn remove_definition(&mut self, index: usize) -> Result<Definition> {
+        if let Some(reason) = &self.read_only {
+            return Err(Error::ReadOnly(reason.to_owned()));
+        }
+        let Some(def) = self.definitions.get(index) else {
+            return Err(Error::Problem {
+                problem: self.number,
+                message: format!("Definition-Index {index} existiert nicht"),
+            });
+        };
+        if def.read_only {
+            return Err(Error::ReadOnly(def.routine.name.clone()));
+        }
+        Ok(self.definitions.remove(index))
+    }
+
+    pub fn reorder_definitions(&mut self, order: &[usize]) -> Result<()> {
+        if let Some(reason) = &self.read_only {
+            return Err(Error::ReadOnly(reason.to_owned()));
+        }
+        let len = self.definitions.len();
+        if order.len() != len {
+            return Err(Error::Problem {
+                problem: self.number,
+                message: "Reihenfolge muss genau alle Definitionen enthalten".into(),
+            });
+        }
+        let mut seen = vec![false; len];
+        for &idx in order {
+            let Some(slot) = seen.get_mut(idx) else {
+                return Err(Error::Problem {
+                    problem: self.number,
+                    message: format!("Ungültiger Definitions-Index {idx}"),
+                });
+            };
+            if *slot {
+                return Err(Error::Problem {
+                    problem: self.number,
+                    message: "Reihenfolge enthält doppelte Definitionen".into(),
+                });
+            }
+            *slot = true;
+        }
+        let mut old: Vec<Option<Definition>> = self.definitions.drain(..).map(Some).collect();
+        self.definitions = order
+            .iter()
+            .map(|&idx| old[idx].take().expect("validated permutation"))
+            .collect();
+        Ok(())
+    }
+
     pub fn stored_name(&self, def_index: usize) -> Option<&str> {
         let def = self.definitions.get(def_index)?;
         let slot = def.slot?;
@@ -219,11 +270,40 @@ impl Problem {
     }
 
     fn updated_xml_selected(&self, include: &dyn Fn(usize) -> bool) -> Result<Option<Vec<u8>>> {
-        let edited = self
-            .definitions
-            .iter()
-            .enumerate()
-            .any(|(idx, definition)| include(idx) && self.changed(definition));
+        let mut deleted_slots = Vec::new();
+        let mut reordered = false;
+        if let Some(source) = &self.source {
+            let present_slots: HashSet<usize> =
+                self.definitions.iter().filter_map(|def| def.slot).collect();
+            for slot in 0..source.stored.len() {
+                if !present_slots.contains(&slot) {
+                    deleted_slots.push(slot);
+                }
+            }
+            let mut last_slot: Option<usize> = None;
+            let mut seen_new = false;
+            for def in &self.definitions {
+                match def.slot {
+                    Some(slot) => {
+                        if seen_new || last_slot.is_some_and(|prev| slot <= prev) {
+                            reordered = true;
+                            break;
+                        }
+                        last_slot = Some(slot);
+                    }
+                    None => {
+                        seen_new = true;
+                    }
+                }
+            }
+        }
+        let structural_change = !deleted_slots.is_empty() || reordered;
+        let edited = structural_change
+            || self
+                .definitions
+                .iter()
+                .enumerate()
+                .any(|(idx, definition)| include(idx) && self.changed(definition));
         if let Some(reason) = self.read_only.as_ref() {
             if edited {
                 return Err(Error::ReadOnly(reason.clone()));
@@ -234,6 +314,88 @@ impl Problem {
             return Ok(None);
         }
         self.metadata_valid_selected(include)?;
+        if structural_change && let Some(source) = &self.source {
+            for &slot in &deleted_slots {
+                if !source.stored[slot].editable {
+                    return Err(Error::ReadOnly(source.stored[slot].routine.name.clone()));
+                }
+            }
+            let mut edits = Edits::new();
+            let mut new_pages = String::new();
+            for &slot in &deleted_slots {
+                let stored = &source.stored[slot];
+                for card in program::sole_editor_cards(&source.root, &source.xml, &stored.routine.name)? {
+                    edits.replace(card.outer.clone(), String::new());
+                }
+            }
+            let stored_ranges: HashSet<(usize, usize)> = source
+                .stored
+                .iter()
+                .map(|s| (s.symbol.start, s.symbol.end))
+                .collect();
+            let mut non_program_symbols = String::new();
+            if let Some(symbols) = source.root.child("sym") {
+                for child in &symbols.children {
+                    if !stored_ranges.contains(&(child.outer.start, child.outer.end)) {
+                        non_program_symbols.push_str(&source.xml[child.outer.clone()]);
+                    }
+                }
+            }
+            let mut ordered_symbols = String::new();
+            for (idx, definition) in self.definitions.iter().enumerate() {
+                if include(idx) {
+                    let routine = &definition.routine;
+                    let changed = self.changed(definition);
+                    if changed {
+                        if definition.read_only {
+                            return Err(Error::ReadOnly(routine.name.clone()));
+                        }
+                        if self.number != 1 && routine.access != Access::Local {
+                            return Err(Error::Problem {
+                                problem: self.number,
+                                message: format!(
+                                    "{} muss für LibPub oder LibPriv ins erste Problem",
+                                    routine.name
+                                ),
+                            });
+                        }
+                        compile(routine).map_err(|source| Error::Compile {
+                            problem: self.number,
+                            routine: routine.name.clone(),
+                            source,
+                        })?;
+                    }
+                    let old_stored = definition.slot.and_then(|s| source.stored.get(s));
+                    if let Some(stored) = old_stored {
+                        if changed {
+                            ordered_symbols.push_str(&program::encode(routine, Some(stored))?);
+                            for editor in
+                                program::editor(&source.root, &source.xml, &stored.routine.name)?
+                            {
+                                program::update_editor(&mut edits, &source.xml, editor, routine)?;
+                            }
+                        } else {
+                            ordered_symbols.push_str(&source.xml[stored.symbol.clone()]);
+                        }
+                    } else {
+                        ordered_symbols.push_str(&program::encode(routine, None)?);
+                        new_pages.push_str(&program::card(routine)?);
+                    }
+                } else if let Some(stored) = definition.slot.and_then(|s| source.stored.get(s)) {
+                    ordered_symbols.push_str(&source.xml[stored.symbol.clone()]);
+                }
+            }
+            let sym_inner = format!("{non_program_symbols}{ordered_symbols}");
+            if let Some(symbols) = source.root.child("sym") {
+                edits.replace(symbols.outer.clone(), format!("<sym>{sym_inner}</sym>"));
+            } else if !sym_inner.is_empty() {
+                edits.insert(source.root.inner.start, format!("<sym>{sym_inner}</sym>"));
+            }
+            if !new_pages.is_empty() {
+                edits.insert(source.root.inner.end, new_pages);
+            }
+            return Ok(Some(edits.apply(&source.xml)?));
+        }
         let mut new_symbols = String::new();
         let mut new_pages = String::new();
         let mut edits = Edits::new();

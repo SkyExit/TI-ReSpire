@@ -48,6 +48,40 @@ pub struct CallableProgramInfo {
     pub call: String,
 }
 
+impl CallableProgramInfo {
+    pub fn matches_document(&self, filter: &str) -> bool {
+        let trimmed = filter.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let stem = if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".tns")
+        {
+            &trimmed[..trimmed.len() - 4]
+        } else {
+            trimmed
+        };
+        if self.library.eq_ignore_ascii_case(stem) || self.document.eq_ignore_ascii_case(trimmed) {
+            return true;
+        }
+        if let Some(path) = self.path.as_deref() {
+            if path.eq_ignore_ascii_case(trimmed) {
+                return true;
+            }
+            let p_info = Path::new(path);
+            let p_filter = Path::new(trimmed);
+            if p_info == p_filter {
+                return true;
+            }
+            if let (Ok(ca), Ok(cb)) = (p_info.canonicalize(), p_filter.canonicalize())
+                && ca == cb
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 #[derive(Default)]
 pub struct LibraryCatalog {
     entries: HashMap<PathBuf, CachedLibrary>,

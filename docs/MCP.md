@@ -64,6 +64,7 @@ All of the following run natively via `run_expression` (and inside `.tns` functi
 
 ### Equations, Inequalities & Solvers
 `solve`, `cSolve`, `zeros`, `cZeros` (single variable **or variable list** `zeros(expr, {v1, v2})`), `linSolve`, `nSolve` (with optional guess or `{a, b}` bounds), `polyRoots`, `cPolyRoots`, `deSolve` (1st/2nd order ODEs), systems (`and` / list `{eq1, eq2}`), real power equations (`b(x)^p = c`), and inequalities (`-2<x and x<2`).
+- When `solve(..., x)` inside `approx(...)` (or in `APPROX` mode) cannot isolate a univariate equation symbolically (e.g. transcendental equations such as `sin(x)/x = 0.5` or `x + ln(x) = 2`), TI-ReSpire falls back to a controlled multi-scale numerical root finder with residual verification and pole rejection. Equations with additional unresolved symbolic parameters still report an error rather than guessing.
 
 ### Calculus
 `derivative` / `d` (alias or symbol `\u{f008}`), `nDeriv`, `impDif`, `integral` / `∫`, `nInt`, `arcLen`, `limit` (finite, `∞`, `-∞`, directional), `taylor`, `∑` / `sum`, `∏` / `product`, `fMin`, `fMax`, `tangentLine`, `normalLine`.
@@ -101,18 +102,35 @@ All of the following run natively via `run_expression` (and inside `.tns` functi
 
 ---
 
-## 6. MCP Tools Quick Reference
+## 6. Conventions for Formula Libraries
+
+Unless the user explicitly requests a different structure, follow these conventions when authoring TI-Nspire formula libraries via MCP:
+
+1. **No helper subfunctions**: Do not create private helper routines (`LibPriv`). Every program must be completely self-contained.
+2. **Topic abbreviation as function prefix**: Use consistent short topic prefixes (for example `idr_<name>` for *Ideale thermische Rakete*, `rak_`, `orb_`, `ga_`, `thr_`, `lag_`, `geo_`).
+3. **Zero-argument public programs**: Always define library entries as `LibPub` programs (`kind: "program"`, `access: "public"`, `params: []`) so they can be called directly or qualified as `lib\name()`.
+4. **Concise `Disp` description at the start**: Directly after `Local …`, add a short `Disp "…"` line summarizing in a few words what the program computes.
+5. **Interactive variable prompts with units**: Ask for every variable via `Request "Quantity [Unit]", var` (using 3–16 alphanumeric variable names such as `rad1`, `vk1`, `schub1`).
+6. **Any variable solvable as `x`**: Every prompted variable must accept `x` as input; write the formula directly inside `Disp approx(solve(FORMULA, x))`.
+7. **Minimalist & maintainable**: Avoid unnecessary `RequestStr` / string-parsing logic or boilerplate.
+
+---
+
+## 7. MCP Tools Quick Reference
 
 | Tool | Purpose |
 | --- | --- |
 | `get_workspace_status` | Shows mode (`live`/`offline`), `library_root`, `open_documents`, and `calculator` (`settings`, `variables`, `user_routines`). |
 | `list_library_files` | Lists folders and `.tns` files in the local library. |
-| `list_callable_programs` | Lists all callable routines (saved libraries + open temporary drafts) with exact call signatures. |
+| `list_callable_programs` | Lists callable routines (saved libraries + open temporary drafts) with exact call signatures; optionally filtered by `document`. |
 | `open_document` | Opens a `.tns` file in the desktop editor (live mode) or reads it (offline). |
-| `read_document` | Reads problems, TI-Basic `definitions`, and stored `.tns` `symbols` (variables & expression functions). |
+| `read_document` | Reads problems, TI-Basic `definitions`, and stored `.tns` `symbols` (set `include_bodies: false` for compact metadata inspection). |
 | `get_definition` | Reads metadata and body of one routine. |
 | `create_document` | Creates a new `.tns` document (unsaved draft by default in live mode; never overwrites existing files). |
-| `upsert_definition` | Adds or replaces a TI-Basic routine in a problem. |
+| `upsert_definition` | Adds or replaces a TI-Basic routine in a problem, with optional 1-based `position`. |
+| `batch_upsert_definitions` | Atomically creates or updates multiple routines in one call and a single undo step. |
+| `delete_definition` | Deletes a TI-Basic routine from a problem (undoable in live mode). |
+| `reorder_definitions` | Reorders all TI-Basic routines in a problem according to an explicit `order` name list (undoable in live mode). |
 | `patch_definition` | Replaces a unique text span in an existing routine body. |
 | `check_syntax` | Validates TI-Basic / CAS syntax for a standalone snippet (`code`) or stored routine (`document` + `name`). |
 | `run_expression` | Evaluates any CAS expression, session command, library routine, or interactive `Request` program (`inputs`, `angle_mode`, `calc_mode`, `complex_format`, `use_session`). |

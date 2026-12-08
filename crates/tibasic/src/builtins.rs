@@ -799,6 +799,28 @@ pub(crate) fn eval_special_builtin(
             }
             Ok(Some(Value::List(out)))
         }
+        "approx" | "▶approx" | "▶decimal" => {
+            if args.len() != 1 {
+                return Err(make_diag(source, span, format!("{name} erwartet genau 1 Argument")));
+            }
+            let prev_mode = rt.session.settings.calc_mode;
+            let val = match rt.expr(source, &args[0], frame) {
+                Ok(v) => v,
+                Err(diag)
+                    if prev_mode != CalcMode::Approx
+                        && !diag.message.starts_with("__NEED_INPUT__\n") =>
+                {
+                    rt.session.settings.calc_mode = CalcMode::Approx;
+                    let retry = rt.expr(source, &args[0], frame);
+                    rt.session.settings.calc_mode = prev_mode;
+                    retry?
+                }
+                Err(diag) => return Err(diag),
+            };
+            rt.apply_approx(val)
+                .map(Some)
+                .map_err(|e| make_diag(source, span, e))
+        }
         "expr" => {
             if args.len() != 1 {
                 return Err(make_diag(source, span, "expr erwartet genau 1 Zeichenkette"));

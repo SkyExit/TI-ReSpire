@@ -10,8 +10,8 @@ use crate::calculator::{Action as Calc, CalcRow, Calculator, INPUT_ID, PROMPT_IN
 use crate::icon::{self, Icon};
 use crate::math;
 use crate::ui::{
-    CODE, Palette as UiPalette, SEMIBOLD, Tone, action, button_style, content, divider, heading,
-    panel, quiet_action,
+    CODE, Palette as UiPalette, SEMIBOLD, Tone, action, action_if, button_style, content, divider,
+    heading, panel, quiet_action,
 };
 
 const CASE: Color = color!(0x242726);
@@ -73,22 +73,48 @@ fn handheld(app: &App) -> Element<'_, Message> {
 
 fn display(calc: &Calculator) -> Element<'_, Message> {
     let (expression, preview_parts) = calc.preview_parts();
-    let result = calc.results.first().and_then(|entry| {
-        (entry.input == expression && calc.error.is_none() && calc.cancel.is_none())
-            .then(|| entry.rows.last())
-            .flatten()
-    });
-    let preview = if expression.is_empty() {
-        text("0").font(CODE).size(21).color(LCD_MUTE).into()
-    } else {
-        math::scroll_formula(math::calculator_display(
+    let (preview, result): (Element<'_, Message>, Option<&CalcRow>) = if !expression.is_empty() {
+        let preview = math::scroll_formula(math::calculator_display(
             preview_parts,
             expression,
             17,
             LCD_INK,
             true,
             Some(calc.selection()),
-        ))
+        ));
+        let result = calc.results.first().and_then(|entry| {
+            (entry.input == expression && calc.error.is_none() && calc.cancel.is_none())
+                .then(|| entry.rows.last())
+                .flatten()
+        });
+        (preview, result)
+    } else if let Some(req) = &calc.pending_request {
+        let parts = math::layout(&req.expression);
+        let preview = math::scroll_formula(math::calculator_display(
+            &parts,
+            &req.expression,
+            17,
+            LCD_INK,
+            false,
+            None,
+        ));
+        (preview, req.partial_rows.last())
+    } else if let Some(entry) = calc
+        .results
+        .first()
+        .filter(|_| calc.error.is_none() && calc.cancel.is_none())
+    {
+        let preview = math::scroll_formula(math::calculator_display(
+            &entry.input_parts,
+            &entry.input,
+            17,
+            LCD_INK,
+            false,
+            None,
+        ));
+        (preview, entry.rows.last())
+    } else {
+        (text("0").font(CODE).size(21).color(LCD_MUTE).into(), None)
     };
     let mut preview = column![preview].spacing(3);
     if let Some(row) = result {
@@ -1003,4 +1029,179 @@ fn command_palette(app: &App, palette: Palette, p: UiPalette) -> Element<'_, Mes
         divider(p.border),
     ]
     .into()
+}
+
+pub fn variables_view(app: &App, p: UiPalette) -> Element<'_, Message> {
+    let session = &app.calculator.session;
+    let vars = session.variables();
+    let routines = session.routines();
+    let has_single = session.has_single_letter_variables();
+    let has_any = !vars.is_empty() || !routines.is_empty() || session.ans.is_some();
+
+    let subtitle = format!(
+        "{} {} · {} {}",
+        vars.len(),
+        if vars.len() == 1 { "Variable" } else { "Variablen" },
+        routines.len(),
+        if routines.len() == 1 {
+            "Funktion"
+        } else {
+            "Funktionen"
+        }
+    );
+
+    let header = row![
+        heading("Variablen und Funktionen", subtitle, p),
+        action(
+            "Zum Rechner",
+            Message::Page(Page::Calculator),
+            false,
+            p,
+        ),
+        action_if(
+            "a–z löschen",
+            has_single.then_some(Message::Calculator(Calc::DeleteSingleLetterVars)),
+            false,
+            p,
+        ),
+        action_if(
+            "Alles löschen",
+            has_any.then_some(Message::Calculator(Calc::ClearRegister)),
+            false,
+            p,
+        ),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let mut vars_col = column![
+        container(
+            row![
+                text("Globale Variablen")
+                    .font(SEMIBOLD)
+                    .size(16)
+                    .color(p.text)
+                    .width(Length::Fill),
+                text(format!("{}", vars.len()))
+                    .size(13)
+                    .color(p.muted),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([11, 16]),
+        divider(p.border),
+    ]
+    .width(Length::Fill);
+
+    if vars.is_empty() {
+        vars_col = vars_col.push(
+            container(
+                text("Keine globalen Variablen gespeichert (z. B. a := 5 oder g := 9.81).")
+                    .size(14)
+                    .color(p.muted),
+            )
+            .padding([16, 16]),
+        );
+    } else {
+        for (idx, (name, value)) in vars.into_iter().enumerate() {
+            if idx > 0 {
+                vars_col = vars_col.push(divider(p.border.scale_alpha(0.65)));
+            }
+            let entry_row = row![
+                text(name.clone())
+                    .font(CODE)
+                    .size(14)
+                    .color(p.green)
+                    .width(140),
+                text(value)
+                    .font(CODE)
+                    .size(14)
+                    .color(p.text)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill),
+                quiet_action(
+                    "Löschen",
+                    Message::Calculator(Calc::DeleteVariable(name)),
+                    p,
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .padding([10, 16]);
+            vars_col = vars_col.push(entry_row);
+        }
+    }
+
+    let mut routines_col = column![
+        container(
+            row![
+                text("Definierte Funktionen")
+                    .font(SEMIBOLD)
+                    .size(16)
+                    .color(p.text)
+                    .width(Length::Fill),
+                text(format!("{}", routines.len()))
+                    .size(13)
+                    .color(p.muted),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([11, 16]),
+        divider(p.border),
+    ]
+    .width(Length::Fill);
+
+    if routines.is_empty() {
+        routines_col = routines_col.push(
+            container(
+                text("Keine benutzerdefinierten Funktionen gespeichert (z. B. f(x) := x^2 + 1).")
+                    .size(14)
+                    .color(p.muted),
+            )
+            .padding([16, 16]),
+        );
+    } else {
+        for (idx, routine) in routines.into_iter().enumerate() {
+            if idx > 0 {
+                routines_col = routines_col.push(divider(p.border.scale_alpha(0.65)));
+            }
+            let r_name = routine.name.clone();
+            let preview = ti_basic::format_routine_preview(routine);
+            let entry_row = row![
+                text(routine.signature())
+                    .font(CODE)
+                    .size(14)
+                    .color(p.green)
+                    .width(180),
+                text(preview)
+                    .font(CODE)
+                    .size(14)
+                    .color(p.text)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill),
+                quiet_action(
+                    "Löschen",
+                    Message::Calculator(Calc::DeleteRoutine(r_name)),
+                    p,
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .padding([10, 16]);
+            routines_col = routines_col.push(entry_row);
+        }
+    }
+
+    let body = scrollable(
+        column![
+            panel(vars_col, p.panel, p.border, 8).width(Length::Fill),
+            panel(routines_col, p.panel, p.border, 8).width(Length::Fill),
+        ]
+        .spacing(14)
+        .width(Length::Fill),
+    )
+    .height(Length::Fill)
+    .width(Length::Fill);
+
+    content(column![header, body])
 }

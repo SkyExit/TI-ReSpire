@@ -9,10 +9,13 @@ use ti_basic::{
     compile, name_key, run_in_session,
 };
 use ti_library::bridge::{
-    self, BridgeRequest, BridgeResponse, RoutineSpec, execution_json_with_settings,
-    validate_mcp_routine,
+    self, BatchRoutineUpdate, BridgeRequest, BridgeResponse, RoutineSpec,
+    execution_json_with_settings, validate_mcp_routine,
 };
-use ti_library::{AppData, Expected, Library, LibraryCatalog, OpenDocumentOverlay, fingerprint};
+use ti_library::{
+    AppData, CalculatorSessionState, Expected, Library, LibraryCatalog, OpenDocumentOverlay,
+    fingerprint,
+};
 use ti_tns::{Document, StoredSymbolKind};
 
 const CAS_RESOURCE_URI: &str = "ti-respire://docs/cas-reference";
@@ -20,7 +23,10 @@ const MCP_CAS_GUIDE: &str = include_str!("../../../../../docs/MCP.md");
 
 pub fn run_stdio() -> Result<()> {
     let data = AppData::discover().context("AppData-Verzeichnis konnte nicht geöffnet werden")?;
-    let mut offline_session = Session::new();
+    let mut offline_session = data
+        .calculator_session()
+        .map(|s| s.to_session())
+        .unwrap_or_default();
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = io::BufReader::new(stdin.lock());
@@ -125,7 +131,7 @@ fn handle_jsonrpc(data: &AppData, offline_session: &mut Session, msg: Value) -> 
                     "name": "ti-respire",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "Local TI-ReSpire MCP server with a built-in TI-Nspire CX II-T CAS engine for authoring, checking, and live-testing TI-Basic (.tns) documents and symbolic CAS expressions (identical on Windows and Linux). CAS capabilities in run_expression include: exact/approx/auto arithmetic & radicals, complex numbers (real/rectangular/polar), angles (radian/degree/gradian), algebra (expand, factor, cFactor, comDenom, propFrac, completeSquare, tExpand, tCollect, | substitution incl. matrix polynomials p(x)|x=M), solvers (solve, cSolve, zeros/cZeros incl. variable lists, linSolve, nSolve, deSolve, inequalities, real power equations), calculus (derivative/d, nDeriv, impDif, integral, nInt, arcLen, limit, taylor, ∑, ∏, fMin, fMax, tangentLine, normalLine), and linear algebra (det, ref, rref, simult, eigVl, eigVc, dotP, crossP, norm, trace, diag, subMat, augment, M^-1, M^T, M ± λ). All saved library .tns files (including stored string matrices & expression functions) and all open temporary drafts can be called directly (e.g. 'lib\\fn(...)'). LibPub is callable cross-document; LibPriv is allowed only within the same library or open drafts; Local is allowed in the active document or open drafts. Supply Request/RequestStr answers via ordered 'inputs', use 'list_callable_programs' to discover entry points, use 'use_session: true' for stateful testing (e.g. statics/ans/Define), and call 'reset_calculator' to clear session state. Variable naming rule: identifiers written into .tns documents (create_document/upsert_definition/patch_definition) must start with a letter and have 3 to 16 letters or digits (e.g. 'rad1', 'vk1'), whereas run_expression and check_syntax accept any valid TI-Basic/CAS name such as 'x' or 'y'. Read resource 'ti-respire://docs/cas-reference' for full examples and syntax details."
+                "instructions": "Local TI-ReSpire MCP server with a built-in TI-Nspire CX II-T CAS engine for authoring, checking, and live-testing TI-Basic (.tns) documents and symbolic CAS expressions (identical on Windows and Linux). CAS capabilities in run_expression include: exact/approx/auto arithmetic & radicals, complex numbers (real/rectangular/polar), angles (radian/degree/gradian), algebra (expand, factor, cFactor, comDenom, propFrac, completeSquare, tExpand, tCollect, | substitution incl. matrix polynomials p(x)|x=M), solvers (solve, cSolve, zeros/cZeros incl. variable lists, linSolve, nSolve, deSolve, inequalities, real power equations; approx(solve(..., x)) includes a controlled numerical fallback when symbolic solve fails on univariate transcendental equations), calculus (derivative/d, nDeriv, impDif, integral, nInt, arcLen, limit, taylor, ∑, ∏, fMin, fMax, tangentLine, normalLine), and linear algebra (det, ref, rref, simult, eigVl, eigVc, dotP, crossP, norm, trace, diag, subMat, augment, M^-1, M^T, M ± λ). All saved library .tns files (including stored string matrices & expression functions) and all open temporary drafts can be called directly (e.g. 'lib\\fn(...)'). LibPub is callable cross-document; LibPriv is allowed only within the same library or open drafts; Local is allowed in the active document or open drafts. Authoring & editing tools: use 'read_document' with 'include_bodies: false' for compact metadata inspection, 'batch_upsert_definitions' for atomic multi-routine edits with single-step undo, 'delete_definition' to remove routines, 'reorder_definitions' or 'upsert_definition' ('position') to order routines, and 'list_callable_programs' with optional 'document' filter. Supply Request/RequestStr answers via ordered 'inputs', use 'use_session: true' for stateful testing, and call 'reset_calculator' to clear session state. Variable naming rule: identifiers written into .tns documents must start with a letter and have 3 to 16 letters or digits (e.g. 'rad1', 'vk1'), whereas run_expression and check_syntax accept any valid TI-Basic/CAS name such as 'x' or 'y'. Conventions for Formula Libraries (unless the user requests otherwise): (1) no private helper subfunctions (LibPriv) — every program is self-contained; (2) consistent short topic prefix (e.g. idr_, rak_, orb_, ga_, thr_, lag_, geo_); (3) zero-argument LibPub programs (params: []) callable directly or via lib\\name(); (4) concise Disp \"...\" summary right after Local ...; (5) interactive Request \"Quantity [Unit]\", var for every variable; (6) allow entering x for any variable and solve directly via Disp approx(solve(FORMULA, x)); (7) keep code minimalist without unnecessary RequestStr/string parsing or boilerplate. Read resource 'ti-respire://docs/cas-reference' for full examples and syntax details."
             }))
         }
         "ping" => Ok(json!({})),
@@ -245,8 +251,13 @@ fn tool_to_request(name: &str, args: &Value) -> Result<BridgeRequest, String> {
             .and_then(|v| usize::try_from(v).ok())
     };
     let bool_opt = |key: &str| args.get(key).and_then(Value::as_bool);
-    let kind_opt = |key: &str| -> Result<Option<Kind>, String> {
-        match args.get(key).and_then(Value::as_str) {
+    let usize_opt_field = |obj: &Value, key: &str| {
+        obj.get(key)
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+    };
+    let kind_val = |val: Option<&Value>| -> Result<Option<Kind>, String> {
+        match val.and_then(Value::as_str) {
             None => Ok(None),
             Some(s) if s.eq_ignore_ascii_case("function") || s.eq_ignore_ascii_case("func") => {
                 Ok(Some(Kind::Function))
@@ -257,8 +268,8 @@ fn tool_to_request(name: &str, args: &Value) -> Result<BridgeRequest, String> {
             Some(other) => Err(format!("Ungültiger Typ '{other}' (erwartet function oder program)")),
         }
     };
-    let access_opt = |key: &str| -> Result<Option<Access>, String> {
-        match args.get(key).and_then(Value::as_str) {
+    let access_val = |val: Option<&Value>| -> Result<Option<Access>, String> {
+        match val.and_then(Value::as_str) {
             None => Ok(None),
             Some(s) if s.eq_ignore_ascii_case("local") => Ok(Some(Access::Local)),
             Some(s) if s.eq_ignore_ascii_case("private") || s.eq_ignore_ascii_case("libpriv") => {
@@ -270,6 +281,35 @@ fn tool_to_request(name: &str, args: &Value) -> Result<BridgeRequest, String> {
             Some(other) => Err(format!(
                 "Ungültiger Zugriff '{other}' (erwartet local, private oder public)"
             )),
+        }
+    };
+    let params_val = |val: Option<&Value>| -> Result<Option<Vec<String>>, String> {
+        match val {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .map(str::to_owned)
+                        .ok_or_else(|| "Parameter müssen Zeichenketten sein".to_owned())
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Some),
+            Some(_) => Err("'params' muss ein Array von Zeichenketten sein".to_owned()),
+        }
+    };
+    let str_arr_req = |key: &str| -> Result<Vec<String>, String> {
+        match args.get(key) {
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| format!("'{key}' muss ein Array von Zeichenketten sein"))
+                })
+                .collect(),
+            _ => Err(format!("Pflichtfeld '{key}' muss ein Array sein")),
         }
     };
     let angle_opt = |key: &str| -> Result<Option<AngleMode>, String> {
@@ -328,22 +368,6 @@ fn tool_to_request(name: &str, args: &Value) -> Result<BridgeRequest, String> {
                 })
                 .collect(),
             Some(_) => Err("'inputs' muss ein Array sein".to_owned()),
-        }
-    };
-    let params_opt = |key: &str| -> Result<Option<Vec<String>>, String> {
-        match args.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::Array(items)) => items
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .map(str::trim)
-                        .map(str::to_owned)
-                        .ok_or_else(|| "Parameter müssen Zeichenketten sein".to_owned())
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map(Some),
-            Some(_) => Err("'params' muss ein Array von Zeichenketten sein".to_owned()),
         }
     };
 
@@ -414,6 +438,7 @@ fn tool_to_request(name: &str, args: &Value) -> Result<BridgeRequest, String> {
         }
         "read_document" => Ok(BridgeRequest::ReadDocument {
             document: str_opt("document"),
+            include_bodies: bool_opt("include_bodies"),
         }),
         "get_definition" => Ok(BridgeRequest::GetDefinition {
             document: str_opt("document"),
@@ -425,10 +450,61 @@ fn tool_to_request(name: &str, args: &Value) -> Result<BridgeRequest, String> {
             problem: usize_opt("problem"),
             name: str_req("name")?,
             new_name: str_opt("new_name"),
-            kind: kind_opt("kind")?,
-            access: access_opt("access")?,
-            params: params_opt("params")?,
+            kind: kind_val(args.get("kind"))?,
+            access: access_val(args.get("access"))?,
+            params: params_val(args.get("params"))?,
             body: str_req("body")?,
+            save: bool_opt("save"),
+            position: usize_opt("position"),
+        }),
+        "batch_upsert_definitions" => {
+            let items = args
+                .get("definitions")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "Pflichtfeld 'definitions' muss ein Array sein".to_owned())?;
+            let mut updates = Vec::with_capacity(items.len());
+            for item in items {
+                let def_name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| "Definition benötigt 'name'".to_owned())?;
+                let body = item
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("Definition '{def_name}' benötigt 'body'"))?;
+                updates.push(BatchRoutineUpdate {
+                    problem: usize_opt_field(item, "problem"),
+                    name: def_name,
+                    new_name: item
+                        .get("new_name")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    kind: kind_val(item.get("kind"))?,
+                    access: access_val(item.get("access"))?,
+                    params: params_val(item.get("params"))?,
+                    body,
+                    position: usize_opt_field(item, "position"),
+                });
+            }
+            Ok(BridgeRequest::BatchUpsertDefinitions {
+                document: str_opt("document"),
+                problem: usize_opt("problem"),
+                definitions: updates,
+                save: bool_opt("save"),
+            })
+        }
+        "delete_definition" => Ok(BridgeRequest::DeleteDefinition {
+            document: str_opt("document"),
+            problem: usize_opt("problem"),
+            name: str_req("name")?,
+            save: bool_opt("save"),
+        }),
+        "reorder_definitions" => Ok(BridgeRequest::ReorderDefinitions {
+            document: str_opt("document"),
+            problem: usize_opt("problem"),
+            order: str_arr_req("order")?,
             save: bool_opt("save"),
         }),
         "patch_definition" => Ok(BridgeRequest::PatchDefinition {
@@ -444,7 +520,7 @@ fn tool_to_request(name: &str, args: &Value) -> Result<BridgeRequest, String> {
             problem: usize_opt("problem"),
             name: str_opt("name"),
             code: str_opt("code"),
-            kind: kind_opt("kind")?,
+            kind: kind_val(args.get("kind"))?,
         }),
         "run_expression" => Ok(BridgeRequest::RunExpression {
             document: str_opt("document"),
@@ -456,7 +532,9 @@ fn tool_to_request(name: &str, args: &Value) -> Result<BridgeRequest, String> {
             complex_format: complex_opt("complex_format")?,
             use_session: bool_opt("use_session"),
         }),
-        "list_callable_programs" => Ok(BridgeRequest::ListCallablePrograms),
+        "list_callable_programs" => Ok(BridgeRequest::ListCallablePrograms {
+            document: str_opt("document"),
+        }),
         "reset_calculator" => Ok(BridgeRequest::ResetCalculator {
             angle_mode: angle_opt("angle_mode")?,
             calc_mode: calc_opt("calc_mode")?,
@@ -533,16 +611,22 @@ fn execute_offline(
         BridgeRequest::OpenDocument { path } => {
             let resolved = resolve_offline_path(library.as_ref(), &path, None)?;
             let doc = open_doc(&resolved)?;
-            let mut summary = offline_doc_json(&resolved, &doc);
+            let mut summary = offline_doc_json(&resolved, &doc, true);
             summary["opened_in_editor"] = json!(false);
             Ok(summary)
         }
-        BridgeRequest::ReadDocument { document: Some(path) } => {
+        BridgeRequest::ReadDocument {
+            document: Some(path),
+            include_bodies,
+        } => {
             let resolved = resolve_offline_path(library.as_ref(), &path, None)?;
             let doc = open_doc(&resolved)?;
-            Ok(offline_doc_json(&resolved, &doc))
+            Ok(offline_doc_json(&resolved, &doc, include_bodies.unwrap_or(true)))
         }
-        BridgeRequest::ReadDocument { document: None } => {
+        BridgeRequest::ReadDocument {
+            document: None,
+            include_bodies: _,
+        } => {
             Err("Provide a document name or path in 'document' in offline mode".into())
         }
         BridgeRequest::CreateDocument {
@@ -584,7 +668,7 @@ fn execute_offline(
                 "created": true,
                 "saved": true,
                 "path": target.display().to_string(),
-                "document": offline_doc_json(&target, &saved),
+                "document": offline_doc_json(&target, &saved, true),
             }))
         }
         BridgeRequest::GetDefinition {
@@ -598,7 +682,11 @@ fn execute_offline(
             let path = resolve_offline_path(library.as_ref(), doc_ref, None)?;
             let doc = open_doc(&path)?;
             let (p_idx, d_idx) = find_def(&doc, problem, &name)?;
-            Ok(offline_def_json(p_idx + 1, &doc.problems[p_idx].definitions[d_idx]))
+            Ok(offline_def_json(
+                p_idx + 1,
+                &doc.problems[p_idx].definitions[d_idx],
+                true,
+            ))
         }
         BridgeRequest::UpsertDefinition {
             document,
@@ -610,7 +698,11 @@ fn execute_offline(
             params,
             body,
             save: _,
+            position,
         } => {
+            if position == Some(0) {
+                return Err("Position muss >= 1 sein".into());
+            }
             let doc_ref = document
                 .as_deref()
                 .ok_or_else(|| "Provide 'document' in offline mode".to_owned())?;
@@ -624,36 +716,38 @@ fn execute_offline(
             while doc.problems.len() <= p_idx {
                 doc.add_problem().map_err(|e| e.to_string())?;
             }
+            if let Some(reason) = &doc.problems[p_idx].read_only {
+                return Err(reason.clone());
+            }
             let clean_body = normalize_newlines(&body);
             let existing = doc.problems[p_idx]
                 .definitions
                 .iter()
                 .position(|d| name_key(&d.routine.name) == name_key(&name));
             let d_idx = if let Some(d_idx) = existing {
-                if let Some(reason) = &doc.problems[p_idx].read_only {
-                    return Err(reason.clone());
-                }
                 if doc.problems[p_idx].definitions[d_idx].read_only {
                     return Err(format!("Definition '{name}' ist schreibgeschützt"));
                 }
-                let r = &mut doc.problems[p_idx].definitions[d_idx].routine;
-                if let Some(n) = new_name {
-                    r.name = n;
+                let current = &doc.problems[p_idx].definitions[d_idx].routine;
+                let candidate = Routine {
+                    name: new_name.unwrap_or_else(|| current.name.clone()),
+                    params: params.unwrap_or_else(|| current.params.clone()),
+                    kind: kind.unwrap_or(current.kind),
+                    access: access.unwrap_or(current.access),
+                    body: clean_body,
+                };
+                if p_idx != 0 && candidate.access != Access::Local {
+                    return Err(format!(
+                        "{} muss für LibPub oder LibPriv ins erste Problem",
+                        candidate.name
+                    ));
                 }
-                if let Some(k) = kind {
-                    r.kind = k;
-                }
-                if let Some(a) = access {
-                    r.access = a;
-                }
-                if let Some(p) = params {
-                    r.params = p;
-                }
-                r.body = clean_body;
-                validate_mcp_routine(r)?;
+                check_offline_name_conflict(&doc.problems[p_idx], Some(d_idx), &candidate.name)?;
+                validate_mcp_routine(&candidate)?;
+                doc.problems[p_idx].definitions[d_idx].routine = candidate;
                 d_idx
             } else {
-                let routine = Routine {
+                let candidate = Routine {
                     name: new_name.unwrap_or(name),
                     params: params.unwrap_or_default(),
                     kind: kind.unwrap_or(Kind::Program),
@@ -664,10 +758,22 @@ fn execute_offline(
                     }),
                     body: clean_body,
                 };
-                validate_mcp_routine(&routine)?;
+                if p_idx != 0 && candidate.access != Access::Local {
+                    return Err(format!(
+                        "{} muss für LibPub oder LibPriv ins erste Problem",
+                        candidate.name
+                    ));
+                }
+                check_offline_name_conflict(&doc.problems[p_idx], None, &candidate.name)?;
+                validate_mcp_routine(&candidate)?;
                 doc.problems[p_idx]
-                    .add_definition(routine)
+                    .add_definition(candidate)
                     .map_err(|e| e.to_string())?
+            };
+            let final_d_idx = if let Some(pos) = position {
+                move_offline_definition(&mut doc.problems[p_idx].definitions, d_idx, pos)
+            } else {
+                d_idx
             };
             let stem = doc_stem(&path)?;
             let bytes = doc.encode(&stem).map_err(|e| e.to_string())?;
@@ -678,7 +784,205 @@ fn execute_offline(
                 "updated": true,
                 "saved": true,
                 "saved_path": path.display().to_string(),
-                "definition": offline_def_json(p_idx + 1, &saved.problems[p_idx].definitions[d_idx]),
+                "definition": offline_def_json(
+                    p_idx + 1,
+                    &saved.problems[p_idx].definitions[final_d_idx],
+                    true,
+                ),
+            }))
+        }
+        BridgeRequest::BatchUpsertDefinitions {
+            document,
+            problem,
+            definitions,
+            save: _,
+        } => {
+            if definitions.is_empty() {
+                return Err("Liste 'definitions' darf nicht leer sein".into());
+            }
+            let doc_ref = document
+                .as_deref()
+                .ok_or_else(|| "Provide 'document' in offline mode".to_owned())?;
+            let path = resolve_offline_path(library.as_ref(), doc_ref, None)?;
+            let mut doc = open_doc(&path)?;
+            if let Some(reason) = doc.read_only() {
+                return Err(reason.to_owned());
+            }
+            let base_fp = fingerprint(doc.original());
+            let mut created = 0usize;
+            let mut modified = 0usize;
+            let mut touched: Vec<(usize, String)> = Vec::new();
+            for item in definitions {
+                if item.position == Some(0) {
+                    return Err("Position muss >= 1 sein".into());
+                }
+                let p_idx = item.problem.or(problem).unwrap_or(1).saturating_sub(1);
+                while doc.problems.len() <= p_idx {
+                    doc.add_problem().map_err(|e| e.to_string())?;
+                }
+                if let Some(reason) = &doc.problems[p_idx].read_only {
+                    return Err(reason.clone());
+                }
+                let clean_body = normalize_newlines(&item.body);
+                let existing = doc.problems[p_idx]
+                    .definitions
+                    .iter()
+                    .position(|d| name_key(&d.routine.name) == name_key(&item.name));
+                let d_idx = if let Some(d_idx) = existing {
+                    if doc.problems[p_idx].definitions[d_idx].read_only {
+                        return Err(format!("Definition '{}' ist schreibgeschützt", item.name));
+                    }
+                    let current = &doc.problems[p_idx].definitions[d_idx].routine;
+                    let candidate = Routine {
+                        name: item.new_name.unwrap_or_else(|| current.name.clone()),
+                        params: item.params.unwrap_or_else(|| current.params.clone()),
+                        kind: item.kind.unwrap_or(current.kind),
+                        access: item.access.unwrap_or(current.access),
+                        body: clean_body,
+                    };
+                    if p_idx != 0 && candidate.access != Access::Local {
+                        return Err(format!(
+                            "{} muss für LibPub oder LibPriv ins erste Problem",
+                            candidate.name
+                        ));
+                    }
+                    check_offline_name_conflict(&doc.problems[p_idx], Some(d_idx), &candidate.name)?;
+                    validate_mcp_routine(&candidate)?;
+                    doc.problems[p_idx].definitions[d_idx].routine = candidate;
+                    modified += 1;
+                    d_idx
+                } else {
+                    let candidate = Routine {
+                        name: item.new_name.unwrap_or(item.name),
+                        params: item.params.unwrap_or_default(),
+                        kind: item.kind.unwrap_or(Kind::Program),
+                        access: item.access.unwrap_or(if p_idx == 0 {
+                            Access::Public
+                        } else {
+                            Access::Local
+                        }),
+                        body: clean_body,
+                    };
+                    if p_idx != 0 && candidate.access != Access::Local {
+                        return Err(format!(
+                            "{} muss für LibPub oder LibPriv ins erste Problem",
+                            candidate.name
+                        ));
+                    }
+                    check_offline_name_conflict(&doc.problems[p_idx], None, &candidate.name)?;
+                    validate_mcp_routine(&candidate)?;
+                    created += 1;
+                    doc.problems[p_idx]
+                        .add_definition(candidate)
+                        .map_err(|e| e.to_string())?
+                };
+                let final_d_idx = if let Some(pos) = item.position {
+                    move_offline_definition(&mut doc.problems[p_idx].definitions, d_idx, pos)
+                } else {
+                    d_idx
+                };
+                let final_name = doc.problems[p_idx].definitions[final_d_idx]
+                    .routine
+                    .name
+                    .clone();
+                touched.retain(|(tp, tn)| !(*tp == p_idx && name_key(tn) == name_key(&final_name)));
+                touched.push((p_idx, final_name));
+            }
+            let stem = doc_stem(&path)?;
+            let bytes = doc.encode(&stem).map_err(|e| e.to_string())?;
+            ti_library::save(&path, &bytes, Expected::Content(base_fp))
+                .map_err(|e| e.to_string())?;
+            let saved = Document::read(bytes).map_err(|e| e.to_string())?;
+            let defs_json: Vec<_> = touched
+                .iter()
+                .filter_map(|(tp, tn)| {
+                    let prob = saved.problems.get(*tp)?;
+                    let td = prob
+                        .definitions
+                        .iter()
+                        .position(|d| name_key(&d.routine.name) == name_key(tn))?;
+                    Some(offline_def_json(*tp + 1, &prob.definitions[td], false))
+                })
+                .collect();
+            Ok(json!({
+                "updated": created + modified,
+                "created": created,
+                "modified": modified,
+                "saved": true,
+                "saved_path": path.display().to_string(),
+                "definitions": defs_json,
+            }))
+        }
+        BridgeRequest::DeleteDefinition {
+            document,
+            problem,
+            name,
+            save: _,
+        } => {
+            let doc_ref = document
+                .as_deref()
+                .ok_or_else(|| "Provide 'document' in offline mode".to_owned())?;
+            let path = resolve_offline_path(library.as_ref(), doc_ref, None)?;
+            let mut doc = open_doc(&path)?;
+            if let Some(reason) = doc.read_only() {
+                return Err(reason.to_owned());
+            }
+            let base_fp = fingerprint(doc.original());
+            let (p_idx, d_idx) = find_def(&doc, problem, &name)?;
+            let removed = doc.problems[p_idx]
+                .remove_definition(d_idx)
+                .map_err(|e| e.to_string())?;
+            let remaining = doc.problems[p_idx].definitions.len();
+            let stem = doc_stem(&path)?;
+            let bytes = doc.encode(&stem).map_err(|e| e.to_string())?;
+            ti_library::save(&path, &bytes, Expected::Content(base_fp))
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "deleted": true,
+                "name": removed.routine.name,
+                "problem": p_idx + 1,
+                "remaining_definitions": remaining,
+                "saved": true,
+                "saved_path": path.display().to_string(),
+            }))
+        }
+        BridgeRequest::ReorderDefinitions {
+            document,
+            problem,
+            order,
+            save: _,
+        } => {
+            let doc_ref = document
+                .as_deref()
+                .ok_or_else(|| "Provide 'document' in offline mode".to_owned())?;
+            let path = resolve_offline_path(library.as_ref(), doc_ref, None)?;
+            let mut doc = open_doc(&path)?;
+            if let Some(reason) = doc.read_only() {
+                return Err(reason.to_owned());
+            }
+            let base_fp = fingerprint(doc.original());
+            let p_idx = problem.unwrap_or(1).saturating_sub(1);
+            let prob = doc
+                .problems
+                .get_mut(p_idx)
+                .ok_or_else(|| format!("Problem {} existiert nicht", p_idx + 1))?;
+            let perm = compute_offline_reorder_permutation(&prob.definitions, &order)?;
+            prob.reorder_definitions(&perm).map_err(|e| e.to_string())?;
+            let new_order: Vec<String> = prob
+                .definitions
+                .iter()
+                .map(|d| d.routine.name.clone())
+                .collect();
+            let stem = doc_stem(&path)?;
+            let bytes = doc.encode(&stem).map_err(|e| e.to_string())?;
+            ti_library::save(&path, &bytes, Expected::Content(base_fp))
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "reordered": true,
+                "problem": p_idx + 1,
+                "order": new_order,
+                "saved": true,
+                "saved_path": path.display().to_string(),
             }))
         }
         BridgeRequest::PatchDefinition {
@@ -726,7 +1030,11 @@ fn execute_offline(
                 "updated": true,
                 "saved": true,
                 "saved_path": path.display().to_string(),
-                "definition": offline_def_json(p_idx + 1, &saved.problems[p_idx].definitions[d_idx]),
+                "definition": offline_def_json(
+                    p_idx + 1,
+                    &saved.problems[p_idx].definitions[d_idx],
+                    true,
+                ),
             }))
         }
         BridgeRequest::CheckSyntax {
@@ -814,7 +1122,7 @@ fn execute_offline(
             let persist = use_session.unwrap_or(false);
             let mut scratch;
             let run_session = if persist {
-                offline_session
+                &mut *offline_session
             } else {
                 scratch = Session::with_settings(offline_session.settings);
                 &mut scratch
@@ -847,16 +1155,26 @@ fn execute_offline(
                     ));
                 }
             };
+            if persist {
+                let _ = data.set_calculator_session(&CalculatorSessionState::from_session(
+                    offline_session,
+                ));
+            }
             Ok(execution_json_with_settings(
                 &expression,
                 exec,
                 Some(effective_settings),
             ))
         }
-        BridgeRequest::ListCallablePrograms => {
+        BridgeRequest::ListCallablePrograms { document } => {
             let mut catalog = LibraryCatalog::new();
             let lib_root = library.as_ref().map(|l| l.root().to_path_buf());
-            let programs = catalog.list_callable(lib_root.as_deref(), None, &[]);
+            let mut programs = catalog.list_callable(lib_root.as_deref(), None, &[]);
+            if let Some(doc_filter) =
+                document.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                programs.retain(|item| item.matches_document(doc_filter));
+            }
             Ok(json!({ "programs": programs }))
         }
         BridgeRequest::ResetCalculator {
@@ -874,6 +1192,9 @@ fn execute_offline(
             if let Some(cf) = complex_format {
                 offline_session.settings.complex_format = cf;
             }
+            let _ = data.set_calculator_session(&CalculatorSessionState::from_session(
+                offline_session,
+            ));
             Ok(json!({ "reset": true, "settings": offline_session.settings }))
         }
         BridgeRequest::SaveDocument {
@@ -1072,9 +1393,9 @@ fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-fn offline_def_json(problem: usize, def: &ti_tns::Definition) -> Value {
+fn offline_def_json(problem: usize, def: &ti_tns::Definition, include_body: bool) -> Value {
     let r = &def.routine;
-    json!({
+    let mut obj = json!({
         "problem": problem,
         "name": r.name,
         "params": r.params,
@@ -1082,11 +1403,14 @@ fn offline_def_json(problem: usize, def: &ti_tns::Definition) -> Value {
         "access": match r.access { Access::Local => "local", Access::Private => "private", Access::Public => "public" },
         "signature": r.signature(),
         "read_only": def.read_only,
-        "body": r.body,
-    })
+    });
+    if include_body && let Some(map) = obj.as_object_mut() {
+        map.insert("body".into(), Value::String(r.body.clone()));
+    }
+    obj
 }
 
-fn offline_doc_json(path: &Path, doc: &Document) -> Value {
+fn offline_doc_json(path: &Path, doc: &Document, include_bodies: bool) -> Value {
     let problems: Vec<_> = doc
         .problems
         .iter()
@@ -1094,7 +1418,7 @@ fn offline_doc_json(path: &Path, doc: &Document) -> Value {
             let defs: Vec<_> = prob
                 .definitions
                 .iter()
-                .map(|def| offline_def_json(prob.number, def))
+                .map(|def| offline_def_json(prob.number, def, include_bodies))
                 .collect();
             let symbols: Vec<_> = prob
                 .symbols
@@ -1104,14 +1428,17 @@ fn offline_doc_json(path: &Path, doc: &Document) -> Value {
                         StoredSymbolKind::Value => ("value", None),
                         StoredSymbolKind::ExpressionFunction(p) => ("expression_function", Some(p)),
                     };
-                    json!({
+                    let mut obj = json!({
                         "name": sym.name,
                         "access": match sym.access { Access::Local => "local", Access::Private => "private", Access::Public => "public" },
                         "kind": kind,
                         "params": params,
                         "read_only": true,
-                        "value": sym.value,
-                    })
+                    });
+                    if include_bodies && let Some(map) = obj.as_object_mut() {
+                        map.insert("value".into(), Value::String(sym.value.clone()));
+                    }
+                    obj
                 })
                 .collect();
             json!({
@@ -1128,6 +1455,73 @@ fn offline_doc_json(path: &Path, doc: &Document) -> Value {
         "read_only": doc.read_only(),
         "problems": problems,
     })
+}
+
+fn check_offline_name_conflict(
+    prob: &ti_tns::Problem,
+    ignore_def_idx: Option<usize>,
+    candidate_name: &str,
+) -> Result<(), String> {
+    let key = name_key(candidate_name);
+    if prob
+        .definitions
+        .iter()
+        .enumerate()
+        .any(|(i, d)| Some(i) != ignore_def_idx && name_key(&d.routine.name) == key)
+        || prob.symbols.iter().any(|s| name_key(&s.name) == key)
+    {
+        return Err(format!("Der Name '{candidate_name}' ist bereits vergeben"));
+    }
+    Ok(())
+}
+
+fn move_offline_definition(
+    defs: &mut Vec<ti_tns::Definition>,
+    from: usize,
+    one_based_pos: usize,
+) -> usize {
+    if defs.is_empty() || from >= defs.len() {
+        return from;
+    }
+    let to = one_based_pos.saturating_sub(1).min(defs.len() - 1);
+    if from == to {
+        return from;
+    }
+    let def = defs.remove(from);
+    defs.insert(to, def);
+    to
+}
+
+fn compute_offline_reorder_permutation(
+    defs: &[ti_tns::Definition],
+    order: &[String],
+) -> Result<Vec<usize>, String> {
+    let mut perm = Vec::with_capacity(order.len());
+    let mut seen = vec![false; defs.len()];
+    for name in order {
+        let key = name_key(name);
+        let Some(pos) = defs.iter().position(|d| name_key(&d.routine.name) == key) else {
+            return Err(format!("Unbekannte Definition '{name}' in 'order'"));
+        };
+        if seen[pos] {
+            return Err(format!("Definition '{name}' kommt mehrfach in 'order' vor"));
+        }
+        seen[pos] = true;
+        perm.push(pos);
+    }
+    let missing: Vec<&str> = defs
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !seen[*i])
+        .map(|(_, d)| d.routine.name.as_str())
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "In 'order' fehlen noch Definitionen: {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(perm)
 }
 
 fn tool_definitions() -> Value {
@@ -1192,11 +1586,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "read_document",
-            "description": "Reads all problems, TI-Basic definitions (functions/programs), and stored .tns symbols (variables/string matrices and one-line expression functions) from an open or specified .tns document.",
+            "description": "Reads all problems, TI-Basic definitions (functions/programs), and stored .tns symbols (variables/string matrices and one-line expression functions) from an open or specified .tns document. Set include_bodies to false for a compact metadata summary without routine bodies or symbol values.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "document": { "type": "string", "description": "Document name or path. In live mode, defaults to the active document." }
+                    "document": { "type": "string", "description": "Document name or path. In live mode, defaults to the active document." },
+                    "include_bodies": { "type": "boolean", "description": "Include routine bodies and stored symbol values. Defaults to true." }
                 }
             }
         },
@@ -1227,9 +1622,74 @@ fn tool_definitions() -> Value {
                     "access": { "type": "string", "enum": ["local", "private", "public"] },
                     "params": { "type": "array", "items": { "type": "string" } },
                     "body": { "type": "string", "description": "Complete TI-Basic body, excluding the Define and Func or Prgm wrapper." },
-                    "save": { "type": "boolean", "description": "Save immediately in live mode. Defaults to false so the user can review edits in the editor." }
+                    "save": { "type": "boolean", "description": "Save immediately in live mode. Defaults to false so the user can review edits in the editor." },
+                    "position": { "type": "integer", "minimum": 1, "description": "Optional one-based position in the problem's definition list." }
                 },
                 "required": ["name", "body"]
+            }
+        },
+        {
+            "name": "batch_upsert_definitions",
+            "description": "Atomically creates or updates multiple TI-Basic definitions in one step and one undo entry. If any item fails validation, no changes are applied. MCP variable names must start with a letter and contain 3 to 16 letters or digits, such as 'rad1', 'rad2', or 'vk1'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "document": { "type": "string", "description": "Document name or path. In live mode, defaults to the active document." },
+                    "problem": { "type": "integer", "minimum": 1, "description": "Default one-based problem number for items that omit 'problem'. Defaults to 1." },
+                    "definitions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Ordered list of definitions to create, rename, reposition, or update.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "problem": { "type": "integer", "minimum": 1 },
+                                "name": { "type": "string" },
+                                "new_name": { "type": "string" },
+                                "kind": { "type": "string", "enum": ["function", "program"] },
+                                "access": { "type": "string", "enum": ["local", "private", "public"] },
+                                "params": { "type": "array", "items": { "type": "string" } },
+                                "body": { "type": "string" },
+                                "position": { "type": "integer", "minimum": 1 }
+                            },
+                            "required": ["name", "body"]
+                        }
+                    },
+                    "save": { "type": "boolean", "description": "Compile touched routines and save immediately in live mode. Defaults to false." }
+                },
+                "required": ["definitions"]
+            }
+        },
+        {
+            "name": "delete_definition",
+            "description": "Deletes a TI-Basic function or program from a document. Edits in the running editor can be undone.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "document": { "type": "string", "description": "Document name or path. In live mode, defaults to the active document." },
+                    "problem": { "type": "integer", "minimum": 1, "description": "One-based problem number. Defaults to searching all problems." },
+                    "name": { "type": "string", "description": "Name of the definition to delete." },
+                    "save": { "type": "boolean", "description": "Save immediately in live mode. Defaults to false." }
+                },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "reorder_definitions",
+            "description": "Reorders all TI-Basic definitions in a problem according to the given list of names. Edits in the running editor can be undone.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "document": { "type": "string", "description": "Document name or path. In live mode, defaults to the active document." },
+                    "problem": { "type": "integer", "minimum": 1, "description": "One-based problem number. Defaults to 1." },
+                    "order": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Complete list of all definition names in the problem in the desired order."
+                    },
+                    "save": { "type": "boolean", "description": "Save immediately in live mode. Defaults to false." }
+                },
+                "required": ["order"]
             }
         },
         {
@@ -1289,7 +1749,9 @@ fn tool_definitions() -> Value {
             "description": "Lists all callable TI-Basic functions, programs, and stored one-line expression functions across open temporary drafts and saved library .tns documents, including their access level (public/private/local) and exact qualified call syntax (e.g. 'lib\\func(a, b)').",
             "inputSchema": {
                 "type": "object",
-                "properties": {}
+                "properties": {
+                    "document": { "type": "string", "description": "Optional document name or path filter (e.g. 'raumfahrt_v2' or 'raumfahrt_v2.tns')." }
+                }
             }
         },
         {
@@ -1356,7 +1818,12 @@ mod tests {
         );
         assert!(init["result"]["capabilities"]["resources"].is_object());
         let instr = init["result"]["instructions"].as_str().unwrap();
-        assert!(instr.contains("solve") && instr.contains("ti-respire://docs/cas-reference"));
+        assert!(
+            instr.contains("solve")
+                && instr.contains("ti-respire://docs/cas-reference")
+                && instr.contains("batch_upsert_definitions")
+                && instr.contains("LibPub")
+        );
 
         // Notifications without id must not emit a response.
         assert!(
@@ -1374,7 +1841,7 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
         )
         .unwrap();
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 16);
 
         let created = call_tool(
             &data,
@@ -1784,5 +2251,150 @@ mod tests {
         assert_eq!(st_after["calculator"]["settings"]["calc_mode"], "exact");
         assert!(st_after["calculator"]["variables"].as_array().unwrap().is_empty());
         assert!(st_after["calculator"]["user_routines"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mcp_offline_batch_delete_reorder_position_compact_read_and_filter() {
+        let home = tempfile::tempdir().unwrap();
+        let lib = tempfile::tempdir().unwrap();
+        let data = AppData::open(home.path().to_path_buf()).unwrap();
+        data.set_library(lib.path()).unwrap();
+        let mut session = Session::new();
+
+        // Two library docs for list_callable_programs filtering
+        assert_eq!(
+            call_tool(
+                &data,
+                &mut session,
+                "create_document",
+                json!({
+                    "name": "otherlib",
+                    "save": true,
+                    "definitions": [{
+                        "name": "otherfn",
+                        "kind": "function",
+                        "access": "public",
+                        "body": "Return 1"
+                    }]
+                })
+            )["isError"],
+            false
+        );
+        assert_eq!(
+            call_tool(
+                &data,
+                &mut session,
+                "create_document",
+                json!({
+                    "name": "rakete",
+                    "save": true,
+                    "definitions": [
+                        {
+                            "name": "hilf1",
+                            "kind": "program",
+                            "access": "private",
+                            "body": "Disp \"h\""
+                        },
+                        {
+                            "name": "rak_schub",
+                            "kind": "program",
+                            "access": "public",
+                            "body": "Disp \"s\""
+                        }
+                    ]
+                })
+            )["isError"],
+            false
+        );
+
+        let filtered = call_tool(
+            &data,
+            &mut session,
+            "list_callable_programs",
+            json!({ "document": "rakete.tns" }),
+        );
+        assert_eq!(filtered["isError"], false);
+        let f_json: Value =
+            serde_json::from_str(filtered["content"][0]["text"].as_str().unwrap()).unwrap();
+        let f_progs = f_json["programs"].as_array().unwrap();
+        assert_eq!(f_progs.len(), 1);
+        assert_eq!(f_progs[0]["name"], "rak_schub");
+
+        // Compact read_document
+        let compact = call_tool(
+            &data,
+            &mut session,
+            "read_document",
+            json!({ "document": "rakete", "include_bodies": false }),
+        );
+        assert_eq!(compact["isError"], false);
+        let c_json: Value =
+            serde_json::from_str(compact["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(c_json["problems"][0]["definitions"][0].get("body").is_none());
+
+        // Atomic batch failure leaves disk unchanged
+        let before_bytes = std::fs::read(lib.path().join("rakete.tns")).unwrap();
+        let bad_batch = call_tool(
+            &data,
+            &mut session,
+            "batch_upsert_definitions",
+            json!({
+                "document": "rakete",
+                "definitions": [
+                    { "name": "rak_schub", "body": "Disp \"new\"" },
+                    { "name": "bad1", "body": "Local x\nDisp x" }
+                ]
+            }),
+        );
+        assert_eq!(bad_batch["isError"], true);
+        assert_eq!(std::fs::read(lib.path().join("rakete.tns")).unwrap(), before_bytes);
+
+        // Successful batch + position
+        let ok_batch = call_tool(
+            &data,
+            &mut session,
+            "batch_upsert_definitions",
+            json!({
+                "document": "rakete",
+                "definitions": [
+                    { "name": "rak_schub", "body": "Disp \"Schub\"" },
+                    { "name": "rak_isp", "kind": "program", "access": "public", "body": "Disp \"Isp\"", "position": 1 }
+                ]
+            }),
+        );
+        assert_eq!(ok_batch["isError"], false, "{ok_batch:?}");
+        let b_json: Value =
+            serde_json::from_str(ok_batch["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(b_json["updated"], 2);
+        assert_eq!(b_json["created"], 1);
+        assert_eq!(b_json["modified"], 1);
+
+        // Reorder and delete
+        let reordered = call_tool(
+            &data,
+            &mut session,
+            "reorder_definitions",
+            json!({
+                "document": "rakete",
+                "order": ["rak_schub", "rak_isp", "hilf1"]
+            }),
+        );
+        assert_eq!(reordered["isError"], false, "{reordered:?}");
+
+        let deleted = call_tool(
+            &data,
+            &mut session,
+            "delete_definition",
+            json!({ "document": "rakete", "name": "hilf1" }),
+        );
+        assert_eq!(deleted["isError"], false, "{deleted:?}");
+
+        let doc_after = open_doc(&lib.path().join("rakete.tns")).unwrap();
+        let names: Vec<_> = doc_after.problems[0]
+            .definitions
+            .iter()
+            .map(|d| d.routine.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["rak_schub", "rak_isp"]);
     }
 }

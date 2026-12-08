@@ -50,6 +50,16 @@ pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
     } else {
         "Kompilieren & Speichern"
     };
+    let save_all_label = if is_device {
+        "Alles kompilieren & hochladen"
+    } else {
+        "Alles kompilieren & speichern"
+    };
+    let has_definitions = editor
+        .document
+        .problems
+        .iter()
+        .any(|prob| !prob.definitions.is_empty());
     let can_save = !app.file_busy
         && editor.document.read_only().is_none()
         && (!is_device || !app.usb_busy);
@@ -70,14 +80,16 @@ pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
                     ),
                     action_if(
                         "Rückgängig",
-                        (activity.can_undo && editor.writable() && !app.file_busy)
+                        (activity.can_undo
+                            && editor.document.read_only().is_none()
+                            && !app.file_busy)
                             .then_some(Message::UndoAiActivity),
                         false,
                         p,
                     ),
                     action_if(
                         "Speichern",
-                        (editor.dirty && can_save).then_some(Message::Files(File::Save(false))),
+                        (editor.dirty && can_save).then_some(Message::Files(File::SaveAll)),
                         true,
                         p,
                     ),
@@ -97,16 +109,7 @@ pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
                 ..Default::default()
             })
         });
-    let tools = row![
-        toolbar_action_if(
-            "Syntax prüfen",
-            editor
-                .routine()
-                .is_some()
-                .then_some(Message::Editor(Edit::Check)),
-            false,
-            p,
-        ),
+    let file_tools = row![
         toolbar_action_if(
             "Kopie speichern",
             (!app.file_busy).then_some(Message::Files(File::Save(true))),
@@ -126,6 +129,32 @@ pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
         toolbar_action_if(
             save_label,
             can_save.then_some(Message::Files(File::Save(false))),
+            false,
+            p,
+        ),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    let compile_tools = row![
+        toolbar_action_if(
+            "Syntax prüfen",
+            editor
+                .routine()
+                .is_some()
+                .then_some(Message::Editor(Edit::Check)),
+            false,
+            p,
+        ),
+        toolbar_action_if(
+            "Alles kompilieren",
+            has_definitions.then_some(Message::Editor(Edit::CompileAll)),
+            false,
+            p,
+        ),
+        toolbar_action_if(
+            save_all_label,
+            (can_save && has_definitions).then_some(Message::Files(File::SaveAll)),
             true,
             p,
         ),
@@ -149,13 +178,18 @@ pub fn document(app: &App, p: Palette) -> Element<'_, Message> {
     let header = column![
         row![
             clipped_text(title, SEMIBOLD, 28.0, Some(p.text), p),
-            tools,
+            file_tools,
         ]
         .spacing(12)
         .align_y(Alignment::Center),
-        clipped_text(editor.origin_label(), SANS, 13.0, Some(p.muted), p),
+        row![
+            clipped_text(editor.origin_label(), SANS, 13.0, Some(p.muted), p),
+            compile_tools,
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
     ]
-    .spacing(4);
+    .spacing(6);
     content(
         column![header]
             .extend(ai_banner.map(Element::from))

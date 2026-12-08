@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
-use ti_basic::Routine;
+use ti_basic::{CalcMode, CasSettings, ComplexFormat, LibrarySet, Limits, Routine, RunOutcome};
 
 use crate::{Error, Expected, Result, atomic_write, component, fingerprint, read, save};
 
@@ -43,6 +43,90 @@ pub struct CalculatorHistoryEntry {
     pub input: String,
     #[serde(default)]
     pub rows: Vec<CalculatorHistoryRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalculatorVariable {
+    pub name: String,
+    pub expression: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalculatorSessionState {
+    #[serde(default)]
+    pub settings: CasSettings,
+    #[serde(default)]
+    pub variables: Vec<CalculatorVariable>,
+    #[serde(default)]
+    pub routines: Vec<Routine>,
+    #[serde(default)]
+    pub ans: Option<String>,
+}
+
+impl CalculatorSessionState {
+    pub fn from_session(session: &ti_basic::Session) -> Self {
+        let variables = session
+            .variable_storage_entries()
+            .into_iter()
+            .map(|(name, expression)| CalculatorVariable { name, expression })
+            .collect();
+        let routines = session.routines().into_iter().cloned().collect();
+        Self {
+            settings: session.settings,
+            variables,
+            routines,
+            ans: session.ans_storage(),
+        }
+    }
+
+    pub fn to_session(&self) -> ti_basic::Session {
+        let mut session = ti_basic::Session::with_settings(self.settings);
+        let eval_settings = CasSettings {
+            angle_mode: self.settings.angle_mode,
+            calc_mode: CalcMode::Auto,
+            complex_format: ComplexFormat::Rectangular,
+        };
+        let libs = LibrarySet::empty();
+        let cancel = AtomicBool::new(false);
+        for var in &self.variables {
+            let mut scratch = ti_basic::Session::with_settings(eval_settings);
+            if let Ok(RunOutcome::Completed(exec)) = ti_basic::run_in_session(
+                &var.expression,
+                &libs,
+                &mut scratch,
+                &[],
+                &cancel,
+                Limits::default(),
+            ) && let Some(val) = exec.result
+                && val != ti_basic::Value::Empty
+            {
+                session.globals.insert(ti_basic::name_key(&var.name), val);
+            }
+        }
+        for routine in &self.routines {
+            if let Ok(compiled) = ti_basic::compile(routine) {
+                session
+                    .user_routines
+                    .insert(ti_basic::name_key(&routine.name), compiled);
+            }
+        }
+        if let Some(ans_expr) = &self.ans {
+            let mut scratch = ti_basic::Session::with_settings(eval_settings);
+            if let Ok(RunOutcome::Completed(exec)) = ti_basic::run_in_session(
+                ans_expr,
+                &libs,
+                &mut scratch,
+                &[],
+                &cancel,
+                Limits::default(),
+            ) && let Some(val) = exec.result
+                && val != ti_basic::Value::Empty
+            {
+                session.ans = Some(val);
+            }
+        }
+        session
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +318,20 @@ impl AppData {
         let capped = &entries[..entries.len().min(MAX_CALCULATOR_HISTORY)];
         let bytes = serde_json::to_vec(capped)?;
         atomic_write(&self.path.join("calculator-history.json"), &bytes, None)
+    }
+
+    pub fn calculator_session(&self) -> Result<CalculatorSessionState> {
+        let path = self.path.join("calculator-session.json");
+        match read(&path) {
+            Ok(bytes) => Ok(serde_json::from_slice::<CalculatorSessionState>(&bytes)?),
+            Err(error) if error.is_missing() => Ok(CalculatorSessionState::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn set_calculator_session(&self, state: &CalculatorSessionState) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(state)?;
+        atomic_write(&self.path.join("calculator-session.json"), &bytes, None)
     }
 
     pub fn device_copy_path(&self, id: &str, file_name: &str) -> Result<PathBuf> {
@@ -592,5 +690,50 @@ mod tests {
         data.set_library(&other).unwrap();
         assert!(data.dark_mode().unwrap());
         assert_eq!(data.library().unwrap(), Some(other));
+    }
+
+    #[test]
+    fn calculator_session_roundtrips_variables_routines_and_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let data = AppData::open(root.path().to_path_buf()).unwrap();
+        assert_eq!(data.calculator_session().unwrap(), CalculatorSessionState::default());
+
+        let mut session = ti_basic::Session::new();
+        session.settings.angle_mode = ti_basic::AngleMode::Degree;
+        session.settings.calc_mode = ti_basic::CalcMode::Exact;
+        let libs = LibrarySet::empty();
+        let cancel = AtomicBool::new(false);
+        let _ = ti_basic::run_in_session(
+            "a := 5 : g0 := 9.80665 : txt := \"ok\" : lst := {1, 2/3} : f(x) := x^2 + 1 : 42",
+            &libs,
+            &mut session,
+            &[],
+            &cancel,
+            Limits::default(),
+        )
+        .unwrap();
+        if let Ok(RunOutcome::Completed(exec)) = ti_basic::run_in_session(
+            "42",
+            &libs,
+            &mut session,
+            &[],
+            &cancel,
+            Limits::default(),
+        ) {
+            session.ans = exec.result;
+        }
+
+        let state = CalculatorSessionState::from_session(&session);
+        data.set_calculator_session(&state).unwrap();
+        let loaded = data.calculator_session().unwrap();
+        let restored = loaded.to_session();
+
+        assert_eq!(restored.settings, session.settings);
+        assert_eq!(restored.variables(), session.variables());
+        assert_eq!(restored.routine_signatures(), session.routine_signatures());
+        assert_eq!(
+            restored.ans.as_ref().map(ToString::to_string),
+            Some("42".to_owned())
+        );
     }
 }

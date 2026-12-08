@@ -218,7 +218,21 @@ fn solve_single_eq(
     }
 
     let (num, den) = to_fraction(diff.clone(), settings)?;
-    let candidates = solve_zero_expr(&num, var, complex, settings, 0)?;
+    let candidates = match solve_zero_expr(&num, var, complex, settings, 0) {
+        Ok(roots) => roots,
+        Err(sym_err) => {
+            if let Ok(Some(roots)) = try_solve_isolated(&diff, var, complex, settings, 0) {
+                roots
+            } else if settings.calc_mode == CalcMode::Approx
+                && !complex
+                && let Some(roots) = numeric_solve_fallback(eq, &diff, var, settings)
+            {
+                roots
+            } else {
+                return Err(sym_err);
+            }
+        }
+    };
 
     // Reject extraneous solutions that make denominator 0
     let mut valid = Vec::new();
@@ -331,6 +345,11 @@ fn solve_zero_expr(
 
     // 5. Try isolating radical / elementary function: A*term + B = 0
     if let Some(roots) = try_solve_isolated(&expanded, var, complex, settings, depth)? {
+        return Ok(roots);
+    }
+    if expanded != expr
+        && let Some(roots) = try_solve_isolated(&expr, var, complex, settings, depth)?
+    {
         return Ok(roots);
     }
 
@@ -1326,6 +1345,123 @@ pub fn n_solve(
     }
 
     Err("nSolve hat keine Lösung gefunden".into())
+}
+
+fn numeric_solve_fallback(
+    eq: &SymExpr,
+    diff: &SymExpr,
+    var: &str,
+    settings: CasSettings,
+) -> Option<Vec<SymExpr>> {
+    let var_lower = var.to_lowercase();
+    if diff.free_vars().into_iter().any(|v| v.to_lowercase() != var_lower) {
+        return None;
+    }
+
+    let eval_f = |x: f64| -> Option<f64> {
+        diff.substitute(var, &SymExpr::Float(x))
+            .eval_real(settings)
+            .filter(|v| v.is_finite())
+    };
+    let residual_ok = |x: f64| -> bool {
+        match eq {
+            SymExpr::Rel(RelOp::Eq, l, r) => {
+                let Some(lv) = l
+                    .substitute(var, &SymExpr::Float(x))
+                    .eval_real(settings)
+                    .filter(|v| v.is_finite())
+                else {
+                    return false;
+                };
+                let Some(rv) = r
+                    .substitute(var, &SymExpr::Float(x))
+                    .eval_real(settings)
+                    .filter(|v| v.is_finite())
+                else {
+                    return false;
+                };
+                let scale = lv.abs().max(rv.abs()).max(1.0);
+                (lv - rv).abs() <= 1e-7 * scale
+            }
+            _ => eval_f(x).is_some_and(|v| v.abs() <= 1e-7),
+        }
+    };
+
+    let mut xs = Vec::with_capacity(500);
+    for i in 0..=100 {
+        xs.push(-10.0 + (i as f64) * 0.2);
+    }
+    let steps_per_decade = 12;
+    for exp_step in (-6 * steps_per_decade)..=(9 * steps_per_decade) {
+        let val = 10.0_f64.powf(exp_step as f64 / steps_per_decade as f64);
+        if val.is_finite() {
+            xs.push(val);
+            xs.push(-val);
+        }
+    }
+    xs.sort_by(f64::total_cmp);
+    xs.dedup_by(|a, b| (*a - *b).abs() <= 1e-12 * (1.0 + a.abs()));
+
+    let vals: Vec<Option<f64>> = xs.iter().map(|&x| eval_f(x)).collect();
+    if vals.iter().all(Option::is_none) {
+        return None;
+    }
+
+    const MAX_ROOTS: usize = 16;
+    let mut roots: Vec<f64> = Vec::new();
+    let push_root = |roots: &mut Vec<f64>, cand: f64| {
+        if roots.len() >= MAX_ROOTS || !cand.is_finite() {
+            return;
+        }
+        let snapped = if cand.abs() < 1e-12 && residual_ok(0.0) {
+            0.0
+        } else {
+            cand
+        };
+        if !residual_ok(snapped) {
+            return;
+        }
+        if !roots
+            .iter()
+            .any(|&r| (r - snapped).abs() <= 1e-6 * (1.0 + r.abs().max(snapped.abs())))
+        {
+            roots.push(snapped);
+        }
+    };
+
+    for i in 0..xs.len() {
+        if roots.len() >= MAX_ROOTS {
+            break;
+        }
+        if let Some(fi) = vals[i] {
+            if fi.abs() <= 1e-11 {
+                let polished = newton_solve(&eval_f, xs[i]).unwrap_or(xs[i]);
+                push_root(&mut roots, polished);
+            }
+            if i + 1 < xs.len()
+                && let Some(fnxt) = vals[i + 1]
+                && ((fi < 0.0 && fnxt > 0.0) || (fi > 0.0 && fnxt < 0.0))
+                && let Some(root) = bisection_secant(&eval_f, xs[i], xs[i + 1])
+            {
+                push_root(&mut roots, root);
+            }
+            if i > 0
+                && i + 1 < xs.len()
+                && let (Some(fprev), Some(fnxt)) = (vals[i - 1], vals[i + 1])
+                && fi.abs() <= fprev.abs()
+                && fi.abs() <= fnxt.abs()
+                && fi.abs() < 1.0
+                && let Some(root) = newton_solve(&eval_f, xs[i])
+            {
+                push_root(&mut roots, root);
+            }
+        }
+    }
+
+    roots.sort_by(f64::total_cmp);
+    roots.dedup_by(|a, b| (*a - *b).abs() <= 1e-6 * (1.0 + a.abs().max(b.abs())));
+    roots.truncate(MAX_ROOTS);
+    Some(roots.into_iter().map(SymExpr::Float).collect())
 }
 
 fn newton_solve(f: &dyn Fn(f64) -> Option<f64>, mut x: f64) -> Option<f64> {

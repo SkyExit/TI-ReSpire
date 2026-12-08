@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use iced::Task;
 use iced::widget::text_editor::{self, Edit, Motion};
 use ti_basic::{CalcMode, Diagnostic, Limits, OutputEvent, RunOutcome, Session, Value, run_in_session};
-use ti_library::{CalculatorHistoryEntry, CalculatorHistoryRow, MAX_CALCULATOR_HISTORY};
+use ti_library::{
+    CalculatorHistoryEntry, CalculatorHistoryRow, CalculatorSessionState, MAX_CALCULATOR_HISTORY,
+};
 
 use crate::app::{App, Message};
 use crate::files::FileAction;
@@ -37,7 +39,19 @@ pub enum CalcRow {
 #[derive(Debug, Clone)]
 pub struct CalcEntry {
     pub input: String,
+    pub input_parts: Vec<math::Part>,
     pub rows: Vec<CalcRow>,
+}
+
+impl CalcEntry {
+    pub fn new(input: String, rows: Vec<CalcRow>) -> Self {
+        let input_parts = math::layout(&input);
+        Self {
+            input,
+            input_parts,
+            rows,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +159,10 @@ pub enum Action {
     CycleCalcMode,
     CycleComplexFormat,
     ResetSession,
+    DeleteVariable(String),
+    DeleteRoutine(String),
+    DeleteSingleLetterVars,
+    ClearRegister,
     ClearHistory,
     PromptChanged(String),
     PromptSubmit,
@@ -164,6 +182,7 @@ pub struct Calculator {
     pub palette: Option<Palette>,
     pub session: Session,
     pub pending_request: Option<PendingRequest>,
+    pub edited_since_run: bool,
     preview_source: String,
     preview_parts: Vec<math::Part>,
     history: Option<(usize, String)>,
@@ -210,18 +229,26 @@ impl Calculator {
             self.answer = Some(answer);
         }
         if !rows.is_empty() {
-            self.results.insert(0, CalcEntry { input, rows });
+            self.results.insert(0, CalcEntry::new(input, rows));
             self.results.truncate(MAX_CALCULATOR_HISTORY);
         }
+    }
+
+    pub fn load_session(&mut self, state: &CalculatorSessionState) {
+        self.session = state.to_session();
+        self.answer = self.session.ans.as_ref().map(ToString::to_string);
+    }
+
+    pub fn to_session_state(&self) -> CalculatorSessionState {
+        CalculatorSessionState::from_session(&self.session)
     }
 
     pub fn load_history(&mut self, entries: Vec<CalculatorHistoryEntry>) {
         self.results = entries
             .into_iter()
             .take(MAX_CALCULATOR_HISTORY)
-            .map(|entry| CalcEntry {
-                input: entry.input,
-                rows: entry
+            .map(|entry| {
+                let rows = entry
                     .rows
                     .into_iter()
                     .map(|row| match row {
@@ -231,7 +258,8 @@ impl Calculator {
                         CalculatorHistoryRow::Text { text } => CalcRow::Text(text),
                         CalculatorHistoryRow::Math { text } => CalcRow::Math(CalcValue::new(text)),
                     })
-                    .collect(),
+                    .collect();
+                CalcEntry::new(entry.input, rows)
             })
             .collect();
     }
@@ -264,6 +292,7 @@ impl Calculator {
         self.input = text_editor::Content::with_text(value);
         self.input.perform(text_editor::Action::Move(Motion::End));
         self.error = None;
+        self.edited_since_run = true;
         self.refresh_preview();
     }
 
@@ -272,6 +301,7 @@ impl Calculator {
         if is_edit {
             self.error = None;
             self.history = None;
+            self.edited_since_run = true;
             self.ctrl = false;
             self.shift = false;
             if let text_editor::Action::Edit(Edit::Backspace | Edit::Delete) = action
@@ -421,7 +451,25 @@ impl Calculator {
         }
     }
 
+    fn command_history_indices(&self) -> Vec<usize> {
+        let mut indices = Vec::new();
+        let mut last_cmd: Option<&str> = None;
+        for (idx, entry) in self.results.iter().enumerate() {
+            let cmd = entry.input.trim();
+            if cmd.is_empty() || last_cmd == Some(cmd) {
+                continue;
+            }
+            last_cmd = Some(cmd);
+            indices.push(idx);
+        }
+        indices
+    }
+
     fn browse_history(&mut self, older: bool) {
+        let cmds = self.command_history_indices();
+        if cmds.is_empty() {
+            return;
+        }
         let next = match (&self.history, older) {
             (None, false) => return,
             (Some((index, _)), true) => index.saturating_add(1),
@@ -434,7 +482,9 @@ impl Calculator {
                 return;
             }
         };
-        if let Some(entry) = self.results.get(next) {
+        if let Some(&result_idx) = cmds.get(next)
+            && let Some(entry) = self.results.get(result_idx)
+        {
             let source = entry.input.clone();
             let draft = self
                 .history
@@ -558,14 +608,17 @@ impl App {
             }
             Action::CycleAngleMode => {
                 calc.session.settings.angle_mode = calc.session.settings.angle_mode.cycle();
+                self.save_calculator_session();
                 return Task::none();
             }
             Action::CycleCalcMode => {
                 calc.session.settings.calc_mode = calc.session.settings.calc_mode.cycle();
+                self.save_calculator_session();
                 return Task::none();
             }
             Action::CycleComplexFormat => {
                 calc.session.settings.complex_format = calc.session.settings.complex_format.cycle();
+                self.save_calculator_session();
                 return Task::none();
             }
             Action::ResetSession => {
@@ -573,6 +626,28 @@ impl App {
                 calc.answer = None;
                 calc.error = None;
                 calc.pending_request = None;
+                self.save_calculator_session();
+                return Task::none();
+            }
+            Action::DeleteVariable(name) => {
+                calc.session.delete_variable(&name);
+                self.save_calculator_session();
+                return Task::none();
+            }
+            Action::DeleteRoutine(name) => {
+                calc.session.delete_routine(&name);
+                self.save_calculator_session();
+                return Task::none();
+            }
+            Action::DeleteSingleLetterVars => {
+                calc.session.delete_single_letter_variables();
+                self.save_calculator_session();
+                return Task::none();
+            }
+            Action::ClearRegister => {
+                calc.session.clear_register();
+                calc.answer = None;
+                self.save_calculator_session();
                 return Task::none();
             }
             Action::ClearHistory => {
@@ -605,11 +680,17 @@ impl App {
             Action::Run => {
                 let approx = calc.ctrl;
                 let input = calc.expression();
-                return self.run_calculator_with(input, approx, Vec::new());
+                return Task::batch([
+                    self.run_calculator_with(input, approx, Vec::new()),
+                    iced::widget::operation::focus(INPUT_ID),
+                ]);
             }
             Action::RunApprox => {
                 let input = calc.expression();
-                return self.run_calculator_with(input, true, Vec::new());
+                return Task::batch([
+                    self.run_calculator_with(input, true, Vec::new()),
+                    iced::widget::operation::focus(INPUT_ID),
+                ]);
             }
         }
         iced::widget::operation::focus(INPUT_ID)
@@ -632,9 +713,13 @@ impl App {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let calc = &mut self.calculator;
+        if collected_inputs.is_empty() {
+            calc.replace("");
+        }
         calc.cancel = Some(Arc::clone(&cancel));
         calc.generation += 1;
         calc.error = None;
+        calc.edited_since_run = false;
         calc.pending_request = None;
         calc.history = None;
         calc.ctrl = false;
@@ -827,5 +912,88 @@ mod tests {
         assert_eq!(restored.results.len(), MAX_CALCULATOR_HISTORY);
         assert_eq!(restored.results[0].input, "f(54)");
         assert_eq!(restored.results[0].rows.len(), 3);
+    }
+
+    #[test]
+    fn submit_clears_input_and_history_browses_only_commands() {
+        let lib = tempfile::tempdir().unwrap();
+        let mut app = App::test_app(lib.path());
+
+        app.calculator.replace("1 + 2");
+        let _ = app.calculate(Action::Run);
+        assert_eq!(app.calculator.expression(), "");
+        assert!(!app.calculator.edited_since_run);
+
+        app.calculator.cancel = None;
+        app.calculator.push_entry(
+            "1 + 2".into(),
+            vec![CalcRow::Math(CalcValue::new("3".into()))],
+            Some("3".into()),
+        );
+        app.calculator.push_entry(
+            "idr_schub()".into(),
+            vec![
+                CalcRow::Request {
+                    prompt: "Druck [bar]".into(),
+                    answer: "70".into(),
+                },
+                CalcRow::Request {
+                    prompt: "Massenstrom [kg/s]".into(),
+                    answer: "x".into(),
+                },
+                CalcRow::Math(CalcValue::new("x=123".into())),
+            ],
+            None,
+        );
+        app.calculator.push_entry(
+            "idr_schub()".into(),
+            vec![CalcRow::Math(CalcValue::new("x=123".into()))],
+            None,
+        );
+
+        app.calculator.replace("draft");
+        app.calculator.browse_history(true);
+        assert_eq!(app.calculator.expression(), "idr_schub()");
+        app.calculator.browse_history(true);
+        // Consecutive duplicate skipped; never returns Request answers ("70" / "x")
+        assert_eq!(app.calculator.expression(), "1 + 2");
+        app.calculator.browse_history(false);
+        assert_eq!(app.calculator.expression(), "idr_schub()");
+        app.calculator.browse_history(false);
+        assert_eq!(app.calculator.expression(), "draft");
+    }
+
+    #[test]
+    fn register_delete_actions_preserve_history() {
+        let lib = tempfile::tempdir().unwrap();
+        let mut app = App::test_app(lib.path());
+        app.calculator.push_entry(
+            "x := 5".into(),
+            vec![CalcRow::Math(CalcValue::new("5".into()))],
+            Some("5".into()),
+        );
+        let cancel = AtomicBool::new(false);
+        let _ = run_in_session(
+            "x := 5 : g0 := 9.81 : f(t) := 2*t",
+            &ti_basic::LibrarySet::empty(),
+            &mut app.calculator.session,
+            &[],
+            &cancel,
+            Limits::default(),
+        )
+        .unwrap();
+
+        let _ = app.calculate(Action::DeleteSingleLetterVars);
+        assert!(!app.calculator.session.has_single_letter_variables());
+        assert_eq!(app.calculator.session.variables().len(), 1);
+        assert_eq!(app.calculator.results.len(), 1);
+
+        let _ = app.calculate(Action::DeleteRoutine("f".into()));
+        assert!(app.calculator.session.routines().is_empty());
+
+        let _ = app.calculate(Action::ClearRegister);
+        assert!(app.calculator.session.variables().is_empty());
+        assert!(app.calculator.answer.is_none());
+        assert_eq!(app.calculator.results.len(), 1);
     }
 }

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::cas::CasSettings;
-use crate::{Access, CompiledRoutine, Execution, Value, name_key};
+use crate::{Access, CompiledRoutine, Execution, Kind, Routine, Value, name_key};
 
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -65,6 +65,94 @@ impl Session {
         items.sort_by_key(|a| a.0.to_lowercase());
         items
     }
+
+    /// Returns deterministically sorted inline-defined routines.
+    pub fn routines(&self) -> Vec<&Routine> {
+        let mut items: Vec<&Routine> = self.user_routines.values().map(|r| &r.routine).collect();
+        items.sort_by_key(|r| r.name.to_lowercase());
+        items
+    }
+
+    pub fn delete_variable(&mut self, name: &str) -> bool {
+        self.globals.remove(&name_key(name)).is_some()
+    }
+
+    pub fn delete_routine(&mut self, name: &str) -> bool {
+        self.user_routines.remove(&name_key(name)).is_some()
+    }
+
+    pub fn delete_single_letter_variables(&mut self) -> usize {
+        let keys: Vec<String> = self
+            .globals
+            .keys()
+            .filter(|k| k.len() == 1 && k.as_bytes()[0].is_ascii_lowercase())
+            .cloned()
+            .collect();
+        let count = keys.len();
+        for key in keys {
+            self.globals.remove(&key);
+        }
+        count
+    }
+
+    pub fn has_single_letter_variables(&self) -> bool {
+        self.globals.iter().any(|(k, v)| {
+            *v != Value::Empty && k.len() == 1 && k.as_bytes()[0].is_ascii_lowercase()
+        })
+    }
+
+    pub fn clear_register(&mut self) {
+        self.reset();
+    }
+
+    /// Formats session variables for lossless persistence.
+    pub fn variable_storage_entries(&self) -> Vec<(String, String)> {
+        let mut items: Vec<(String, String)> = self
+            .globals
+            .iter()
+            .filter(|(_, v)| **v != Value::Empty)
+            .map(|(k, v)| (k.clone(), format_storage_value(v)))
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        items
+    }
+
+    pub fn ans_storage(&self) -> Option<String> {
+        self.ans
+            .as_ref()
+            .filter(|v| **v != Value::Empty)
+            .map(format_storage_value)
+    }
+}
+
+fn format_storage_value(value: &Value) -> String {
+    match value {
+        Value::Float(f) if f.is_finite() => {
+            let mut s = f.to_string();
+            if !s.contains(['.', 'e', 'E']) {
+                s.push_str(".0");
+            }
+            s
+        }
+        other => other.to_string(),
+    }
+}
+
+pub fn format_routine_preview(routine: &Routine) -> String {
+    let trimmed = routine.body.trim();
+    if routine.kind == Kind::Function
+        && !trimmed.contains('\n')
+        && let Some(expr) = trimmed
+            .strip_prefix("Return ")
+            .or_else(|| trimmed.strip_prefix("return "))
+    {
+        return format!("{} := {}", routine.signature(), expr.trim());
+    }
+    let kind_label = match routine.kind {
+        Kind::Function => "Func",
+        Kind::Program => "Prgm",
+    };
+    format!("{} := {kind_label} …", routine.signature())
 }
 
 #[derive(Debug, Clone)]

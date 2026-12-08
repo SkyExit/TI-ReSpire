@@ -513,3 +513,64 @@ fn cas_solves_scaled_radical_equations_with_symbolic_constants() {
     let expected = 9.80665 / (std::f64::consts::PI * std::f64::consts::PI);
     assert!((pend_val - expected).abs() < 1e-8, "got {pend}");
 }
+
+#[test]
+fn cas_approx_solve_handles_nested_and_transcendental_equations() {
+    // Symbolic nested unexpanded equation (works in AUTO and APPROX)
+    let sym_nested = evaluate("solve(1/(1+c*ln(x))^2 = r, x)").unwrap().to_string();
+    assert!(sym_nested.contains("x="), "got {sym_nested}");
+
+    let nested = evaluate("approx(solve(1/(1+0.5*ln(x))^2 = 0.25, x))")
+        .unwrap()
+        .to_string();
+    assert!(nested.contains("x="), "got {nested}");
+    let e2 = std::f64::consts::E.powi(2);
+    let em6 = std::f64::consts::E.powi(-6);
+    let vals: Vec<f64> = nested
+        .split(" or ")
+        .map(|part| part.trim().strip_prefix("x=").unwrap().parse::<f64>().unwrap())
+        .collect();
+    assert!(vals.iter().any(|v| (v - em6).abs() < 1e-6), "got {nested}");
+    assert!(vals.iter().any(|v| (v - e2).abs() < 1e-4), "got {nested}");
+
+    // Transcendental equation sin(x)/x = 0.5 -> x ≈ ±1.89549426703
+    let sinc = evaluate("approx(solve(sin(x)/x = 0.5, x))")
+        .unwrap()
+        .to_string();
+    let sinc_vals: Vec<f64> = sinc
+        .split(" or ")
+        .map(|part| part.trim().strip_prefix("x=").unwrap().parse::<f64>().unwrap())
+        .collect();
+    assert_eq!(sinc_vals.len(), 2, "got {sinc}");
+    assert!((sinc_vals[0] + 1.89549426703).abs() < 1e-6, "got {sinc}");
+    assert!((sinc_vals[1] - 1.89549426703).abs() < 1e-6, "got {sinc}");
+
+    // Transcendental equation x + ln(x) = 2 -> x ≈ 1.557145598998
+    let xlnx = evaluate("approx(solve(x + ln(x) = 2, x))")
+        .unwrap()
+        .to_string();
+    let xlnx_val: f64 = xlnx.strip_prefix("x=").unwrap().parse().unwrap();
+    assert!((xlnx_val - 1.557145598998).abs() < 1e-6, "got {xlnx}");
+
+    // Pole rejection: 1/(x - 1) = 0 has no solution
+    assert_eq!(evaluate("approx(solve(1/(x-1) = 0, x))").unwrap().to_string(), "false");
+
+    // Extra unresolved parameter must still error rather than guessing
+    assert!(evaluate("approx(solve(sin(x)/x = a, x))").is_err());
+}
+
+#[test]
+fn session_single_letter_delete_preserves_constants_and_routines() {
+    let mut sess = Session::new();
+    sess.settings.angle_mode = AngleMode::Degree;
+    let cancel = AtomicBool::new(false);
+    let libs = LibrarySet::empty();
+    let _ = run_in_session("x := 5 : a := 2 : g0 := 9.81 : rad1 := 42 : f(t) := 2*t", &libs, &mut sess, &[], &cancel, Limits::default()).unwrap();
+    assert!(sess.has_single_letter_variables());
+    let removed = sess.delete_single_letter_variables();
+    assert_eq!(removed, 2);
+    assert!(!sess.has_single_letter_variables());
+    assert_eq!(sess.variables().len(), 2);
+    assert_eq!(sess.routine_signatures().len(), 1);
+    assert_eq!(sess.settings.angle_mode, AngleMode::Degree);
+}

@@ -17,7 +17,7 @@ pub use eval::{Execution, Limits, OutputEvent, Value, evaluate, run, run_in_sess
 pub use parser::{
     Block, CompiledRoutine, Expr, ExprKind, Statement, StatementKind, parse_expression, parse_input,
 };
-pub use session::{LibrarySet, PromptRequest, RunOutcome, Session};
+pub use session::{LibrarySet, PromptRequest, RunOutcome, Session, format_routine_preview};
 
 pub type Span = Range<usize>;
 

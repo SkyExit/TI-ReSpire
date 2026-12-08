@@ -167,6 +167,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         Page::Device => device(app, p),
         Page::Editor => crate::ui_editor::document(app, p),
         Page::Calculator => crate::ui_calculator::view(app, p),
+        Page::Variables => crate::ui_calculator::variables_view(app, p),
     };
     let top_bar = container(
         row![
@@ -355,6 +356,13 @@ fn rail(app: &App, p: Palette) -> Element<'_, Message> {
             app.page == Page::Calculator,
             p,
         ))
+        .push(rail_button(
+            "Variablen und Funktionen",
+            Icon::Variables,
+            Message::Page(Page::Variables),
+            app.page == Page::Variables,
+            p,
+        ))
         .push(rail_divider());
 
     if app.editors.is_empty() {
@@ -524,7 +532,7 @@ fn rail(app: &App, p: Palette) -> Element<'_, Message> {
     container(list.push(container(footer).padding([4, 6])).spacing(4))
         .style(move |_| container::background(p.rail))
         .padding([23, 12])
-        .width(212)
+        .width(236)
         .height(Length::Fill)
         .into()
 }
@@ -558,7 +566,7 @@ fn rail_button(
         container(
             text(label.into())
                 .font(if active { SEMIBOLD } else { SANS })
-                .size(15)
+                .size(14)
                 .wrapping(iced::widget::text::Wrapping::None)
         )
         .clip(true),

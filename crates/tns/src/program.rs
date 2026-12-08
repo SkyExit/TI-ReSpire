@@ -177,6 +177,33 @@ pub fn editor<'a>(root: &'a Node, xml: &str, name: &str) -> Result<Vec<&'a Node>
     Ok(matching)
 }
 
+pub fn sole_editor_cards<'a>(root: &'a Node, xml: &str, name: &str) -> Result<Vec<&'a Node>> {
+    let mut matching = Vec::new();
+    for card in &root.children {
+        if card.name != "card" {
+            continue;
+        }
+        let mut widgets = Vec::new();
+        card.descendants("wdgt", &mut widgets);
+        if widgets.len() != 1 {
+            continue;
+        }
+        let widget = widgets[0];
+        if widget
+            .attrs
+            .get("type")
+            .is_some_and(|kind| kind == "TI.ProgramEditor")
+            && let Some(data) = widget.child("data")
+            && data
+                .text(xml, "name")?
+                .is_some_and(|value| name_key(&value) == name_key(name))
+        {
+            matching.push(card);
+        }
+    }
+    Ok(matching)
+}
+
 pub fn draft_matches(data: &Node, xml: &str, stored: &Routine) -> bool {
     if data.text(xml, "dirty").ok().flatten().as_deref() != Some("0") {
         return false;

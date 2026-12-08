@@ -24,6 +24,7 @@ pub enum Page {
     Device,
     Editor,
     Calculator,
+    Variables,
 }
 
 impl Page {
@@ -33,6 +34,7 @@ impl Page {
             Self::Device => "device",
             Self::Editor => "editor",
             Self::Calculator => "calculator",
+            Self::Variables => "variables",
         }
     }
 
@@ -41,6 +43,7 @@ impl Page {
             "device" => Self::Device,
             "editor" => Self::Editor,
             "calculator" => Self::Calculator,
+            "variables" => Self::Variables,
             _ => Self::Local,
         }
     }
@@ -73,6 +76,7 @@ pub enum EditorAction {
     Template(Template),
     Undo(bool),
     Check,
+    CompileAll,
     Diagnostic,
     Try,
 }
@@ -196,6 +200,9 @@ impl App {
         let mut calculator = Calculator::default();
         if let Some(entries) = data.as_ref().and_then(|d| d.calculator_history().ok()) {
             calculator.load_history(entries);
+        }
+        if let Some(session_state) = data.as_ref().and_then(|d| d.calculator_session().ok()) {
+            calculator.load_session(&session_state);
         }
 
         let mut state = Self {
@@ -497,16 +504,20 @@ impl App {
                     self.calculator.cancel = None;
                     if let Some(session) = out.session {
                         self.calculator.session = session;
+                        self.save_calculator_session();
                     }
                     if let Some(req) = out.need_input {
                         self.calculator.pending_request = Some(req);
                         return iced::widget::operation::focus(PROMPT_INPUT_ID);
                     }
-                    if self.calculator.expression() == out.input {
+                    if !self.calculator.edited_since_run {
                         self.calculator.error = out.error;
                     }
                     self.calculator.push_entry(out.input, out.rows, out.answer);
                     self.save_calculator_history();
+                    if self.page == Page::Calculator {
+                        return iced::widget::operation::focus(calculator::INPUT_ID);
+                    }
                 }
                 Task::none()
             }
@@ -716,6 +727,13 @@ impl App {
         let _ = data.set_calculator_history(&self.calculator.to_history());
     }
 
+    pub fn save_calculator_session(&self) {
+        let Some(data) = &self.data else {
+            return;
+        };
+        let _ = data.set_calculator_session(&self.calculator.to_session_state());
+    }
+
     fn save_all_sync(&mut self) {
         self.autosave_dirty_ids.clear();
         if let Some(data) = &self.data {
@@ -724,6 +742,7 @@ impl App {
             }
         }
         self.save_calculator_history();
+        self.save_calculator_session();
         self.save_session();
         if let Some(writer) = &self.drafts {
             writer.flush();
@@ -910,6 +929,36 @@ impl App {
                     task = focus_diagnostic_task(editor);
                 }
                 Ok(())
+            }
+            EditorAction::CompileAll => {
+                let report = editor.compile_all();
+                let dirty = editor.dirty;
+                if let Some((p_idx, d_idx, routine, diag)) = report.first_error {
+                    let focus_task = focus_diagnostic_task(editor);
+                    let _ = d_idx;
+                    self.error(format!(
+                        "{} Kompilierfehler – Problem {} · {} · {}",
+                        report.error_count,
+                        p_idx + 1,
+                        routine,
+                        diag
+                    ));
+                    return Task::batch([focus_task, self.mark_autosave_dirty()]);
+                }
+                if report.total == 0 {
+                    self.success("Keine Definitionen zum Kompilieren vorhanden");
+                } else if dirty {
+                    self.success(format!(
+                        "Alle {} Definitionen erfolgreich kompiliert (noch nicht gespeichert)",
+                        report.compiled
+                    ));
+                } else {
+                    self.success(format!(
+                        "Alle {} Definitionen erfolgreich kompiliert",
+                        report.compiled
+                    ));
+                }
+                return self.mark_autosave_dirty();
             }
             EditorAction::Diagnostic => {
                 task = focus_diagnostic_task(editor);

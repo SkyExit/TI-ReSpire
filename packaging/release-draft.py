@@ -35,7 +35,10 @@ def gh_json(*args):
 
 
 def patchnotes_for(tag):
-    history = Path(__file__).resolve().parents[1] / "Patchnotes.md"
+    root = Path(__file__).resolve().parents[1]
+    history = root / "docs" / "Patchnotes.md"
+    if not history.is_file():
+        history = root / "Patchnotes.md"
     for section in history.read_text(encoding="utf-8").split("\n## "):
         heading, _, body = section.partition("\n")
         if heading in {tag, f"{tag} (Unreleased)"}:

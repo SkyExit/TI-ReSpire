@@ -28,6 +28,25 @@ pub enum CompileState {
     Error,
 }
 
+#[derive(Debug, Clone)]
+pub struct CompileAllReport {
+    pub total: usize,
+    pub compiled: usize,
+    pub error_count: usize,
+    pub first_error: Option<(usize, usize, String, Diagnostic)>,
+}
+
+#[derive(Clone)]
+enum UndoEntry {
+    Body(String),
+    Document {
+        document: Document,
+        compile_states: Vec<Vec<CompileState>>,
+        problem: usize,
+        definition: usize,
+    },
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Template {
     Fraction,
@@ -85,8 +104,8 @@ pub struct Editor {
     pub dirty: bool,
     lines: Vec<SourceLine>,
     lines_dirty: bool,
-    undo: VecDeque<String>,
-    redo: VecDeque<String>,
+    undo: VecDeque<UndoEntry>,
+    redo: VecDeque<UndoEntry>,
     last_undo_at: Option<Instant>,
     last_undo_typing: bool,
 }
@@ -160,13 +179,30 @@ impl Editor {
                 editor.expanded_problems.insert(index);
             }
             let problem = &mut editor.document.problems[index];
-            for (slot, routine) in definitions.into_iter().enumerate() {
-                if let Some(definition) = problem.definitions.get_mut(slot) {
-                    if !definition.read_only {
-                        definition.routine = routine;
+            if draft.dirty {
+                let mut base_defs = std::mem::take(&mut problem.definitions);
+                for routine in definitions {
+                    if let Some(pos) = base_defs.iter().position(|d| {
+                        ti_basic::name_key(&d.routine.name) == ti_basic::name_key(&routine.name)
+                    }) {
+                        let mut def = base_defs.remove(pos);
+                        if !def.read_only {
+                            def.routine = routine;
+                        }
+                        problem.definitions.push(def);
+                    } else {
+                        problem.add_definition(routine)?;
                     }
-                } else {
-                    problem.add_definition(routine)?;
+                }
+            } else {
+                for (slot, routine) in definitions.into_iter().enumerate() {
+                    if let Some(definition) = problem.definitions.get_mut(slot) {
+                        if !definition.read_only {
+                            definition.routine = routine;
+                        }
+                    } else {
+                        problem.add_definition(routine)?;
+                    }
                 }
             }
         }
@@ -283,6 +319,49 @@ impl Editor {
         self.definition = definition;
         self.expanded_problems.insert(problem);
         self.reset_selection();
+    }
+
+    pub fn select_preserving_undo(&mut self, problem: usize, definition: usize) {
+        let p = problem.min(self.document.problems.len().saturating_sub(1));
+        let d_len = self
+            .document
+            .problems
+            .get(p)
+            .map_or(0, |prob| prob.definitions.len());
+        let d = definition.min(d_len.saturating_sub(1));
+        self.problem = p;
+        self.definition = d;
+        self.expanded_problems.insert(p);
+        self.refresh_body_view();
+        self.params = self
+            .routine()
+            .map_or_else(String::new, |routine| routine.params.join(", "));
+        self.selected_line = 0;
+        self.field = None;
+        self.diagnostic = None;
+        self.checked = false;
+    }
+
+    pub fn push_document_undo(&mut self) {
+        push_history(
+            &mut self.undo,
+            UndoEntry::Document {
+                document: self.document.clone(),
+                compile_states: self.compile_states.clone(),
+                problem: self.problem,
+                definition: self.definition,
+            },
+        );
+        self.redo.clear();
+        self.last_undo_at = None;
+        self.last_undo_typing = false;
+    }
+
+    pub fn mark_document_changed(&mut self) {
+        self.dirty = true;
+        self.revision += 1;
+        self.diagnostic = None;
+        self.checked = false;
     }
 
     fn reset_selection(&mut self) {
@@ -513,69 +592,8 @@ impl Editor {
         Ok(())
     }
 
-    pub fn add_custom_routine(
-        &mut self,
-        problem: usize,
-        routine: Routine,
-    ) -> Result<usize, ti_tns::Error> {
-        if let Some(reason) = self.document.read_only() {
-            return Err(ti_tns::Error::ReadOnly(reason.into()));
-        }
-        while self.document.problems.len() <= problem {
-            let idx = self.document.add_problem()?;
-            self.expanded_problems.insert(idx);
-        }
-        let definition = self.document.problems[problem].add_definition(routine)?;
-        self.select(problem, definition);
-        self.changed();
-        Ok(definition)
-    }
-
     pub fn set_body_live(&mut self, body: String) {
         self.replace_body(body, true, false);
-    }
-
-    pub fn apply_metadata_live(
-        &mut self,
-        new_name: Option<String>,
-        kind: Option<Kind>,
-        access: Option<Access>,
-        params: Option<Vec<String>>,
-    ) {
-        let problem = self.problem;
-        let Some(routine) = self.selected_mut() else {
-            return;
-        };
-        let mut updated = false;
-        if let Some(name) = new_name
-            && routine.name != name
-        {
-            routine.name = name;
-            updated = true;
-        }
-        if let Some(kind) = kind
-            && routine.kind != kind
-        {
-            routine.kind = kind;
-            updated = true;
-        }
-        if let Some(access) = access
-            && (problem == 0 || access == Access::Local)
-            && routine.access != access
-        {
-            routine.access = access;
-            updated = true;
-        }
-        if let Some(params) = params {
-            if routine.params != params {
-                routine.params = params.clone();
-                updated = true;
-            }
-            self.params = params.join(", ");
-        }
-        if updated {
-            self.changed();
-        }
     }
 
     fn replace_body(&mut self, body: String, update_source: bool, coalesce_typing: bool) {
@@ -598,7 +616,7 @@ impl Editor {
         let old = std::mem::replace(&mut routine.body, body);
         self.selected_fraction = None;
         if !coalesce {
-            push_history(&mut self.undo, old);
+            push_history(&mut self.undo, UndoEntry::Body(old));
         }
         self.last_undo_at = Some(now);
         self.last_undo_typing = coalesce_typing;
@@ -922,23 +940,138 @@ impl Editor {
     }
 
     pub fn undo(&mut self, redo: bool) {
-        if !self.writable() {
+        let entry = {
+            let history = if redo { &mut self.redo } else { &mut self.undo };
+            history.pop_back()
+        };
+        let Some(entry) = entry else {
             return;
+        };
+        match entry {
+            UndoEntry::Body(body) => {
+                if !self.writable() {
+                    let history = if redo { &mut self.redo } else { &mut self.undo };
+                    history.push_back(UndoEntry::Body(body));
+                    return;
+                }
+                let Some(routine) = self.selected_mut() else {
+                    return;
+                };
+                let old = std::mem::replace(&mut routine.body, body);
+                push_history(
+                    if redo { &mut self.undo } else { &mut self.redo },
+                    UndoEntry::Body(old),
+                );
+                self.last_undo_at = None;
+                self.last_undo_typing = false;
+                self.refresh_body_view();
+                let last = self.line_count().saturating_sub(1);
+                self.selected_line = self.selected_line.min(last);
+                self.field = None;
+                self.changed();
+            }
+            UndoEntry::Document {
+                document,
+                compile_states,
+                problem,
+                definition,
+            } => {
+                if self.document.read_only().is_some() {
+                    let history = if redo { &mut self.redo } else { &mut self.undo };
+                    history.push_back(UndoEntry::Document {
+                        document,
+                        compile_states,
+                        problem,
+                        definition,
+                    });
+                    return;
+                }
+                let current = UndoEntry::Document {
+                    document: std::mem::replace(&mut self.document, document),
+                    compile_states: std::mem::replace(&mut self.compile_states, compile_states),
+                    problem: self.problem,
+                    definition: self.definition,
+                };
+                push_history(
+                    if redo { &mut self.undo } else { &mut self.redo },
+                    current,
+                );
+                self.last_undo_at = None;
+                self.last_undo_typing = false;
+                self.sync_compile_states();
+                self.select_preserving_undo(problem, definition);
+                self.dirty = true;
+                self.revision += 1;
+            }
         }
-        let history = if redo { &mut self.redo } else { &mut self.undo };
-        if let Some(body) = history.pop_back() {
-            let Some(routine) = self.selected_mut() else {
-                return;
-            };
-            let old = std::mem::replace(&mut routine.body, body);
-            push_history(if redo { &mut self.undo } else { &mut self.redo }, old);
-            self.last_undo_at = None;
-            self.last_undo_typing = false;
-            self.refresh_body_view();
-            let last = self.line_count().saturating_sub(1);
-            self.selected_line = self.selected_line.min(last);
-            self.field = None;
-            self.changed();
+    }
+
+    pub fn compile_all(&mut self) -> CompileAllReport {
+        self.sync_compile_states();
+        let mut total = 0;
+        let mut compiled = 0;
+        let mut error_count = 0;
+        let mut first_error = None;
+
+        for p_idx in 0..self.document.problems.len() {
+            let mut seen_names: HashSet<String> = self.document.problems[p_idx]
+                .symbols
+                .iter()
+                .map(|sym| ti_basic::name_key(&sym.name))
+                .collect();
+            let def_len = self.document.problems[p_idx].definitions.len();
+            for d_idx in 0..def_len {
+                total += 1;
+                let routine = self.document.problems[p_idx].definitions[d_idx]
+                    .routine
+                    .clone();
+                let result = if !seen_names.insert(ti_basic::name_key(&routine.name)) {
+                    Err(Diagnostic::at(
+                        &routine.body,
+                        0..0,
+                        format!("Der Name {} ist bereits vergeben", routine.name),
+                    ))
+                } else if p_idx != 0 && routine.access != Access::Local {
+                    Err(Diagnostic::at(
+                        &routine.body,
+                        0..0,
+                        format!("{} muss für LibPub oder LibPriv ins erste Problem", routine.name),
+                    ))
+                } else {
+                    compile(&routine).map(|_| ())
+                };
+                match result {
+                    Ok(()) => {
+                        self.set_compile_state(p_idx, d_idx, CompileState::Compiled);
+                        compiled += 1;
+                    }
+                    Err(diag) => {
+                        self.set_compile_state(p_idx, d_idx, CompileState::Error);
+                        error_count += 1;
+                        if first_error.is_none() {
+                            first_error = Some((p_idx, d_idx, routine.name, diag));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((p_idx, d_idx, _, ref diag)) = first_error {
+            if self.problem != p_idx || self.definition != d_idx {
+                self.select_preserving_undo(p_idx, d_idx);
+            }
+            self.diagnostic = Some(diag.clone());
+            self.checked = true;
+        } else {
+            self.diagnostic = None;
+            self.checked = true;
+        }
+
+        CompileAllReport {
+            total,
+            compiled,
+            error_count,
+            first_error,
         }
     }
 
@@ -1074,9 +1207,20 @@ fn is_template_operand(text: &str) -> bool {
     matches!(ti_basic::expression_layout(text).as_slice(), [expr] if expr.span == (0..text.len()))
 }
 
-fn push_history(history: &mut VecDeque<String>, snapshot: String) {
+fn undo_entry_bytes(entry: &UndoEntry) -> usize {
+    match entry {
+        UndoEntry::Body(s) => s.len(),
+        UndoEntry::Document { document, .. } => document
+            .problems
+            .iter()
+            .map(|p| p.definitions.iter().map(|d| d.routine.body.len()).sum::<usize>())
+            .sum(),
+    }
+}
+
+fn push_history(history: &mut VecDeque<UndoEntry>, snapshot: UndoEntry) {
     history.push_back(snapshot);
-    while history.len() > 40 || history.iter().map(String::len).sum::<usize>() > 2 * 1024 * 1024 {
+    while history.len() > 40 || history.iter().map(undo_entry_bytes).sum::<usize>() > 2 * 1024 * 1024 {
         history.pop_front();
     }
 }
@@ -1254,5 +1398,63 @@ mod tests {
         assert_eq!(editor.compile_state(0, 0), CompileState::Compiled);
         assert_eq!(editor.compile_state(0, 1), CompileState::Compiled);
         assert!(!editor.dirty);
+    }
+
+    #[test]
+    fn compile_all_updates_every_star_and_reports_errors() {
+        let mut editor = Editor::open("batch".into(), Document::new(), DraftOrigin::New);
+        editor.add_routine().unwrap();
+        editor.name("ok1".into());
+        editor.set_body_live("Disp 1".into());
+        editor.add_routine().unwrap();
+        editor.name("bad1".into());
+        editor.set_body_live("Return (□)".into());
+        editor.add_routine().unwrap();
+        editor.name("ok2".into());
+        editor.set_body_live("Disp 2".into());
+
+        let report = editor.compile_all();
+        assert_eq!(report.total, 3);
+        assert_eq!(report.compiled, 2);
+        assert_eq!(report.error_count, 1);
+        assert_eq!(editor.compile_state(0, 0), CompileState::Compiled);
+        assert_eq!(editor.compile_state(0, 1), CompileState::Error);
+        assert_eq!(editor.compile_state(0, 2), CompileState::Compiled);
+        assert_eq!(editor.definition, 1);
+        assert!(editor.diagnostic.is_some());
+
+        // Fix bad1 and re-run compile_all
+        editor.set_body_live("Disp 3".into());
+        let ok_report = editor.compile_all();
+        assert_eq!(ok_report.error_count, 0);
+        assert_eq!(ok_report.compiled, 3);
+        assert!(editor.diagnostic.is_none());
+        assert!(editor.all_compiled());
+    }
+
+    #[test]
+    fn document_undo_reverts_delete_and_reorder() {
+        let mut editor = Editor::open("undo".into(), Document::new(), DraftOrigin::New);
+        editor.add_routine().unwrap();
+        editor.name("eins".into());
+        editor.set_body_live("Disp 1".into());
+        editor.add_routine().unwrap();
+        editor.name("zwei".into());
+        editor.set_body_live("Disp 2".into());
+
+        editor.push_document_undo();
+        editor.document.problems[0].remove_definition(0).unwrap();
+        editor.compile_states[0].remove(0);
+        editor.select_preserving_undo(0, 0);
+        assert_eq!(editor.document.problems[0].definitions.len(), 1);
+        assert_eq!(editor.routine().unwrap().name, "zwei");
+
+        editor.undo(false);
+        assert_eq!(editor.document.problems[0].definitions.len(), 2);
+        assert_eq!(editor.document.problems[0].definitions[0].routine.name, "eins");
+
+        editor.undo(true);
+        assert_eq!(editor.document.problems[0].definitions.len(), 1);
+        assert_eq!(editor.routine().unwrap().name, "zwei");
     }
 }

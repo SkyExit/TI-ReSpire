@@ -15,8 +15,8 @@ use tempfile::NamedTempFile;
 
 pub use catalog::{CachedLibrary, CallableProgramInfo, LibraryCatalog, OpenDocumentOverlay};
 pub use recovery::{
-    AppData, BridgeInfo, CalculatorHistoryEntry, CalculatorHistoryRow, Draft, DraftOrigin,
-    DraftWriter, MAX_CALCULATOR_HISTORY, Recovery, Session,
+    AppData, BridgeInfo, CalculatorHistoryEntry, CalculatorHistoryRow, CalculatorSessionState,
+    CalculatorVariable, Draft, DraftOrigin, DraftWriter, MAX_CALCULATOR_HISTORY, Recovery, Session,
 };
 
 pub const MAX_DOCUMENT: usize = 64 * 1024 * 1024;

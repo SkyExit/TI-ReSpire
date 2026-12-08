@@ -14,8 +14,8 @@ use iced::futures::SinkExt;
 use sha2::{Digest, Sha256};
 use ti_basic::{Access, Kind, Limits, Routine, RunOutcome, Session, compile, name_key, run_in_session};
 use ti_library::bridge::{
-    BridgeEnvelope, BridgeRequest, BridgeResponse, RoutineSpec, constant_time_eq,
-    execution_json_with_settings, read_bounded_line, validate_mcp_routine,
+    BatchRoutineUpdate, BridgeEnvelope, BridgeRequest, BridgeResponse, RoutineSpec,
+    constant_time_eq, execution_json_with_settings, read_bounded_line, validate_mcp_routine,
 };
 use ti_library::{AppData, BridgeInfo, Draft, DraftOrigin, Expected, fingerprint};
 use ti_tns::{Document, StoredSymbolKind};
@@ -444,7 +444,7 @@ impl App {
                 self.active_editor = Some(idx);
                 self.page = Page::Editor;
                 self.save_session();
-                let mut summary = document_summary(&self.editors[idx]);
+                let mut summary = document_summary(&self.editors[idx], true);
                 summary["opened_in_editor"] = serde_json::json!(true);
                 Ok((summary, Task::none()))
             }
@@ -455,9 +455,15 @@ impl App {
                 save,
                 definitions,
             } => self.live_create_document(name, path, subfolder, save, definitions),
-            BridgeRequest::ReadDocument { document } => {
+            BridgeRequest::ReadDocument {
+                document,
+                include_bodies,
+            } => {
                 let idx = self.resolve_editor_index(document.as_deref())?;
-                Ok((document_summary(&self.editors[idx]), Task::none()))
+                Ok((
+                    document_summary(&self.editors[idx], include_bodies.unwrap_or(true)),
+                    Task::none(),
+                ))
             }
             BridgeRequest::GetDefinition {
                 document,
@@ -469,7 +475,7 @@ impl App {
                 let (p_idx, d_idx) = find_definition(&editor.document, problem, &name)?;
                 let def = &editor.document.problems[p_idx].definitions[d_idx];
                 let compiled = editor.compile_state(p_idx, d_idx) == CompileState::Compiled;
-                Ok((definition_json(p_idx + 1, def, compiled), Task::none()))
+                Ok((definition_json(p_idx + 1, def, compiled, true), Task::none()))
             }
             BridgeRequest::UpsertDefinition {
                 document,
@@ -481,9 +487,28 @@ impl App {
                 params,
                 body,
                 save,
+                position,
             } => self.live_upsert_definition(
-                document, problem, name, new_name, kind, access, params, body, save,
+                document, problem, name, new_name, kind, access, params, body, save, position,
             ),
+            BridgeRequest::BatchUpsertDefinitions {
+                document,
+                problem,
+                definitions,
+                save,
+            } => self.live_batch_upsert_definitions(document, problem, definitions, save),
+            BridgeRequest::DeleteDefinition {
+                document,
+                problem,
+                name,
+                save,
+            } => self.live_delete_definition(document, problem, name, save),
+            BridgeRequest::ReorderDefinitions {
+                document,
+                problem,
+                order,
+                save,
+            } => self.live_reorder_definitions(document, problem, order, save),
             BridgeRequest::PatchDefinition {
                 document,
                 problem,
@@ -595,14 +620,20 @@ impl App {
                     self.calculator.error = None;
                     self.calculator.push_entry(expression.clone(), rows, answer);
                     self.save_calculator_history();
+                    self.save_calculator_session();
                 }
                 Ok((
                     execution_json_with_settings(&expression, exec, Some(effective_settings)),
                     Task::none(),
                 ))
             }
-            BridgeRequest::ListCallablePrograms => {
-                let callable = self.list_callable_programs();
+            BridgeRequest::ListCallablePrograms { document } => {
+                let mut callable = self.list_callable_programs();
+                if let Some(doc_filter) =
+                    document.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    callable.retain(|item| item.matches_document(doc_filter));
+                }
                 Ok((serde_json::json!({ "programs": callable }), Task::none()))
             }
             BridgeRequest::ResetCalculator {
@@ -623,6 +654,7 @@ impl App {
                 self.calculator.answer = None;
                 self.calculator.error = None;
                 self.calculator.pending_request = None;
+                self.save_calculator_session();
                 Ok((
                     serde_json::json!({
                         "reset": true,
@@ -870,7 +902,7 @@ impl App {
         }
         let id = editor.id.clone();
         let activity_name = editor.name.clone();
-        let summary = document_summary(&editor);
+        let summary = document_summary(&editor, true);
         self.editors.push(editor);
         self.active_editor = Some(self.editors.len() - 1);
         self.page = Page::Editor;
@@ -903,7 +935,11 @@ impl App {
         params: Option<Vec<String>>,
         body: String,
         save: Option<bool>,
+        position: Option<usize>,
     ) -> Result<(serde_json::Value, Task<Message>), String> {
+        if position == Some(0) {
+            return Err("Position muss >= 1 sein".into());
+        }
         let idx = self.resolve_editor_index(document.as_deref())?;
         if let Some(reason) = self.editors[idx].document.read_only() {
             return Err(reason.to_owned());
@@ -937,15 +973,33 @@ impl App {
                 access: access.unwrap_or(current.access),
                 body: clean_body.clone(),
             };
-            validate_mcp_routine(&candidate)?;
-            let editor = &mut self.editors[idx];
-            if editor.problem != p_idx || editor.definition != d_idx {
-                editor.select(p_idx, d_idx);
+            if p_idx != 0 && candidate.access != Access::Local {
+                return Err(format!(
+                    "{} muss für LibPub oder LibPriv ins erste Problem",
+                    candidate.name
+                ));
             }
-            editor.apply_metadata_live(new_name, kind, access, params);
-            editor.set_body_live(clean_body);
-            (d_idx, format!("KI-Änderung: {} aktualisiert", candidate.signature()))
+            check_name_conflict(prob, Some(d_idx), &candidate.name)?;
+            validate_mcp_routine(&candidate)?;
+            let sig = candidate.signature();
+            let editor = &mut self.editors[idx];
+            editor.push_document_undo();
+            editor.document.problems[p_idx].definitions[d_idx].routine = candidate;
+            editor.set_compile_state(p_idx, d_idx, CompileState::Uncompiled);
+            let final_d_idx = if let Some(pos) = position {
+                move_definition_in_problem(editor, p_idx, d_idx, pos)
+            } else {
+                d_idx
+            };
+            editor.select_preserving_undo(p_idx, final_d_idx);
+            editor.mark_document_changed();
+            (final_d_idx, format!("KI-Änderung: {sig} aktualisiert"))
         } else {
+            if let Some(prob) = self.editors[idx].document.problems.get(p_idx)
+                && let Some(reason) = &prob.read_only
+            {
+                return Err(reason.clone());
+            }
             let candidate = Routine {
                 name: new_name.unwrap_or(name),
                 params: params.unwrap_or_default(),
@@ -957,15 +1011,384 @@ impl App {
                 }),
                 body: clean_body,
             };
+            if p_idx != 0 && candidate.access != Access::Local {
+                return Err(format!(
+                    "{} muss für LibPub oder LibPriv ins erste Problem",
+                    candidate.name
+                ));
+            }
+            if let Some(prob) = self.editors[idx].document.problems.get(p_idx) {
+                check_name_conflict(prob, None, &candidate.name)?;
+            }
             validate_mcp_routine(&candidate)?;
             let sig = candidate.signature();
-            let d_idx = self.editors[idx]
-                .add_custom_routine(p_idx, candidate)
+            let editor = &mut self.editors[idx];
+            editor.push_document_undo();
+            while editor.document.problems.len() <= p_idx {
+                let created_p = editor.document.add_problem().map_err(|e| e.to_string())?;
+                editor.expanded_problems.insert(created_p);
+            }
+            let inserted = editor.document.problems[p_idx]
+                .add_definition(candidate)
                 .map_err(|e| e.to_string())?;
-            (d_idx, format!("KI-Änderung: {sig} angelegt"))
+            editor.sync_compile_states();
+            editor.set_compile_state(p_idx, inserted, CompileState::Uncompiled);
+            let final_d_idx = if let Some(pos) = position {
+                move_definition_in_problem(editor, p_idx, inserted, pos)
+            } else {
+                inserted
+            };
+            editor.select_preserving_undo(p_idx, final_d_idx);
+            editor.mark_document_changed();
+            (final_d_idx, format!("KI-Änderung: {sig} angelegt"))
         };
 
         self.finalize_live_edit(idx, p_idx, d_idx, action_label, save.unwrap_or(false))
+    }
+
+    fn live_batch_upsert_definitions(
+        &mut self,
+        document: Option<String>,
+        problem: Option<usize>,
+        definitions: Vec<BatchRoutineUpdate>,
+        save: Option<bool>,
+    ) -> Result<(serde_json::Value, Task<Message>), String> {
+        if definitions.is_empty() {
+            return Err("Liste 'definitions' darf nicht leer sein".into());
+        }
+        let idx = self.resolve_editor_index(document.as_deref())?;
+        if let Some(reason) = self.editors[idx].document.read_only() {
+            return Err(reason.to_owned());
+        }
+
+        let mut staged_doc = self.editors[idx].document.clone();
+        let mut staged_states = self.editors[idx].compile_states.clone();
+        staged_states.resize_with(staged_doc.problems.len(), Vec::new);
+        for (p_i, prob) in staged_doc.problems.iter().enumerate() {
+            staged_states[p_i].resize(prob.definitions.len(), CompileState::Uncompiled);
+        }
+
+        let mut created = 0usize;
+        let mut modified = 0usize;
+        let mut touched: Vec<(usize, String)> = Vec::new();
+        let mut last_coords = (0usize, 0usize);
+
+        for item in definitions {
+            if item.position == Some(0) {
+                return Err("Position muss >= 1 sein".into());
+            }
+            let p_idx = item.problem.or(problem).unwrap_or(1).saturating_sub(1);
+            while staged_doc.problems.len() <= p_idx {
+                staged_doc.add_problem().map_err(|e| e.to_string())?;
+                staged_states.push(Vec::new());
+            }
+            if let Some(reason) = &staged_doc.problems[p_idx].read_only {
+                return Err(reason.clone());
+            }
+            let clean_body = normalize_newlines(&item.body);
+            let existing = staged_doc.problems[p_idx]
+                .definitions
+                .iter()
+                .position(|d| name_key(&d.routine.name) == name_key(&item.name));
+
+            let d_idx = if let Some(d_idx) = existing {
+                if staged_doc.problems[p_idx].definitions[d_idx].read_only {
+                    return Err(format!("Definition '{}' ist schreibgeschützt", item.name));
+                }
+                let current = &staged_doc.problems[p_idx].definitions[d_idx].routine;
+                let candidate = Routine {
+                    name: item.new_name.unwrap_or_else(|| current.name.clone()),
+                    params: item.params.unwrap_or_else(|| current.params.clone()),
+                    kind: item.kind.unwrap_or(current.kind),
+                    access: item.access.unwrap_or(current.access),
+                    body: clean_body,
+                };
+                if p_idx != 0 && candidate.access != Access::Local {
+                    return Err(format!(
+                        "{} muss für LibPub oder LibPriv ins erste Problem",
+                        candidate.name
+                    ));
+                }
+                check_name_conflict(&staged_doc.problems[p_idx], Some(d_idx), &candidate.name)?;
+                validate_mcp_routine(&candidate)?;
+                staged_doc.problems[p_idx].definitions[d_idx].routine = candidate;
+                staged_states[p_idx][d_idx] = CompileState::Uncompiled;
+                modified += 1;
+                d_idx
+            } else {
+                let candidate = Routine {
+                    name: item.new_name.unwrap_or(item.name),
+                    params: item.params.unwrap_or_default(),
+                    kind: item.kind.unwrap_or(Kind::Program),
+                    access: item.access.unwrap_or(if p_idx == 0 {
+                        Access::Public
+                    } else {
+                        Access::Local
+                    }),
+                    body: clean_body,
+                };
+                if p_idx != 0 && candidate.access != Access::Local {
+                    return Err(format!(
+                        "{} muss für LibPub oder LibPriv ins erste Problem",
+                        candidate.name
+                    ));
+                }
+                check_name_conflict(&staged_doc.problems[p_idx], None, &candidate.name)?;
+                validate_mcp_routine(&candidate)?;
+                let inserted = staged_doc.problems[p_idx]
+                    .add_definition(candidate)
+                    .map_err(|e| e.to_string())?;
+                staged_states[p_idx].push(CompileState::Uncompiled);
+                created += 1;
+                inserted
+            };
+
+            let final_d_idx = if let Some(pos) = item.position {
+                move_definition_slices(
+                    &mut staged_doc.problems[p_idx].definitions,
+                    &mut staged_states[p_idx],
+                    d_idx,
+                    pos,
+                )
+            } else {
+                d_idx
+            };
+            let final_name = staged_doc.problems[p_idx].definitions[final_d_idx]
+                .routine
+                .name
+                .clone();
+            touched.retain(|(tp, tn)| !(*tp == p_idx && name_key(tn) == name_key(&final_name)));
+            touched.push((p_idx, final_name));
+            last_coords = (p_idx, final_d_idx);
+        }
+
+        let total = created + modified;
+        let editor = &mut self.editors[idx];
+        editor.push_document_undo();
+        editor.document = staged_doc;
+        editor.compile_states = staged_states;
+        editor.sync_compile_states();
+        editor.select_preserving_undo(last_coords.0, last_coords.1);
+        editor.mark_document_changed();
+
+        let editor_id = editor.id.clone();
+        self.active_editor = Some(idx);
+        self.page = Page::Editor;
+        self.ai_activity = Some(AiActivity {
+            summary: format!("KI-Batch: {total} Definitionen aktualisiert"),
+            can_undo: true,
+            editor_id: editor_id.clone(),
+        });
+        self.persist_editor_state(&editor_id);
+
+        let mut task = Task::none();
+        let mut saved_path = None;
+        if save.unwrap_or(false) {
+            let mut mask = self.editors[idx].compiled_mask();
+            for (tp, tn) in &touched {
+                if let Some(td) = self.editors[idx].document.problems[*tp]
+                    .definitions
+                    .iter()
+                    .position(|d| name_key(&d.routine.name) == name_key(tn))
+                    && let Some(slot) = mask.get_mut(*tp).and_then(|row| row.get_mut(td))
+                {
+                    *slot = true;
+                }
+            }
+            let (path, _) = self.live_save_with_mask(idx, None, mask, None)?;
+            saved_path = Some(crate::editor::display_path(&path));
+            task = self.refresh_local();
+        }
+
+        let defs_json: Vec<_> = touched
+            .iter()
+            .filter_map(|(tp, tn)| {
+                let prob = self.editors[idx].document.problems.get(*tp)?;
+                let td = prob
+                    .definitions
+                    .iter()
+                    .position(|d| name_key(&d.routine.name) == name_key(tn))?;
+                let compiled = self.editors[idx].compile_state(*tp, td) == CompileState::Compiled;
+                Some(definition_json(
+                    *tp + 1,
+                    &prob.definitions[td],
+                    compiled,
+                    false,
+                ))
+            })
+            .collect();
+
+        Ok((
+            serde_json::json!({
+                "updated": total,
+                "created": created,
+                "modified": modified,
+                "saved": saved_path.is_some(),
+                "saved_path": saved_path,
+                "dirty": self.editors[idx].dirty,
+                "definitions": defs_json,
+            }),
+            task,
+        ))
+    }
+
+    fn live_delete_definition(
+        &mut self,
+        document: Option<String>,
+        problem: Option<usize>,
+        name: String,
+        save: Option<bool>,
+    ) -> Result<(serde_json::Value, Task<Message>), String> {
+        let idx = self.resolve_editor_index(document.as_deref())?;
+        if let Some(reason) = self.editors[idx].document.read_only() {
+            return Err(reason.to_owned());
+        }
+        let (p_idx, d_idx) = find_definition(&self.editors[idx].document, problem, &name)?;
+        let prob = &self.editors[idx].document.problems[p_idx];
+        if let Some(reason) = &prob.read_only {
+            return Err(reason.clone());
+        }
+        if prob.definitions[d_idx].read_only {
+            return Err(format!("Definition '{name}' ist schreibgeschützt"));
+        }
+
+        let editor = &mut self.editors[idx];
+        editor.push_document_undo();
+        let removed = editor.document.problems[p_idx]
+            .remove_definition(d_idx)
+            .map_err(|e| e.to_string())?;
+        if let Some(row) = editor.compile_states.get_mut(p_idx)
+            && d_idx < row.len()
+        {
+            row.remove(d_idx);
+        }
+        let remaining = editor.document.problems[p_idx].definitions.len();
+        let next_d = if editor.problem == p_idx {
+            if d_idx < editor.definition {
+                editor.definition.saturating_sub(1)
+            } else {
+                editor.definition.min(remaining.saturating_sub(1))
+            }
+        } else {
+            editor.definition
+        };
+        editor.select_preserving_undo(editor.problem, next_d);
+        editor.mark_document_changed();
+
+        let editor_id = editor.id.clone();
+        self.active_editor = Some(idx);
+        self.page = Page::Editor;
+        self.ai_activity = Some(AiActivity {
+            summary: format!("KI-Löschung: {} entfernt", removed.routine.name),
+            can_undo: true,
+            editor_id: editor_id.clone(),
+        });
+        self.persist_editor_state(&editor_id);
+
+        let mut task = Task::none();
+        let mut saved_path = None;
+        if save.unwrap_or(false) {
+            let mask = self.editors[idx].compiled_mask();
+            let (path, _) = self.live_save_with_mask(idx, None, mask, None)?;
+            saved_path = Some(crate::editor::display_path(&path));
+            task = self.refresh_local();
+        }
+
+        Ok((
+            serde_json::json!({
+                "deleted": true,
+                "name": removed.routine.name,
+                "problem": p_idx + 1,
+                "remaining_definitions": remaining,
+                "saved": saved_path.is_some(),
+                "saved_path": saved_path,
+                "dirty": self.editors[idx].dirty,
+            }),
+            task,
+        ))
+    }
+
+    fn live_reorder_definitions(
+        &mut self,
+        document: Option<String>,
+        problem: Option<usize>,
+        order: Vec<String>,
+        save: Option<bool>,
+    ) -> Result<(serde_json::Value, Task<Message>), String> {
+        let idx = self.resolve_editor_index(document.as_deref())?;
+        if let Some(reason) = self.editors[idx].document.read_only() {
+            return Err(reason.to_owned());
+        }
+        let p_idx = problem.unwrap_or(1).saturating_sub(1);
+        let prob = self.editors[idx]
+            .document
+            .problems
+            .get(p_idx)
+            .ok_or_else(|| format!("Problem {} existiert nicht", p_idx + 1))?;
+        if let Some(reason) = &prob.read_only {
+            return Err(reason.clone());
+        }
+        let perm = compute_reorder_permutation(&prob.definitions, &order)?;
+
+        let editor = &mut self.editors[idx];
+        editor.push_document_undo();
+        editor.document.problems[p_idx]
+            .reorder_definitions(&perm)
+            .map_err(|e| e.to_string())?;
+        editor.sync_compile_states();
+        if let Some(row) = editor.compile_states.get_mut(p_idx) {
+            let mut old_row: Vec<Option<CompileState>> = row.drain(..).map(Some).collect();
+            *row = perm
+                .iter()
+                .map(|&i| old_row[i].take().unwrap_or(CompileState::Uncompiled))
+                .collect();
+        }
+        let next_d = if editor.problem == p_idx {
+            perm.iter()
+                .position(|&old_i| old_i == editor.definition)
+                .unwrap_or(0)
+        } else {
+            editor.definition
+        };
+        editor.select_preserving_undo(editor.problem, next_d);
+        editor.mark_document_changed();
+
+        let new_order: Vec<String> = editor.document.problems[p_idx]
+            .definitions
+            .iter()
+            .map(|d| d.routine.name.clone())
+            .collect();
+
+        let editor_id = editor.id.clone();
+        self.active_editor = Some(idx);
+        self.page = Page::Editor;
+        self.ai_activity = Some(AiActivity {
+            summary: format!("KI-Sortierung: Problem {} neu geordnet", p_idx + 1),
+            can_undo: true,
+            editor_id: editor_id.clone(),
+        });
+        self.persist_editor_state(&editor_id);
+
+        let mut task = Task::none();
+        let mut saved_path = None;
+        if save.unwrap_or(false) {
+            let mask = self.editors[idx].compiled_mask();
+            let (path, _) = self.live_save_with_mask(idx, None, mask, None)?;
+            saved_path = Some(crate::editor::display_path(&path));
+            task = self.refresh_local();
+        }
+
+        Ok((
+            serde_json::json!({
+                "reordered": true,
+                "problem": p_idx + 1,
+                "order": new_order,
+                "saved": saved_path.is_some(),
+                "saved_path": saved_path,
+                "dirty": self.editors[idx].dirty,
+            }),
+            task,
+        ))
     }
 
     fn live_patch_definition(
@@ -1057,7 +1480,7 @@ impl App {
                 "saved": saved_path.is_some(),
                 "saved_path": saved_path,
                 "dirty": self.editors[idx].dirty,
-                "definition": definition_json(p_idx + 1, def, compiled),
+                "definition": definition_json(p_idx + 1, def, compiled, true),
             }),
             task,
         ))
@@ -1131,6 +1554,51 @@ impl App {
             }
             (mask, names, None)
         };
+        let (saved_path, _) = self.live_save_with_mask(idx, path, compiled_mask, compiled_single)?;
+        Ok((saved_path, compiled_names))
+    }
+
+    fn live_save_with_mask(
+        &mut self,
+        idx: usize,
+        path: Option<&str>,
+        compiled_mask: Vec<Vec<bool>>,
+        compiled_single: Option<String>,
+    ) -> Result<(PathBuf, Vec<String>), String> {
+        let mut compiled_names = Vec::new();
+        let mut first_error = None;
+        for (p_idx, prob) in self.editors[idx].document.problems.iter().enumerate() {
+            for (d_idx, def) in prob.definitions.iter().enumerate() {
+                let is_sel = compiled_mask
+                    .get(p_idx)
+                    .and_then(|r| r.get(d_idx))
+                    .copied()
+                    .unwrap_or(false);
+                if is_sel {
+                    if p_idx != 0 && def.routine.access != Access::Local {
+                        return Err(format!(
+                            "{} muss für LibPub oder LibPriv ins erste Problem",
+                            def.routine.name
+                        ));
+                    }
+                    if let Err(diag) = compile(&def.routine) {
+                        first_error = Some((p_idx, d_idx, def.routine.name.clone(), diag));
+                        break;
+                    }
+                    compiled_names.push(def.routine.name.clone());
+                }
+            }
+            if first_error.is_some() {
+                break;
+            }
+        }
+        if let Some((p_idx, d_idx, r_name, diag)) = first_error {
+            self.editors[idx].select_preserving_undo(p_idx, d_idx);
+            self.editors[idx].set_compile_state(p_idx, d_idx, CompileState::Error);
+            self.editors[idx].diagnostic = Some(diag.clone());
+            self.editors[idx].checked = true;
+            return Err(format!("Problem {} · {} · {}", p_idx + 1, r_name, diag));
+        }
 
         let editor = &self.editors[idx];
         let (target, expected) = if let Some(path) = path {
@@ -1298,9 +1766,14 @@ fn editor_origin_json(origin: &DraftOrigin) -> serde_json::Value {
     }
 }
 
-fn definition_json(problem: usize, def: &ti_tns::Definition, compiled: bool) -> serde_json::Value {
+fn definition_json(
+    problem: usize,
+    def: &ti_tns::Definition,
+    compiled: bool,
+    include_body: bool,
+) -> serde_json::Value {
     let r = &def.routine;
-    serde_json::json!({
+    let mut obj = serde_json::json!({
         "problem": problem,
         "name": r.name,
         "params": r.params,
@@ -1309,11 +1782,14 @@ fn definition_json(problem: usize, def: &ti_tns::Definition, compiled: bool) -> 
         "signature": r.signature(),
         "read_only": def.read_only,
         "compiled": compiled,
-        "body": r.body,
-    })
+    });
+    if include_body && let Some(map) = obj.as_object_mut() {
+        map.insert("body".into(), serde_json::Value::String(r.body.clone()));
+    }
+    obj
 }
 
-fn document_summary(editor: &Editor) -> serde_json::Value {
+fn document_summary(editor: &Editor, include_bodies: bool) -> serde_json::Value {
     let problems: Vec<_> = editor
         .document
         .problems
@@ -1327,7 +1803,7 @@ fn document_summary(editor: &Editor) -> serde_json::Value {
                 .map(|(d_idx, def)| {
                     let compiled =
                         editor.compile_state(p_idx, d_idx) == CompileState::Compiled;
-                    definition_json(prob.number, def, compiled)
+                    definition_json(prob.number, def, compiled, include_bodies)
                 })
                 .collect();
             let symbols: Vec<_> = prob
@@ -1338,14 +1814,17 @@ fn document_summary(editor: &Editor) -> serde_json::Value {
                         StoredSymbolKind::Value => ("value", None),
                         StoredSymbolKind::ExpressionFunction(p) => ("expression_function", Some(p)),
                     };
-                    serde_json::json!({
+                    let mut obj = serde_json::json!({
                         "name": sym.name,
                         "access": match sym.access { Access::Local => "local", Access::Private => "private", Access::Public => "public" },
                         "kind": kind,
                         "params": params,
                         "read_only": true,
-                        "value": sym.value,
-                    })
+                    });
+                    if include_bodies && let Some(map) = obj.as_object_mut() {
+                        map.insert("value".into(), serde_json::Value::String(sym.value.clone()));
+                    }
+                    obj
                 })
                 .collect();
             serde_json::json!({
@@ -1364,6 +1843,95 @@ fn document_summary(editor: &Editor) -> serde_json::Value {
         "read_only": editor.document.read_only(),
         "problems": problems,
     })
+}
+
+fn check_name_conflict(
+    prob: &ti_tns::Problem,
+    ignore_def_idx: Option<usize>,
+    candidate_name: &str,
+) -> Result<(), String> {
+    let key = name_key(candidate_name);
+    if prob
+        .definitions
+        .iter()
+        .enumerate()
+        .any(|(i, d)| Some(i) != ignore_def_idx && name_key(&d.routine.name) == key)
+        || prob.symbols.iter().any(|s| name_key(&s.name) == key)
+    {
+        return Err(format!("Der Name '{candidate_name}' ist bereits vergeben"));
+    }
+    Ok(())
+}
+
+fn move_definition_slices(
+    defs: &mut Vec<ti_tns::Definition>,
+    states: &mut Vec<CompileState>,
+    from: usize,
+    one_based_pos: usize,
+) -> usize {
+    if defs.is_empty() || from >= defs.len() {
+        return from;
+    }
+    let to = one_based_pos.saturating_sub(1).min(defs.len() - 1);
+    if from == to {
+        return from;
+    }
+    let def = defs.remove(from);
+    defs.insert(to, def);
+    if from < states.len() {
+        let st = states.remove(from);
+        let st_to = to.min(states.len());
+        states.insert(st_to, st);
+    }
+    to
+}
+
+fn move_definition_in_problem(
+    editor: &mut Editor,
+    p_idx: usize,
+    from: usize,
+    one_based_pos: usize,
+) -> usize {
+    editor.sync_compile_states();
+    let Some(prob) = editor.document.problems.get_mut(p_idx) else {
+        return from;
+    };
+    let Some(states) = editor.compile_states.get_mut(p_idx) else {
+        return from;
+    };
+    move_definition_slices(&mut prob.definitions, states, from, one_based_pos)
+}
+
+fn compute_reorder_permutation(
+    defs: &[ti_tns::Definition],
+    order: &[String],
+) -> Result<Vec<usize>, String> {
+    let mut perm = Vec::with_capacity(order.len());
+    let mut seen = vec![false; defs.len()];
+    for name in order {
+        let key = name_key(name);
+        let Some(pos) = defs.iter().position(|d| name_key(&d.routine.name) == key) else {
+            return Err(format!("Unbekannte Definition '{name}' in 'order'"));
+        };
+        if seen[pos] {
+            return Err(format!("Definition '{name}' kommt mehrfach in 'order' vor"));
+        }
+        seen[pos] = true;
+        perm.push(pos);
+    }
+    let missing: Vec<&str> = defs
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !seen[*i])
+        .map(|(_, d)| d.routine.name.as_str())
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "In 'order' fehlen noch Definitionen: {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(perm)
 }
 
 #[cfg(test)]
@@ -1415,6 +1983,7 @@ mod tests {
 
         let (read_unsaved, _) = app.handle_live_request(BridgeRequest::ReadDocument {
             document: Some("kegel".into()),
+            include_bodies: None,
         });
         assert!(read_unsaved.ok);
         assert!(
@@ -1481,6 +2050,7 @@ mod tests {
             params: Some(vec!["rad1".into()]),
             body: "Return 2*rad1".into(),
             save: None,
+            position: None,
         });
         assert!(plain_up.ok, "{:?}", plain_up.error);
 
@@ -1520,6 +2090,7 @@ mod tests {
             params: Some(vec!["rad1".into()]),
             body: "Return rad1+1".into(),
             save: None,
+            position: None,
         });
         assert!(added_broken.ok);
         let (saved_single, _) = app.handle_live_request(BridgeRequest::SaveDocument {
@@ -1574,6 +2145,7 @@ mod tests {
 
         let (read_direct, _) = app.handle_live_request(BridgeRequest::ReadDocument {
             document: Some(direct_path.display().to_string()),
+            include_bodies: None,
         });
         assert!(read_direct.ok);
         assert_eq!(read_direct.data["name"], "direkt.tns");
@@ -1637,6 +2209,7 @@ mod tests {
                 params: None,
                 body: format!("Request \"W\",{bad_var}\nDisp {bad_var}"),
                 save: None,
+                position: None,
             });
             assert!(!bad.ok, "expected '{bad_var}' to be rejected via MCP");
         }
@@ -1689,11 +2262,21 @@ mod tests {
         assert!(created_draft.ok, "{:?}", created_draft.error);
 
         // 3. List callable programs lists both saved library and temporary draft
-        let (listed, _) = app.handle_live_request(BridgeRequest::ListCallablePrograms);
+        let (listed, _) = app.handle_live_request(BridgeRequest::ListCallablePrograms {
+            document: None,
+        });
         assert!(listed.ok, "{:?}", listed.error);
         let programs = listed.data["programs"].as_array().unwrap();
         assert!(programs.iter().any(|p| p["document"] == "skizze.tns" && p["name"] == "zylinder"));
         assert!(programs.iter().any(|p| p["document"] == "geometrie.tns" && p["name"] == "flaeche"));
+
+        let (listed_filtered, _) = app.handle_live_request(BridgeRequest::ListCallablePrograms {
+            document: Some("geometrie.tns".into()),
+        });
+        assert!(listed_filtered.ok);
+        let filtered = listed_filtered.data["programs"].as_array().unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0]["name"], "flaeche");
 
         // 4. Evaluate cross-library + CAS expression with use_session: true
         let (run_res, _) = app.handle_live_request(BridgeRequest::RunExpression {
@@ -1758,5 +2341,155 @@ mod tests {
         assert_eq!(server["args"], serde_json::json!(["mcp"]));
         let expected_home = crate::editor::display_path(&dir.path().canonicalize().unwrap());
         assert_eq!(server["env"]["TI_RESPIRE_HOME"], expected_home);
+    }
+
+    #[test]
+    fn live_batch_delete_reorder_position_and_compact_read_with_undo() {
+        let lib = tempfile::tempdir().unwrap();
+        let mut app = App::test_app(lib.path());
+
+        let (created, _) = app.handle_live_request(BridgeRequest::CreateDocument {
+            name: "raum".into(),
+            path: None,
+            subfolder: None,
+            save: Some(true),
+            definitions: vec![
+                RoutineSpec {
+                    name: "hilf1".into(),
+                    params: vec![],
+                    kind: Kind::Program,
+                    access: Access::Private,
+                    body: "Disp \"h\"".into(),
+                },
+                RoutineSpec {
+                    name: "orb1".into(),
+                    params: vec![],
+                    kind: Kind::Program,
+                    access: Access::Public,
+                    body: "Disp \"o1\"".into(),
+                },
+            ],
+        });
+        assert!(created.ok, "{:?}", created.error);
+
+        // Compact read_document omits bodies
+        let (compact, _) = app.handle_live_request(BridgeRequest::ReadDocument {
+            document: Some("raum".into()),
+            include_bodies: Some(false),
+        });
+        assert!(compact.ok);
+        let defs = compact.data["problems"][0]["definitions"].as_array().unwrap();
+        assert_eq!(defs.len(), 2);
+        assert!(defs[0].get("body").is_none());
+
+        // Atomic batch failure leaves document untouched
+        let (bad_batch, _) = app.handle_live_request(BridgeRequest::BatchUpsertDefinitions {
+            document: Some("raum".into()),
+            problem: None,
+            definitions: vec![
+                BatchRoutineUpdate {
+                    problem: None,
+                    name: "orb1".into(),
+                    new_name: None,
+                    kind: None,
+                    access: None,
+                    params: None,
+                    body: "Disp \"changed\"".into(),
+                    position: None,
+                },
+                BatchRoutineUpdate {
+                    problem: None,
+                    name: "badx".into(),
+                    new_name: None,
+                    kind: None,
+                    access: None,
+                    params: None,
+                    body: "Local x\nDisp x".into(),
+                    position: None,
+                },
+            ],
+            save: None,
+        });
+        assert!(!bad_batch.ok);
+        assert_eq!(
+            app.editors[0].document.problems[0].definitions[1].routine.body,
+            "Disp \"o1\""
+        );
+
+        // Successful batch + single-step undo
+        let (ok_batch, _) = app.handle_live_request(BridgeRequest::BatchUpsertDefinitions {
+            document: Some("raum".into()),
+            problem: None,
+            definitions: vec![
+                BatchRoutineUpdate {
+                    problem: None,
+                    name: "orb1".into(),
+                    new_name: None,
+                    kind: None,
+                    access: None,
+                    params: None,
+                    body: "Disp \"Orbit\"".into(),
+                    position: None,
+                },
+                BatchRoutineUpdate {
+                    problem: None,
+                    name: "orb2".into(),
+                    new_name: None,
+                    kind: Some(Kind::Program),
+                    access: Some(Access::Public),
+                    params: None,
+                    body: "Disp \"Orbit 2\"".into(),
+                    position: Some(1),
+                },
+            ],
+            save: None,
+        });
+        assert!(ok_batch.ok, "{:?}", ok_batch.error);
+        assert_eq!(ok_batch.data["updated"], 2);
+        assert_eq!(ok_batch.data["created"], 1);
+        assert_eq!(ok_batch.data["modified"], 1);
+        assert_eq!(
+            app.editors[0].document.problems[0].definitions[0].routine.name,
+            "orb2"
+        );
+
+        // Undo entire batch in one step
+        let _ = app.update(Message::UndoAiActivity);
+        assert_eq!(app.editors[0].document.problems[0].definitions.len(), 2);
+        assert_eq!(
+            app.editors[0].document.problems[0].definitions[1].routine.body,
+            "Disp \"o1\""
+        );
+
+        // Reorder and delete with save: true
+        let (reordered, _) = app.handle_live_request(BridgeRequest::ReorderDefinitions {
+            document: Some("raum".into()),
+            problem: None,
+            order: vec!["orb1".into(), "hilf1".into()],
+            save: Some(false),
+        });
+        assert!(reordered.ok, "{:?}", reordered.error);
+        assert_eq!(
+            reordered.data["order"],
+            serde_json::json!(["orb1", "hilf1"])
+        );
+
+        let (deleted, _) = app.handle_live_request(BridgeRequest::DeleteDefinition {
+            document: Some("raum".into()),
+            problem: None,
+            name: "hilf1".into(),
+            save: Some(true),
+        });
+        assert!(deleted.ok, "{:?}", deleted.error);
+        assert_eq!(deleted.data["deleted"], true);
+        assert_eq!(deleted.data["remaining_definitions"], 1);
+
+        let disk_doc = Document::open(std::fs::read(lib.path().join("raum.tns")).unwrap()).unwrap();
+        assert_eq!(disk_doc.problems[0].definitions.len(), 1);
+        assert_eq!(disk_doc.problems[0].definitions[0].routine.name, "orb1");
+
+        // Undo delete restores hilf1 in editor
+        let _ = app.update(Message::UndoAiActivity);
+        assert_eq!(app.editors[0].document.problems[0].definitions.len(), 2);
     }
 }

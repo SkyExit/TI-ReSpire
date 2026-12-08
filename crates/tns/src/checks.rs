@@ -299,3 +299,74 @@ fn encode_selected_compiles_only_requested_definition_and_preserves_uncompiled_e
         "Return x+20"
     );
 }
+
+#[test]
+fn delete_and_reorder_definitions_preserve_foreign_cards_and_symbols() {
+    let mut base_doc = Document::new();
+    for (name, body) in [
+        ("alpha", "Return 1"),
+        ("beta", "Return 2"),
+        ("gamma", "Return 3"),
+    ] {
+        base_doc.problems[0]
+            .add_definition(Routine {
+                name: name.into(),
+                params: vec![],
+                kind: ti_basic::Kind::Function,
+                access: Access::Public,
+                body: body.into(),
+            })
+            .unwrap();
+    }
+    let encoded_base = base_doc.encode("libtest").unwrap();
+
+    // Inject a non-program symbol and a foreign card into Problem1.xml
+    let archive = crate::container::Archive::read(Arc::from(encoded_base)).unwrap();
+    let idx = archive.path("Problem1.xml").unwrap();
+    let p1_xml = String::from_utf8(archive.payload(idx).unwrap()).unwrap();
+    let foreign_card = r#"<card clay="0" h1="10000" h2="10000" w1="10000" w2="10000"><isDummyCard>0</isDummyCard><flag>0</flag><wdgt type="TI.Calculator" ver="1.0"><note>keep-me</note></wdgt></card>"#;
+    let stored_var = r#"<e t="1" f="65536"><n>const1</n><v>42</v></e>"#;
+    let patched_xml = p1_xml
+        .replace("<sym>", &format!("<sym>{stored_var}"))
+        .replace("</prob>", &format!("{foreign_card}</prob>"));
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("Problem1.xml".to_owned(), patched_xml.into_bytes());
+    let enriched_bytes = archive.write(map).unwrap();
+
+    let mut doc = Document::open(enriched_bytes).unwrap();
+    assert_eq!(doc.problems[0].definitions.len(), 3);
+    assert_eq!(doc.problems[0].symbols.len(), 1);
+    assert_eq!(doc.problems[0].foreign_pages, 1);
+
+    // Reorder: gamma, alpha, beta
+    doc.problems[0].reorder_definitions(&[2, 0, 1]).unwrap();
+    let reordered_bytes = doc.encode("libtest").unwrap();
+    let mut reopened = Document::open(reordered_bytes).unwrap();
+    let names: Vec<_> = reopened.problems[0]
+        .definitions
+        .iter()
+        .map(|d| d.routine.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["gamma", "alpha", "beta"]);
+    assert_eq!(reopened.problems[0].symbols.len(), 1);
+    assert_eq!(reopened.problems[0].symbols[0].name, "const1");
+    assert_eq!(reopened.problems[0].foreign_pages, 1);
+
+    // Delete middle definition ("alpha")
+    let removed = reopened.problems[0].remove_definition(1).unwrap();
+    assert_eq!(removed.routine.name, "alpha");
+    let deleted_bytes = reopened.encode("libtest").unwrap();
+    let final_doc = Document::open(deleted_bytes).unwrap();
+    let final_names: Vec<_> = final_doc.problems[0]
+        .definitions
+        .iter()
+        .map(|d| d.routine.name.as_str())
+        .collect();
+    assert_eq!(final_names, vec!["gamma", "beta"]);
+    assert_eq!(final_doc.problems[0].symbols.len(), 1);
+    assert_eq!(final_doc.problems[0].symbols[0].name, "const1");
+    assert_eq!(final_doc.problems[0].foreign_pages, 1);
+    let final_p1 = String::from_utf8(final_doc.entry("Problem1.xml").unwrap()).unwrap();
+    assert!(final_p1.contains("keep-me"));
+    assert!(!final_p1.contains("<n>alpha</n>"));
+}

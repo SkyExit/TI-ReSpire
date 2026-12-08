@@ -28,6 +28,24 @@ pub struct RoutineSpec {
     pub body: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchRoutineUpdate {
+    #[serde(default)]
+    pub problem: Option<usize>,
+    pub name: String,
+    #[serde(default)]
+    pub new_name: Option<String>,
+    #[serde(default)]
+    pub kind: Option<Kind>,
+    #[serde(default)]
+    pub access: Option<Access>,
+    #[serde(default)]
+    pub params: Option<Vec<String>>,
+    pub body: String,
+    #[serde(default)]
+    pub position: Option<usize>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum BridgeRequest {
@@ -50,6 +68,8 @@ pub enum BridgeRequest {
     },
     ReadDocument {
         document: Option<String>,
+        #[serde(default)]
+        include_bodies: Option<bool>,
     },
     GetDefinition {
         document: Option<String>,
@@ -65,6 +85,26 @@ pub enum BridgeRequest {
         access: Option<Access>,
         params: Option<Vec<String>>,
         body: String,
+        save: Option<bool>,
+        #[serde(default)]
+        position: Option<usize>,
+    },
+    BatchUpsertDefinitions {
+        document: Option<String>,
+        problem: Option<usize>,
+        definitions: Vec<BatchRoutineUpdate>,
+        save: Option<bool>,
+    },
+    DeleteDefinition {
+        document: Option<String>,
+        problem: Option<usize>,
+        name: String,
+        save: Option<bool>,
+    },
+    ReorderDefinitions {
+        document: Option<String>,
+        problem: Option<usize>,
+        order: Vec<String>,
         save: Option<bool>,
     },
     PatchDefinition {
@@ -98,7 +138,10 @@ pub enum BridgeRequest {
         #[serde(default)]
         use_session: Option<bool>,
     },
-    ListCallablePrograms,
+    ListCallablePrograms {
+        #[serde(default)]
+        document: Option<String>,
+    },
     ResetCalculator {
         #[serde(default)]
         angle_mode: Option<AngleMode>,
