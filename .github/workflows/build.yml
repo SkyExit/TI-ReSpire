@@ -83,12 +83,13 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed rust pkgconf glibc libxkbcommon libxkbcommon-x11 libx11 libxcb wayland fontconfig xdg-desktop-portal xdg-utils curl systemd
           useradd --create-home builder
-          mkdir -p /tmp/ti-respire
-          cp -a build-linux.sh Cargo.toml Cargo.lock crates packaging LICENSE NOTICE.md /tmp/ti-respire/
-          chown -R builder:builder /tmp/ti-respire
-          cd /tmp/ti-respire
+          build_dir=$(mktemp -d)
+          tar --exclude=./.git -cf - . | tar -xf - -C "$build_dir"
+          chown -R builder:builder "$build_dir"
+          cd "$build_dir"
           runuser -u builder -- cargo test --workspace --locked
           runuser -u builder -- ./build-linux.sh
+          pacman -Qp .dist/*.pkg.tar.zst
           mkdir -p "$GITHUB_WORKSPACE/.dist"
           cp .dist/*.pkg.tar.zst "$GITHUB_WORKSPACE/.dist/"
       - uses: actions/upload-artifact@v4
@@ -113,7 +114,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: ${{ runner.temp }}/ti-respire-artifacts
-      - name: Upload packages to the draft release
+      - name: Upload packages to GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

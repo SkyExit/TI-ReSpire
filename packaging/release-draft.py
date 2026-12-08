@@ -56,14 +56,23 @@ def upload_release(directory):
         for package in json.loads(metadata)["packages"]
         if package["name"] == "ti-respire"
     )
+    # The Quickfix trailer publishes a release for this commit without a version bump.
+    quickfix = subprocess.check_output(
+        ["git", "log", "-1", "--format=%(trailers:key=Quickfix,valueonly,unfold)"],
+        text=True,
+        encoding="utf-8",
+    ).strip() == "yes"
     packages, release_names = stage_packages(directory, version)
+    if quickfix and len(packages) != len(PACKAGE_FORMATS):
+        missing = sorted(release_names.difference(package.name for package in packages))
+        raise RuntimeError(f"Quickfix is missing required packages: {', '.join(missing)}")
     if not packages:
         print("No successful builds produced packages for the release.")
         return
 
     repository = f"repos/{os.environ['GH_REPO']}"
     commit = os.environ["GITHUB_SHA"]
-    tag = f"v{version}"
+    tag = f"v{version}+QF" if quickfix else f"v{version}"
     pages = gh_json("api", "--paginate", "--slurp", f"{repository}/releases?per_page=100")
     releases = [release for page in pages for release in page if release["tag_name"] == tag]
     if any(not release["draft"] for release in releases):
@@ -87,38 +96,41 @@ def upload_release(directory):
     if tag_refs and tag_refs[-1].split()[0] != commit:
         raise RuntimeError(f"{tag} is already tagged at a different commit")
 
-    notes = patchnotes_for(tag)
+    notes = "" if quickfix else patchnotes_for(tag)
+    notes_args = ["--notes", ""] if quickfix else ["--notes-file", "-"]
     date = datetime.now(ZoneInfo("Europe/Berlin")).date().isoformat()
     title = f"{tag} ({date})"
     if draft is None:
         args = [
             "gh", "release", "create", tag, "--draft", "--target", commit, "--title", title,
-            "--notes-file", "-",
+            *notes_args,
         ]
         if "-" in version.split("+", 1)[0]:
             args.append("--prerelease")
         subprocess.run([*args, *packages], input=notes, encoding="utf-8", check=True)
-        return
-
-    edit_args = ["gh", "release", "edit", tag, "--notes-file", "-"]
-    if refresh_draft:
-        # Remove packages for the previous commit before changing the draft's target.
-        for asset in draft["assets"]:
-            if asset["name"] in release_names:
-                subprocess.run(
-                    ["gh", "api", "--method", "DELETE", f"{repository}/releases/assets/{asset['id']}"],
-                    check=True,
-                )
-        edit_args.extend(["--target", commit, "--title", title])
     else:
-        uploaded = {asset["name"] for asset in draft["assets"] if asset["state"] == "uploaded"}
-        packages = [package for package in packages if package.name not in uploaded]
+        edit_args = ["gh", "release", "edit", tag, *notes_args]
+        if refresh_draft:
+            # Remove packages for the previous commit before changing the draft's target.
+            for asset in draft["assets"]:
+                if asset["name"] in release_names:
+                    subprocess.run(
+                        ["gh", "api", "--method", "DELETE", f"{repository}/releases/assets/{asset['id']}"],
+                        check=True,
+                    )
+            edit_args.extend(["--target", commit, "--title", title])
+        else:
+            uploaded = {asset["name"] for asset in draft["assets"] if asset["state"] == "uploaded"}
+            packages = [package for package in packages if package.name not in uploaded]
 
-    if refresh_draft or (draft.get("body") or "").strip() != notes:
-        subprocess.run(edit_args, input=notes, encoding="utf-8", check=True)
+        if refresh_draft or (draft.get("body") or "").strip() != notes:
+            subprocess.run(edit_args, input=notes, encoding="utf-8", check=True)
 
-    if packages:
-        subprocess.run(["gh", "release", "upload", tag, "--clobber", *packages], check=True)
+        if packages:
+            subprocess.run(["gh", "release", "upload", tag, "--clobber", *packages], check=True)
+
+    if quickfix:
+        subprocess.run(["gh", "release", "edit", tag, "--draft=false"], check=True)
 
 
 if __name__ == "__main__":
