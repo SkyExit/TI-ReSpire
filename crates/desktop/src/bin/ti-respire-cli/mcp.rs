@@ -193,6 +193,9 @@ fn call_tool(data: &AppData, offline_session: &mut Session, name: &str, args: Va
     if let Some(live_result) = bridge::send(data, request.clone()) {
         return match live_result {
             Ok(resp) => response_to_mcp(resp, "live"),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => mcp_tool_error(&format!(
+                "Die lokale Verbindung zur TI-ReSpire-Oberfläche über 127.0.0.1 wurde verweigert ({err}). Starte den Server über die MCP-Einstellungen des lokalen Clients auf demselben Gerät wie die Oberfläche."
+            )),
             Err(err) => mcp_tool_error(&format!("Live-Bridge-Fehler: {err}")),
         };
     }
@@ -500,7 +503,7 @@ fn execute_offline(
                     "variables": variables,
                     "user_routines": user_routines,
                 },
-                "hint": "The TI-ReSpire desktop app is closed. File operations run directly on disk with a persistent offline calculator session."
+                "hint": "The desktop bridge is unavailable. File operations run directly on disk with a persistent offline calculator session."
             }))
         }
         BridgeRequest::ListLibrary { subfolder } => {
@@ -526,7 +529,14 @@ fn execute_offline(
                 .collect();
             Ok(json!({ "folder": dir.display().to_string(), "entries": entries }))
         }
-        BridgeRequest::OpenDocument { path } | BridgeRequest::ReadDocument { document: Some(path) } => {
+        BridgeRequest::OpenDocument { path } => {
+            let resolved = resolve_offline_path(library.as_ref(), &path, None)?;
+            let doc = open_doc(&resolved)?;
+            let mut summary = offline_doc_json(&resolved, &doc);
+            summary["opened_in_editor"] = json!(false);
+            Ok(summary)
+        }
+        BridgeRequest::ReadDocument { document: Some(path) } => {
             let resolved = resolve_offline_path(library.as_ref(), &path, None)?;
             let doc = open_doc(&resolved)?;
             Ok(offline_doc_json(&resolved, &doc))
@@ -1076,7 +1086,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "open_document",
-            "description": "Opens a local .tns file in the running TI-ReSpire editor and returns its problems and definitions.",
+            "description": "Opens a local .tns file in the running TI-ReSpire editor and returns its problems and definitions. In offline mode it reads the file from disk. Check 'opened_in_editor' to verify the tab was opened or activated.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1317,6 +1327,18 @@ mod tests {
         );
         assert_eq!(created["isError"], false);
         assert!(lib.path().join("mathe.tns").is_file());
+
+        let opened = call_tool(
+            &data,
+            &mut session,
+            "open_document",
+            json!({ "path": "mathe.tns" }),
+        );
+        assert_eq!(opened["isError"], false);
+        let summary: Value =
+            serde_json::from_str(opened["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(summary["mode"], "offline");
+        assert_eq!(summary["opened_in_editor"], false);
 
         let patched = call_tool(
             &data,

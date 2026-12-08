@@ -27,7 +27,9 @@ On Windows, TI-ReSpire uses the existing WinUSB binding. Close TI-Nspire Student
 
 ## MCP integration
 
-TI-ReSpire provides a local MCP server through `ti-respire-cli mcp`. In the desktop app, select **MCP-Connector** and copy the configuration into your MCP client. While TI-ReSpire is running, the server opens and edits documents live (creating unsaved drafts by default unless `save: true` or `save_document` is called) and lets LLMs live-test all saved `.tns` libraries, stored tables/expression functions, open temporary drafts, interactive `Request`/`RequestStr` programs (`inputs`), and persistent CAS calculator sessions (`run_expression` with `use_session: true`, `list_callable_programs`, `reset_calculator`). When the desktop app is closed, all file, CAS, and session tools continue to work offline. The server also exposes the complete CAS & testing documentation as the MCP resource `ti-respire://docs/cas-reference` — see [MCP & CAS reference](docs/MCP.md).
+TI-ReSpire provides a local MCP server through `ti-respire-cli mcp`. When the desktop app starts and finds a local Codex profile, it adds the server if the entry is missing. Restart Codex if it was already open. Use **MCP-Connector → In Codex einrichten** to create or repair the entry manually, or **JSON kopieren** for other local MCP clients. The configuration includes the installed CLI path and the desktop app's data directory.
+
+While TI-ReSpire is running, the server opens and edits documents live and lets clients test library routines, interactive programs, and CAS sessions. With the app closed, file and CAS tools continue to work offline. See the [MCP and CAS reference](docs/MCP.md) for the tool list and live connection checks.
 
 ## Development and testing
 

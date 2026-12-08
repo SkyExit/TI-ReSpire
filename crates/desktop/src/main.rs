@@ -10,6 +10,7 @@ mod icon;
 mod listing;
 mod math;
 mod mcp_bridge;
+mod mcp_setup;
 mod perf;
 mod ui;
 mod ui_calculator;

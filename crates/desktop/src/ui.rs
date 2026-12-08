@@ -189,7 +189,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     ];
     let base = container(main).style(move |_| container::background(p.bg));
     let output: Element<'_, Message> = match app.modal.as_ref() {
-        Some(modal) => stack![base, opaque(dialog(modal, p))].into(),
+        Some(modal) => stack![base, opaque(dialog(app, modal, p))].into(),
         None => base.into(),
     };
     if let Some(started) = started {
@@ -1217,7 +1217,7 @@ fn empty(
     .into()
 }
 
-fn dialog(modal: &Modal, p: Palette) -> Element<'_, Message> {
+fn dialog<'a>(app: &'a App, modal: &'a Modal, p: Palette) -> Element<'a, Message> {
     if let Modal::Update {
         release,
         busy,
@@ -1292,15 +1292,31 @@ fn dialog(modal: &Modal, p: Palette) -> Element<'_, Message> {
             .into();
     }
     if let Modal::McpInfo { copied } = modal {
-        let config = crate::mcp_bridge::mcp_config_json();
-        let status_label = "Aktiv (Live-Vorschau im Editor und Dateisystem)";
-        let body = column![
+        use crate::mcp_setup::Status;
+
+        let config = crate::mcp_setup::json_config(app.data.as_ref());
+        let (status_label, status_color) = if app.bridge_active {
+            ("Desktop-Bridge bereit", p.green)
+        } else {
+            ("Desktop-Bridge nicht erreichbar", p.muted)
+        };
+        let (setup_message, setup_label, can_install) = match &app.codex_setup {
+            Status::Idle => (None, "In Codex einrichten", app.data.is_some()),
+            Status::Installing => (None, "Wird eingerichtet …", false),
+            Status::Installed => (
+                Some(("Codex neu starten, um den Server zu laden.", p.green)),
+                "In Codex einrichten",
+                true,
+            ),
+            Status::Failed(error) => (Some((error.as_str(), p.text)), "Erneut versuchen", true),
+        };
+        let mut body = column![
             text("Lokaler MCP-Connector")
                 .font(SEMIBOLD)
                 .size(23)
                 .color(p.text),
-            text(status_label).size(13).color(p.green),
-            text("Trage diese Konfiguration in Claude Desktop, Gemini CLI / Antigravity oder ChatGPT Desktop ein. LLMs können damit .tns-Dateien und Entwürfe live bearbeiten sowie Programme und das CAS-System direkt im Rechner testen.")
+            text(status_label).size(13).color(status_color),
+            text("Richte den Server in Codex ein oder kopiere die Konfiguration für einen anderen lokalen MCP-Client.")
                 .size(13)
                 .color(p.muted),
             container(text(config).font(CODE).size(12).color(p.text))
@@ -1311,24 +1327,31 @@ fn dialog(modal: &Modal, p: Palette) -> Element<'_, Message> {
                     border: Border::default().width(1).rounded(6).color(p.border),
                     ..Default::default()
                 }),
+        ]
+        .spacing(10);
+        if let Some((message, color)) = setup_message {
+            body = body.push(text(message).size(13).color(color));
+        }
+        body = body.push(
             row![
-                Space::new().width(Length::Fill),
                 action("Schließen", Message::Files(File::CloseModal), false, p),
+                Space::new().width(Length::Fill),
                 action(
-                    if *copied {
-                        "Kopiert!"
-                    } else {
-                        "Konfiguration kopieren"
-                    },
+                    if *copied { "Kopiert!" } else { "JSON kopieren" },
                     Message::CopyMcpConfig,
+                    false,
+                    p,
+                ),
+                action_if(
+                    setup_label,
+                    can_install.then_some(Message::InstallCodexMcp),
                     true,
                     p,
                 ),
             ]
             .spacing(8)
             .padding([8, 0]),
-        ]
-        .spacing(10);
+        );
         let dialog = panel(body.padding(21), p.panel, p.border, 12).width(540);
         return container(dialog)
             .center_x(Length::Fill)
