@@ -9,6 +9,7 @@ mod highlight;
 mod i18n;
 mod icon;
 mod listing;
+mod live;
 mod math;
 mod mcp_bridge;
 mod numbers;

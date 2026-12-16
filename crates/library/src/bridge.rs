@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -155,6 +154,16 @@ pub enum BridgeRequest {
         path: Option<String>,
         #[serde(default)]
         routine: Option<String>,
+    },
+    GetLiveHandheld {
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        capture_if_idle: Option<bool>,
+        #[serde(default)]
+        include_image: Option<bool>,
+        #[serde(default)]
+        max_keys: Option<usize>,
     },
 }
 

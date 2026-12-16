@@ -8,7 +8,12 @@ mod xml;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use ti_basic::{Access, Diagnostic, Routine, compile, name_key, valid_library_name};
+use quick_xml::events::Event;
+use quick_xml::{Reader, escape};
+use ti_basic::{
+    Access, AngleMode, CalcMode, ComplexFormat, Diagnostic, Routine, compile, name_key,
+    valid_library_name,
+};
 
 use crate::container::Archive;
 use crate::program::Stored;
@@ -56,6 +61,179 @@ pub struct Definition {
     pub routine: Routine,
     pub read_only: bool,
     slot: Option<usize>,
+}
+
+/// One submitted row from a saved TI.Scratchpad widget.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SavedScratchpadCalculation {
+    pub problem: usize,
+    pub widget: usize,
+    pub input: String,
+    pub display_result: Option<String>,
+    pub full_result: Option<String>,
+    /// TI's serialized context codes. Their meanings are defined by the exporting TI-OS.
+    pub context: BTreeMap<String, String>,
+}
+
+/// Decoded TI-Nspire CAS evaluation settings from `<sp:ctxt>` or `Document.xml`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CalculatorSettings {
+    pub angle_mode: Option<AngleMode>,
+    pub calc_mode: Option<CalcMode>,
+    pub complex_format: Option<ComplexFormat>,
+}
+
+impl CalculatorSettings {
+    pub fn from_ti_codes(ang: Option<&str>, comp: Option<&str>, cplx: Option<&str>) -> Self {
+        Self {
+            angle_mode: match ang.map(str::trim) {
+                Some("1") => Some(AngleMode::Radian),
+                Some("2") => Some(AngleMode::Degree),
+                Some("3") => Some(AngleMode::Gradian),
+                _ => None,
+            },
+            calc_mode: match comp.map(str::trim) {
+                Some("1") => Some(CalcMode::Auto),
+                Some("2") => Some(CalcMode::Exact),
+                Some("3") => Some(CalcMode::Approx),
+                _ => None,
+            },
+            complex_format: match cplx.map(str::trim) {
+                Some("1") => Some(ComplexFormat::Real),
+                Some("2") => Some(ComplexFormat::Rectangular),
+                Some("3") => Some(ComplexFormat::Polar),
+                _ => None,
+            },
+        }
+    }
+
+    pub fn merge_over(&self, fallback: &Self) -> Self {
+        Self {
+            angle_mode: self.angle_mode.or(fallback.angle_mode),
+            calc_mode: self.calc_mode.or(fallback.calc_mode),
+            complex_format: self.complex_format.or(fallback.complex_format),
+        }
+    }
+}
+
+/// Full parsed entry from a Calculator / Scratchpad `<sp:erow>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalculatorRow {
+    pub problem: usize,
+    pub widget: usize,
+    pub input: String,
+    pub executed: Option<String>,
+    pub display_result: Option<String>,
+    pub full_result: Option<String>,
+    pub interactive_output: Vec<String>,
+    pub context: BTreeMap<String, String>,
+    pub settings: CalculatorSettings,
+}
+
+/// Exact Calculator state extracted from a `.tns` document (`TI.Scratchpad` widgets + `Document.xml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CalculatorSnapshot {
+    pub document_settings: CalculatorSettings,
+    pub effective_settings: CalculatorSettings,
+    pub pending_expression: String,
+    pub pending_cursor: Option<usize>,
+    pub rows: Vec<CalculatorRow>,
+}
+
+/// Extract plain-text formula/text and optional UTF-8 byte cursor position from a TI `<r2dtotree>` XML snippet.
+pub fn parse_r2dtotree(raw: &str) -> (String, Option<usize>) {
+    let mut reader = Reader::from_str(raw);
+    let mut out = String::new();
+    let mut cursor = None;
+    let mut skip_depth = 0usize;
+    let mut para_count = 0usize;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref tag)) => {
+                let local = tag.local_name();
+                if skip_depth > 0 || local.as_ref() == b"formatManager" {
+                    skip_depth += 1;
+                    continue;
+                }
+                if local.as_ref() == b"node" {
+                    for attr in tag.attributes().flatten() {
+                        if attr.key.as_ref() == b"name"
+                            && let Ok(val) = attr.unescape_value()
+                            && val == "1para"
+                        {
+                            if para_count > 0 && !out.is_empty() && !out.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            para_count += 1;
+                        }
+                    }
+                } else if local.as_ref() == b"cursor" {
+                    cursor = Some(out.len());
+                }
+            }
+            Ok(Event::Empty(ref tag)) => {
+                if skip_depth == 0 && tag.local_name().as_ref() == b"cursor" {
+                    cursor = Some(out.len());
+                }
+            }
+            Ok(Event::End(_)) => {
+                skip_depth = skip_depth.saturating_sub(1);
+            }
+            Ok(Event::Text(ref text)) => {
+                if skip_depth == 0
+                    && let Ok(raw_text) = std::str::from_utf8(text.as_ref())
+                {
+                    let decoded = escape::unescape(raw_text)
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| raw_text.to_owned());
+                    out.push_str(&normalize_calc_text(&decoded));
+                }
+            }
+            Ok(Event::GeneralRef(ref entity)) => {
+                if skip_depth == 0 {
+                    if let Ok(Some(ch)) = entity.resolve_char_ref() {
+                        let mut buf = [0u8; 4];
+                        out.push_str(&normalize_calc_text(ch.encode_utf8(&mut buf)));
+                    } else if let Ok(name) = std::str::from_utf8(entity.as_ref()) {
+                        match name {
+                            "lt" => out.push('<'),
+                            "gt" => out.push('>'),
+                            "amp" => out.push('&'),
+                            "apos" => out.push('\''),
+                            "quot" => out.push('"'),
+                            _ => {
+                                let raw_ent = format!("&{name};");
+                                let decoded = escape::unescape(&raw_ent)
+                                    .map(|s| s.into_owned())
+                                    .unwrap_or(raw_ent);
+                                out.push_str(&normalize_calc_text(&decoded));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+
+    (out, cursor)
+}
+
+fn normalize_calc_text(s: &str) -> String {
+    if !s.contains(['\u{2009}', '\u{f000}']) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\u{2009}' => out.push(' '),
+            '\u{f000}' => out.push('E'),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 #[derive(Debug)]
@@ -599,6 +777,192 @@ impl Document {
             .path(name)
             .ok_or(Error::Format("Der Eintrag fehlt"))?;
         self.archive.payload(index)
+    }
+
+    /// Create a minimal valid `.tns` document containing one Calculator (`TI.Scratchpad`) page.
+    pub fn new_calculator_tns() -> Result<Vec<u8>> {
+        let doc_xml = format!(
+            "{DECLARATION}<doc ver=\"1.0\"><properties><product>28</product><platform>2</platform><swver>6.3.0.119 SE CAS Win </swver></properties><settings><assessmentMode>0</assessmentMode><lastview>1</lastview><readOnlyMode>0</readOnlyMode><lang>de</lang><dfmt>0</dfmt><tfmt>0</tfmt><curr>0</curr><expf>1</expf><ddig>7</ddig><angf>2</angf><exapp>1</exapp><cplxf>1</cplxf><unit>1</unit><casAndExactMode>1</casAndExactMode><vectf>1</vectf><base>1</base></settings><cardIntendedData><cardIntendedWidth>320</cardIntendedWidth><cardIntendedHeight>217</cardIntendedHeight><cardIntendedDensity>125.000000</cardIntendedDensity></cardIntendedData><rights></rights><nps>1</nps><imgsize>0</imgsize></doc>"
+        );
+        let auth = "&lt;r2dtotree version=&quot;1&quot;&gt;&lt;node name=&quot;0el&quot;&gt;&lt;leaf name=&quot;0text&quot;&gt;&lt;cursor index=&quot;0&quot;/&gt;&lt;/leaf&gt;&lt;/node&gt;&lt;/r2dtotree&gt;";
+        let problem_xml = format!(
+            "{DECLARATION}<prob xmlns=\"urn:TI.Problem\" ver=\"1.0\" pbname=\"\"><sym></sym><card clay=\"0\" h1=\"10000\" h2=\"10000\" w1=\"10000\" w2=\"10000\"><isDummyCard>0</isDummyCard><flag>0</flag><wdgt xmlns:sp=\"urn:TI.Scratchpad\" type=\"TI.Scratchpad\" ver=\"1.0\"><sp:mFlags>0</sp:mFlags><sp:value>0</sp:value><sp:auth>{auth}</sp:auth></wdgt></card></prob>"
+        );
+        Archive::empty().write(BTreeMap::from([
+            ("Document.xml".into(), doc_xml.into_bytes()),
+            ("Problem1.xml".into(), problem_xml.into_bytes()),
+        ]))
+    }
+
+    /// Read exact Calculator rows, interactive output, settings, and pending expression from a `.tns` document.
+    pub fn calculator_snapshot(&self) -> Result<CalculatorSnapshot> {
+        let document_settings = self.document_settings();
+        let mut rows = Vec::new();
+        let mut pending_expression = String::new();
+        let mut pending_cursor = None;
+        let mut any_readable = false;
+        let mut any_failed = false;
+
+        for problem in &self.problems {
+            let Some(source) = &problem.source else {
+                if problem.read_only.is_some() {
+                    any_failed = true;
+                }
+                continue;
+            };
+            any_readable = true;
+            let mut widgets = Vec::new();
+            source.root.descendants("wdgt", &mut widgets);
+            for (index, widget) in widgets.into_iter().enumerate() {
+                if widget.attrs.get("type").map(String::as_str) != Some("TI.Scratchpad") {
+                    continue;
+                }
+                if let Ok(Some(auth_raw)) = widget.text(&source.xml, "auth") {
+                    let (parsed, cursor) = parse_r2dtotree(&auth_raw);
+                    let trimmed = parsed.trim_matches(['\r', '\n']);
+                    pending_cursor = cursor.map(|c| c.min(trimmed.len()));
+                    pending_expression = trimmed.to_owned();
+                }
+                for row in widget.children.iter().filter(|child| child.name == "erow") {
+                    let Some(input_raw) = row.text(&source.xml, "entr")? else {
+                        continue;
+                    };
+                    let input = normalize_calc_text(&input_raw);
+                    let executed = row
+                        .text(&source.xml, "exct")?
+                        .map(|s| normalize_calc_text(&s));
+                    let result = row.child("rslt");
+                    let display_result = result
+                        .map(|r| r.text(&source.xml, "disp"))
+                        .transpose()?
+                        .flatten()
+                        .map(|s| normalize_calc_text(&s));
+                    let full_result = result
+                        .map(|r| r.text(&source.xml, "full"))
+                        .transpose()?
+                        .flatten()
+                        .map(|s| normalize_calc_text(&s));
+                    let interactive_output = row
+                        .text(&source.xml, "intr")?
+                        .map(|raw| {
+                            let (text, _) = parse_r2dtotree(&raw);
+                            text.lines()
+                                .map(str::trim)
+                                .filter(|l| !l.is_empty())
+                                .map(str::to_owned)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    if result.is_none() && interactive_output.is_empty() {
+                        continue;
+                    }
+                    let context = row
+                        .child("ctxt")
+                        .map(|node| node.attrs.clone())
+                        .unwrap_or_default();
+                    let settings = CalculatorSettings::from_ti_codes(
+                        context.get("ang").map(String::as_str),
+                        context.get("comp").map(String::as_str),
+                        context.get("cplx").map(String::as_str),
+                    );
+                    rows.push(CalculatorRow {
+                        problem: problem.number,
+                        widget: index + 1,
+                        input,
+                        executed,
+                        display_result,
+                        full_result,
+                        interactive_output,
+                        context,
+                        settings,
+                    });
+                }
+            }
+        }
+
+        if !any_readable && any_failed {
+            return Err(Error::Unsupported("Problem-Schema"));
+        }
+
+        let effective_settings = rows
+            .last()
+            .map_or(document_settings, |r| r.settings.merge_over(&document_settings));
+
+        Ok(CalculatorSnapshot {
+            document_settings,
+            effective_settings,
+            pending_expression,
+            pending_cursor,
+            rows,
+        })
+    }
+
+    fn document_settings(&self) -> CalculatorSettings {
+        let Some(doc_xml) = &self.doc_xml else {
+            return CalculatorSettings::default();
+        };
+        let Ok(root) = xml::parse(doc_xml) else {
+            return CalculatorSettings::default();
+        };
+        let Some(settings) = root.child("settings") else {
+            return CalculatorSettings::default();
+        };
+        CalculatorSettings::from_ti_codes(
+            settings.text(doc_xml, "angf").ok().flatten().as_deref(),
+            settings.text(doc_xml, "exapp").ok().flatten().as_deref(),
+            settings.text(doc_xml, "cplxf").ok().flatten().as_deref(),
+        )
+    }
+
+    /// Read submitted rows for comparison with the handheld during live tests.
+    /// A saved document does not establish a live session or its pending entry.
+    pub fn saved_scratchpad_calculations(&self) -> Result<Vec<SavedScratchpadCalculation>> {
+        let mut calculations = Vec::new();
+        let mut any_readable = false;
+        let mut any_failed = false;
+        for problem in &self.problems {
+            let Some(source) = &problem.source else {
+                if problem.read_only.is_some() {
+                    any_failed = true;
+                }
+                continue;
+            };
+            any_readable = true;
+            let mut widgets = Vec::new();
+            source.root.descendants("wdgt", &mut widgets);
+            for (index, widget) in widgets.into_iter().enumerate() {
+                if widget.attrs.get("type").map(String::as_str) != Some("TI.Scratchpad") {
+                    continue;
+                }
+                for row in widget.children.iter().filter(|child| child.name == "erow") {
+                    let Some(result) = row.child("rslt") else {
+                        continue;
+                    };
+                    let input = row
+                        .text(&source.xml, "entr")?
+                        .ok_or(Error::Format("Scratchpad-Eingabe fehlt"))?;
+                    calculations.push(SavedScratchpadCalculation {
+                        problem: problem.number,
+                        widget: index + 1,
+                        input: normalize_calc_text(&input),
+                        display_result: result
+                            .text(&source.xml, "disp")?
+                            .map(|s| normalize_calc_text(&s)),
+                        full_result: result
+                            .text(&source.xml, "full")?
+                            .map(|s| normalize_calc_text(&s)),
+                        context: row
+                            .child("ctxt")
+                            .map(|node| node.attrs.clone())
+                            .unwrap_or_default(),
+                    });
+                }
+            }
+        }
+        if !any_readable && any_failed {
+            return Err(Error::Unsupported("Problem-Schema"));
+        }
+        Ok(calculations)
     }
 
     pub fn has_library(&self) -> bool {

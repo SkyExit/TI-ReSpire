@@ -131,7 +131,7 @@ fn handle_jsonrpc(data: &AppData, offline_session: &mut Session, msg: Value) -> 
                     "name": "ti-respire",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "Local TI-ReSpire MCP server with a built-in TI-Nspire CX II-T CAS engine for authoring, checking, and live-testing TI-Basic (.tns) documents and symbolic CAS expressions (identical on Windows and Linux). CAS capabilities in run_expression include: exact/approx/auto arithmetic & radicals, complex numbers (real/rectangular/polar), angles (radian/degree/gradian), algebra (expand, factor, cFactor, comDenom, propFrac, completeSquare, tExpand, tCollect, polyEval, | substitution incl. matrix polynomials p(x)|x=M), solvers (solve, cSolve, zeros/cZeros incl. variable lists, linSolve, nSolve, deSolve, inequalities, real power equations; approx(solve(..., x)) includes a controlled numerical fallback when symbolic solve fails on univariate transcendental equations), calculus (derivative/d, nDeriv, impDif, integral, nInt, arcLen, limit, taylor, ∑, ∏, fMin, fMax, tangentLine, normalLine), and linear algebra (det, ref, rref, simult, eigVl, eigVc, dotP, crossP, norm, trace, diag, subMat, augment, M^-1, M^T, M ± λ). All saved library .tns files (including stored string matrices & expression functions) and all open temporary drafts can be called directly (e.g. 'lib\\fn(...)'). LibPub is callable cross-document; LibPriv is allowed only within the same library or open drafts; Local is allowed in the active document or open drafts. Authoring & editing tools: use 'read_document' with 'include_bodies: false' for compact metadata inspection, 'batch_upsert_definitions' for atomic multi-routine edits with single-step undo, 'delete_definition' to remove routines, 'reorder_definitions' or 'upsert_definition' ('position') to order routines, and 'list_callable_programs' with optional 'document' filter. Supply Request/RequestStr answers via ordered 'inputs', use 'use_session: true' for stateful testing, and call 'reset_calculator' to clear session state. Variable naming rule: identifiers written into .tns documents must start with a letter and have 3 to 16 letters or digits (e.g. 'rad1', 'vk1'), whereas run_expression and check_syntax accept any valid TI-Basic/CAS name such as 'x' or 'y'. Conventions for Formula Libraries (unless the user requests otherwise): (1) no private helper subfunctions (LibPriv) — every program is self-contained; (2) consistent short topic prefix (e.g. idr_, rak_, orb_, ga_, thr_, lag_, geo_); (3) zero-argument LibPub programs (params: []) callable directly or via lib\\name(); (4) concise Disp \"...\" summary right after Local ...; (5) interactive Request \"Quantity [Unit]\", var for every variable; (6) allow entering x for any variable and solve directly via Disp approx(solve(FORMULA, x)); (7) keep code minimalist without unnecessary RequestStr/string parsing or boilerplate. Read resource 'ti-respire://docs/cas-reference' for full examples and syntax details."
+                "instructions": "Local TI-ReSpire MCP server with a built-in TI-Nspire CX II-T CAS engine for authoring, checking, and live-testing TI-Basic (.tns) documents and symbolic CAS expressions (identical on Windows and Linux), plus live handheld mirroring via 'get_live_handheld'. CAS capabilities in run_expression include: exact/approx/auto arithmetic & radicals, complex numbers (real/rectangular/polar), angles (radian/degree/gradian), algebra (expand, factor, cFactor, comDenom, propFrac, completeSquare, tExpand, tCollect, polyEval, | substitution incl. matrix polynomials p(x)|x=M), solvers (solve, cSolve, zeros/cZeros incl. variable lists, linSolve, nSolve, deSolve, inequalities, real power equations; approx(solve(..., x)) includes a controlled numerical fallback when symbolic solve fails on univariate transcendental equations), calculus (derivative/d, nDeriv, impDif, integral, nInt, arcLen, limit, taylor, ∑, ∏, fMin, fMax, tangentLine, normalLine), and linear algebra (det, ref, rref, simult, eigVl, eigVc, dotP, crossP, norm, trace, diag, subMat, augment, M^-1, M^T, M ± λ). All saved library .tns files (including stored string matrices & expression functions) and all open temporary drafts can be called directly (e.g. 'lib\\fn(...)'). LibPub is callable cross-document; LibPriv is allowed only within the same library or open drafts; Local is allowed in the active document or open drafts. Authoring & editing tools: use 'read_document' with 'include_bodies: false' for compact metadata inspection, 'batch_upsert_definitions' for atomic multi-routine edits with single-step undo, 'delete_definition' to remove routines, 'reorder_definitions' or 'upsert_definition' ('position') to order routines, and 'list_callable_programs' with optional 'document' filter. Live handheld inspection: call 'get_live_handheld' to read inputs, results, and settings stored in a Calculator document (such as '/live.tns') on a connected TI-Nspire CX II. Have the user save on the handheld with Ctrl+S. Pending input is returned when the file contains it. Set 'include_image: true' if you need a 320x240 screenshot. Supply Request/RequestStr answers via ordered 'inputs', use 'use_session: true' for stateful testing, and call 'reset_calculator' to clear session state. Variable naming rule: identifiers written into .tns documents must start with a letter and have 3 to 16 letters or digits (e.g. 'rad1', 'vk1'), whereas run_expression and check_syntax accept any valid TI-Basic/CAS name such as 'x' or 'y'. Conventions for Formula Libraries (unless the user requests otherwise): (1) no private helper subfunctions (LibPriv) — every program is self-contained; (2) consistent short topic prefix (e.g. idr_, rak_, orb_, ga_, thr_, lag_, geo_); (3) zero-argument LibPub programs (params: []) callable directly or via lib\\name(); (4) concise Disp \"...\" summary right after Local ...; (5) interactive Request \"Quantity [Unit]\", var for every variable; (6) allow entering x for any variable and solve directly via Disp approx(solve(FORMULA, x)); (7) keep code minimalist without unnecessary RequestStr/string parsing or boilerplate. Read resource 'ti-respire://docs/cas-reference' for full examples and syntax details."
             }))
         }
         "ping" => Ok(json!({})),
@@ -216,16 +216,29 @@ fn response_to_mcp(resp: BridgeResponse, mode: &str) -> Value {
     if !resp.ok {
         return mcp_tool_error(resp.error.as_deref().unwrap_or("Unbekannter Fehler"));
     }
+    let mut image_b64 = None;
     let payload = match resp.data {
         Value::Object(mut map) => {
             map.entry("mode").or_insert_with(|| Value::String(mode.into()));
+            if let Some(Value::String(b64)) = map.remove("image_png_base64") {
+                image_b64 = Some(b64);
+            }
             Value::Object(map)
         }
         other => json!({ "mode": mode, "result": other }),
     };
     let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+    let mut content = Vec::new();
+    if let Some(b64) = image_b64 {
+        content.push(json!({
+            "type": "image",
+            "data": b64,
+            "mimeType": "image/png"
+        }));
+    }
+    content.push(json!({ "type": "text", "text": text }));
     json!({
-        "content": [{ "type": "text", "text": text }],
+        "content": content,
         "isError": false
     })
 }
@@ -545,6 +558,12 @@ fn tool_to_request(name: &str, args: &Value) -> Result<BridgeRequest, String> {
             path: str_opt("path"),
             routine: str_opt("routine"),
         }),
+        "get_live_handheld" => Ok(BridgeRequest::GetLiveHandheld {
+            path: str_opt("path"),
+            capture_if_idle: bool_opt("capture_if_idle"),
+            include_image: bool_opt("include_image"),
+            max_keys: usize_opt("max_keys"),
+        }),
         _ => Err(format!("Unbekanntes Tool: {name}")),
     }
 }
@@ -577,6 +596,7 @@ fn execute_offline(
                 "version": env!("CARGO_PKG_VERSION"),
                 "library_root": library.as_ref().map(|l| l.root().display().to_string()),
                 "open_documents": [],
+                "handheld_scratchpad": { "status": "desktop_required" },
                 "calculator": {
                     "settings": offline_session.settings,
                     "variables": variables,
@@ -1265,7 +1285,148 @@ fn execute_offline(
                 "compiled": compiled_names,
             }))
         }
+        BridgeRequest::GetLiveHandheld {
+            path,
+            capture_if_idle,
+            include_image,
+            max_keys: _,
+        } => {
+            if !capture_if_idle.unwrap_or(true) {
+                return Ok(json!({
+                    "status": "desktop_required",
+                    "source": "device_tns",
+                    "watched_path": path.unwrap_or_else(|| "/live.tns".into()),
+                    "pending_expression": "",
+                    "calculations": [],
+                    "recent_keys": [],
+                    "note": "Start TI-ReSpire desktop Live Calculator or omit capture_if_idle=false to read the Calculator .tns document over USB."
+                }));
+            }
+            let target_str = path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("/live.tns");
+            let target_path = ti_usb::DevicePath::parse(target_str).map_err(|e| e.to_string())?;
+            let devices = ti_usb::devices().map_err(|e| e.to_string())?;
+            let Some(device) = devices.into_iter().next() else {
+                return Ok(json!({ "status": "disconnected" }));
+            };
+            let mut session = device.open().map_err(|e| e.to_string())?;
+            let os = session.info().ok().map(|info| info.os);
+            let available_files: Vec<String> = session
+                .list(&ti_usb::DevicePath::root())
+                .map(|entries| {
+                    entries
+                        .into_iter()
+                        .filter(|e| !e.folder && e.path.name().to_ascii_lowercase().ends_with(".tns"))
+                        .map(|e| e.path.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut obj = match session.stat(&target_path) {
+                Err(ti_usb::Error::Missing(_)) => json!({
+                    "status": "missing_document",
+                    "source": "device_tns",
+                    "device": device.label(),
+                    "os": os,
+                    "transport": "sync_0x4060",
+                    "watched_path": target_path.to_string(),
+                    "available_files": available_files,
+                    "missing_on_device": true,
+                    "pending_expression": "",
+                    "calculations": [],
+                    "recent_keys": [],
+                    "note": "The watched .tns document was not found on the handheld. Create live.tns in Live Calculator or pass an existing path from available_files."
+                }),
+                Err(err) => return Err(err.to_string()),
+                Ok(entry) => {
+                    let bytes = session.download(&target_path).map_err(|e| e.to_string())?;
+                    let doc = Document::open(bytes).map_err(|e| e.to_string())?;
+                    let snap = doc.calculator_snapshot().map_err(|e| e.to_string())?;
+                    let calcs: Vec<_> = snap
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, r)| {
+                            json!({
+                                "index": idx + 1,
+                                "problem": r.problem,
+                                "widget": r.widget,
+                                "input": r.input,
+                                "executed": r.executed,
+                                "display_result": r.display_result,
+                                "full_result": r.full_result,
+                                "interactive_output": r.interactive_output,
+                                "settings": {
+                                    "angle_mode": r.settings.angle_mode,
+                                    "calc_mode": r.settings.calc_mode,
+                                    "complex_format": r.settings.complex_format,
+                                },
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "status": "synced",
+                        "source": "device_tns",
+                        "device": device.label(),
+                        "os": os,
+                        "transport": "sync_0x4060",
+                        "watched_path": target_path.to_string(),
+                        "available_files": available_files,
+                        "missing_on_device": false,
+                        "file_size": entry.size,
+                        "settings": {
+                            "angle_mode": snap.effective_settings.angle_mode,
+                            "calc_mode": snap.effective_settings.calc_mode,
+                            "complex_format": snap.effective_settings.complex_format,
+                        },
+                        "pending_expression": snap.pending_expression,
+                        "pending_cursor": snap.pending_cursor,
+                        "calculations": calcs,
+                        "recent_keys": [],
+                        "note": "Exact Calculator state read on-demand over 0x4060 from the handheld .tns document."
+                    })
+                }
+            };
+
+            if include_image.unwrap_or(false) {
+                let frame = session.screenshot().map_err(|e| e.to_string())?;
+                let png = frame.to_png();
+                if let Some(map) = obj.as_object_mut() {
+                    map.insert("width".into(), json!(frame.width));
+                    map.insert("height".into(), json!(frame.height));
+                    map.insert("image_png_base64".into(), json!(base64_encode_bytes(&png)));
+                }
+            }
+            Ok(obj)
+        }
     }
+}
+
+fn base64_encode_bytes(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn resolve_offline_path(
@@ -1528,7 +1689,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "get_workspace_status",
-            "description": "Reports whether the TI-ReSpire desktop app is running (live vs. offline), which library folder is active, which documents are open, and the current calculator session state (settings, stored variables, and inline-defined user_routines).",
+            "description": "Reports the desktop bridge mode, active library folder, open documents, local calculator session (settings, variables, and routines), and the physical handheld's Scratchpad availability.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -1777,6 +1938,19 @@ fn tool_definitions() -> Value {
                     "routine": { "type": "string", "description": "Optional function or program name to compile individually." }
                 }
             }
+        },
+        {
+            "name": "get_live_handheld",
+            "description": "Reads the saved Calculator state from the watched .tns document (e.g. '/live.tns') on the connected TI-Nspire CX II, including submitted inputs, display/full results, interactive output, stored settings, and any pending expression serialized in the file. The handheld user saves with Ctrl+S. Pass an explicit 'path' to fetch the saved file on demand, or set 'include_image' to true to also request a 320x240 display screenshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional device path of the .tns Calculator document to read (defaults to the currently watched document, initially '/live.tns')." },
+                    "capture_if_idle": { "type": "boolean", "description": "If live sync is idle, fetch the .tns document (or screenshot when include_image is true) on demand over USB. Defaults to true." },
+                    "include_image": { "type": "boolean", "description": "Include a lossless 320x240 PNG display image in the MCP response. Defaults to false." },
+                    "max_keys": { "type": "integer", "minimum": 0, "maximum": 100, "description": "Maximum number of recent keypress events to include when display streaming is enabled. Defaults to 20." }
+                }
+            }
         }
     ])
 }
@@ -1841,7 +2015,7 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
         )
         .unwrap();
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 16);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 17);
 
         let created = call_tool(
             &data,
@@ -2396,5 +2570,52 @@ mod tests {
             .map(|d| d.routine.name.as_str())
             .collect();
         assert_eq!(names, vec!["rak_schub", "rak_isp"]);
+    }
+
+    #[test]
+    fn get_live_handheld_defaults_to_expression_mirror_without_image() {
+        let home = tempfile::tempdir().unwrap();
+        let data = AppData::open(home.path().to_path_buf()).unwrap();
+        let mut session = Session::new();
+
+        let res = call_tool(
+            &data,
+            &mut session,
+            "get_live_handheld",
+            json!({ "capture_if_idle": false }),
+        );
+        assert_eq!(res["isError"], false, "{res:?}");
+        let content = res["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], "text");
+        let parsed: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["status"], "desktop_required");
+        assert_eq!(parsed["source"], "device_tns");
+        assert_eq!(parsed["watched_path"], "/live.tns");
+        assert_eq!(parsed["pending_expression"], "");
+        assert!(parsed["calculations"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn response_to_mcp_splits_image_png_base64_into_native_image_content_block() {
+        let resp = BridgeResponse::ok(json!({
+            "status": "streaming",
+            "width": 320,
+            "height": 240,
+            "recent_keys": ["1", "+", "2"],
+            "image_png_base64": "iVBORw0KGgo="
+        }));
+        let mcp = response_to_mcp(resp, "live");
+        assert_eq!(mcp["isError"], false);
+        let content = mcp["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["mimeType"], "image/png");
+        assert_eq!(content[0]["data"], "iVBORw0KGgo=");
+        assert_eq!(content[1]["type"], "text");
+        let text_json: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+        assert!(text_json.get("image_png_base64").is_none());
+        assert_eq!(text_json["mode"], "live");
+        assert_eq!(text_json["status"], "streaming");
     }
 }

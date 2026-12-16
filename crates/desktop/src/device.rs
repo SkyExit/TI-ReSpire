@@ -24,8 +24,10 @@ impl App {
         };
         let folder = self.device_folder.clone();
         let wanted_info = self.device_info.is_none();
+        let usb_gate = self.usb_gate.clone();
         self.usb_busy = true;
         Task::future(blocking::unblock(move || {
+            let _usb_guard = usb_gate.acquire_file_op();
             let id = device.id();
             let result = (|| {
                 let mut session = device.open()?;
@@ -71,9 +73,11 @@ impl App {
             return Task::none();
         };
         let data = self.data.clone();
+        let usb_gate = self.usb_gate.clone();
         self.usb_busy = true;
         self.file_busy = true;
         Task::future(blocking::unblock(move || {
+            let _usb_guard = usb_gate.acquire_file_op();
             let result = (|| {
                 let mut session = device.open().map_err(usb_error)?;
                 let bytes = session.download(&path).map_err(usb_error)?;
@@ -119,8 +123,10 @@ impl App {
                 return Task::none();
             }
         };
+        let usb_gate = self.usb_gate.clone();
         self.usb_busy = true;
         Task::future(blocking::unblock(move || {
+            let _usb_guard = usb_gate.acquire_file_op();
             let result = (|| {
                 let mut session = device.open()?;
                 session.mkdir(&path)?;
@@ -181,12 +187,14 @@ impl App {
         });
 
         self.flush_autosave_now();
+        let usb_gate = self.usb_gate.clone();
         if matching_device.is_some() {
             self.usb_busy = true;
         }
         self.file_busy = true;
 
         Task::future(blocking::unblock(move || {
+            let _usb_guard = matching_device.as_ref().map(|_| usb_gate.acquire_file_op());
             let result = (|| -> Result<DeviceSavedOutcome, SaveFailure> {
                 let file_name = target.name().to_owned();
                 let name = stem(Path::new(&file_name));
@@ -349,9 +357,11 @@ impl App {
             _ => (None, None),
         };
         self.flush_autosave_now();
+        let usb_gate = self.usb_gate.clone();
         self.usb_busy = true;
         self.file_busy = true;
         Task::future(blocking::unblock(move || {
+            let _usb_guard = usb_gate.acquire_file_op();
             let result = (|| -> Result<Upload, SaveFailure> {
                 let name = stem(Path::new(&file_name));
                 if library && folder == DevicePath::library() && !ti_basic::valid_library_name(&name)

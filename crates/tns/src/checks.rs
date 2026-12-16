@@ -4,6 +4,123 @@ use ti_basic::{Access, Routine};
 
 use super::*;
 
+#[test]
+fn reads_saved_scratchpad_rows_in_order_and_leaves_pending_entries_out() {
+    let problem_xml = r#"<prob xmlns="urn:TI.Problem" ver="1.0"><card>
+        <wdgt type="TI.Notepad"/>
+        <wdgt type="TI.Scratchpad" ver="1.0" xmlns:sp="urn:TI.Scratchpad">
+          <sp:erow><sp:entr>14+3</sp:entr><sp:rslt><sp:disp>17</sp:disp></sp:rslt><sp:ctxt ang="1" comp="1"/></sp:erow>
+          <sp:erow><sp:entr>ans*2</sp:entr><sp:rslt><sp:disp>34</sp:disp><sp:full>34</sp:full></sp:rslt></sp:erow>
+          <sp:erow><sp:entr>sin(</sp:entr></sp:erow>
+          <sp:erow><sp:entr>&quot;x&amp;y&quot;</sp:entr><sp:rslt><sp:disp>&quot;x&amp;y&quot;</sp:disp></sp:rslt></sp:erow>
+        </wdgt>
+      </card></prob>"#;
+    let bytes = Archive::empty()
+        .write(BTreeMap::from([
+            (
+                "Document.xml".into(),
+                format!("{DECLARATION}<doc ver=\"1.0\"><nps>1</nps></doc>").into_bytes(),
+            ),
+            (
+                "Problem1.xml".into(),
+                format!("{DECLARATION}{problem_xml}").into_bytes(),
+            ),
+        ]))
+        .unwrap();
+    let document = Document::read(bytes.clone()).unwrap();
+
+    let rows = document.saved_scratchpad_calculations().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].problem, 1);
+    assert_eq!(rows[0].widget, 2);
+    assert_eq!(rows[0].input, "14+3");
+    assert_eq!(rows[0].display_result.as_deref(), Some("17"));
+    assert_eq!(rows[0].full_result, None);
+    assert_eq!(rows[0].context["ang"], "1");
+    assert_eq!(rows[1].input, "ans*2");
+    assert_eq!(rows[1].full_result.as_deref(), Some("34"));
+    assert_eq!(rows[2].input, "\"x&y\"");
+    assert_eq!(document.original(), bytes);
+    assert!(
+        Document::new()
+            .saved_scratchpad_calculations()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn parse_r2dtotree_and_calculator_snapshot_extract_pending_rows_and_settings() {
+    let auth = r#"<r2dtotree version="1"><formatManager tableSize="1" capacity="1"><formatEntry entryIndex="0" fn0="TI-Nspire">ignored</formatEntry></formatManager><node name="0el"><leaf name="0text">2+</leaf><node name="0fraction">((<node name="0el"><leaf name="0text">x<cursor index="1"/></leaf></node>)/(<node name="0el"><leaf name="0text">3</leaf></node>))</node></node></r2dtotree>"#;
+    let (expr, cursor) = parse_r2dtotree(auth);
+    assert_eq!(expr, "2+((x)/(3))");
+    assert_eq!(cursor, Some(5));
+
+    let auth_esc = xml::text(auth);
+    let intr_esc = xml::text(
+        r#"<r2dtotree><node name="1doc"><node name="1para"><node name="1rtline"><leaf name="1word">v= </leaf><node name="0el"><leaf name="0text">1.5&#xF000;3</leaf></node></node></node><node name="1para"><node name="1rtline"><leaf name="1word">ok</leaf></node></node></node></r2dtotree>"#,
+    );
+    let problem_xml = format!(
+        r#"<prob xmlns="urn:TI.Problem" ver="1.0"><card>
+        <wdgt type="TI.Scratchpad" ver="1.0" xmlns:sp="urn:TI.Scratchpad">
+          <sp:auth>{auth_esc}</sp:auth>
+          <sp:erow><sp:entr>1.5&#xF000;3+2</sp:entr><sp:exct>1.5&#xF000;3+2</sp:exct><sp:rslt><sp:disp>1502</sp:disp><sp:full>1502.</sp:full></sp:rslt><sp:ctxt ang="2" comp="3" cplx="2"/></sp:erow>
+          <sp:erow><sp:entr>test()</sp:entr><sp:intr>{intr_esc}</sp:intr><sp:ctxt ang="2" comp="1" cplx="1"/></sp:erow>
+          <sp:erow><sp:entr>pending_only</sp:entr></sp:erow>
+        </wdgt>
+      </card></prob>"#
+    );
+    let bytes = Archive::empty()
+        .write(BTreeMap::from([
+            (
+                "Document.xml".into(),
+                format!("{DECLARATION}<doc ver=\"1.0\"><settings><angf>1</angf><exapp>1</exapp><cplxf>1</cplxf></settings><nps>1</nps></doc>").into_bytes(),
+            ),
+            (
+                "Problem1.xml".into(),
+                format!("{DECLARATION}{problem_xml}").into_bytes(),
+            ),
+        ]))
+        .unwrap();
+    let document = Document::read(bytes).unwrap();
+    let snap = document.calculator_snapshot().unwrap();
+
+    assert_eq!(
+        snap.document_settings.angle_mode,
+        Some(ti_basic::AngleMode::Radian)
+    );
+    assert_eq!(
+        snap.effective_settings.angle_mode,
+        Some(ti_basic::AngleMode::Degree)
+    );
+    assert_eq!(
+        snap.effective_settings.calc_mode,
+        Some(ti_basic::CalcMode::Auto)
+    );
+    assert_eq!(snap.pending_expression, "2+((x)/(3))");
+    assert_eq!(snap.pending_cursor, Some(5));
+    assert_eq!(snap.rows.len(), 2);
+    assert_eq!(snap.rows[0].input, "1.5E3+2");
+    assert_eq!(snap.rows[0].display_result.as_deref(), Some("1502"));
+    assert_eq!(snap.rows[0].full_result.as_deref(), Some("1502."));
+    assert_eq!(snap.rows[1].input, "test()");
+    assert_eq!(snap.rows[1].interactive_output, vec!["v= 1.5E3", "ok"]);
+}
+
+#[test]
+fn new_calculator_tns_roundtrips_cleanly() {
+    let bytes = Document::new_calculator_tns().unwrap();
+    let doc = Document::read(bytes).unwrap();
+    assert!(doc.read_only().is_none());
+    let snap = doc.calculator_snapshot().unwrap();
+    assert_eq!(
+        snap.effective_settings.angle_mode,
+        Some(ti_basic::AngleMode::Degree)
+    );
+    assert!(snap.pending_expression.is_empty());
+    assert!(snap.rows.is_empty());
+}
+
 fn make(name: &str, body: &str) -> Routine {
     let mut routine = Routine::new(name);
     routine.params = vec!["x".into()];

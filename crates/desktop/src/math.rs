@@ -15,6 +15,8 @@ use crate::calculator::Action as Calc;
 use crate::editor::Field;
 use crate::ui::CODE;
 
+pub mod latex;
+
 #[derive(Debug, Clone)]
 pub enum Part {
     Text {

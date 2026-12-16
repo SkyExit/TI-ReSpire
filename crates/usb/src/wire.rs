@@ -12,6 +12,9 @@ const OUTER: usize = 12;
 const INNER: usize = 16;
 const MAX_FRAME: usize = OUTER + INNER + 4 + MAX_PAYLOAD;
 pub const MAX_PAYLOAD: usize = 1440;
+const MAX_RX_FRAME: usize = 1484;
+const MAX_RX_PAYLOAD: usize = MAX_RX_FRAME - OUTER - INNER - 4;
+const MAX_QUEUED_PACKETS: usize = 256;
 const COMPUTER: u8 = 0xfe;
 const HANDHELD: u8 = 1;
 const STREAM: u8 = 4;
@@ -51,7 +54,16 @@ fn data_checksum(bytes: &[u8]) -> u16 {
 }
 
 fn navnet(source_port: u16, destination_port: u16, payload: &[u8]) -> Result<Vec<u8>> {
-    if payload.len() > MAX_PAYLOAD {
+    navnet_encode(source_port, destination_port, payload, MAX_PAYLOAD)
+}
+
+fn navnet_encode(
+    source_port: u16,
+    destination_port: u16,
+    payload: &[u8],
+    max_len: usize,
+) -> Result<Vec<u8>> {
+    if payload.len() > max_len {
         return Err(Error::Protocol("NavNet-Nachricht zu groß"));
     }
     let mut out = vec![0; INNER];
@@ -92,7 +104,8 @@ fn navnet_contents(bytes: &[u8]) -> Result<(u16, u16, &[u8])> {
     } else {
         &bytes[INNER..]
     };
-    if content.len() > MAX_PAYLOAD || (bytes[12] != 255 && content.len() != usize::from(bytes[12]))
+    if content.len() > MAX_RX_PAYLOAD
+        || (bytes[12] != 255 && content.len() != usize::from(bytes[12]))
     {
         return Err(Error::Protocol("Falsche NavNet-Nachrichtenlänge"));
     }
@@ -111,10 +124,78 @@ fn frame(header: [u8; 6], sequence: u16, data: &[u8]) -> Vec<u8> {
     out
 }
 
+struct FrameBuffer {
+    bytes: Vec<u8>,
+    fatal_error: Option<&'static str>,
+}
+
+impl FrameBuffer {
+    fn check(&self) -> Result<()> {
+        self.fatal_error
+            .map_or(Ok(()), |error| Err(Error::Protocol(error)))
+    }
+
+    fn reject(&mut self, reason: &'static str, declared_len: usize) -> Result<Option<Vec<u8>>> {
+        if std::env::var_os("TI_RESPIRE_TRACE_USB").is_some() {
+            eprintln!(
+                "NNSE rejected: {reason} (declared {declared_len} bytes, buffered {} bytes, limit {MAX_RX_FRAME} bytes)",
+                self.bytes.len()
+            );
+        }
+        self.fatal_error = Some(reason);
+        self.bytes.clear();
+        Err(Error::Protocol(reason))
+    }
+
+    fn valid_frame_header(bytes: &[u8]) -> bool {
+        if bytes.len() < OUTER {
+            return false;
+        }
+        let size = usize::from(be16(bytes, 6));
+        (OUTER..=MAX_RX_FRAME).contains(&size)
+            && bytes.len() >= size
+            && checksum(&bytes[..size]) == u16::MAX
+    }
+
+    fn take_frame(&mut self) -> Result<Option<Vec<u8>>> {
+        self.check()?;
+        if self.bytes.len() < OUTER {
+            return Ok(None);
+        }
+        let size = usize::from(be16(&self.bytes, 6));
+        if !(OUTER..=MAX_RX_FRAME).contains(&size) {
+            return self.reject("Ungültige NNSE-Länge", size);
+        }
+        if self.bytes.len() < size {
+            return Ok(None);
+        }
+        if checksum(&self.bytes[..size]) != u16::MAX {
+            return self.reject("Falsche NNSE-Prüfsumme", size);
+        }
+        // A full-size message can end with an extra zero pad byte before the end
+        // of the USB transfer or before the next consecutive frame.
+        let bytes: Vec<u8> = self.bytes.drain(..size).collect();
+        if size >= MAX_FRAME && self.bytes.first() == Some(&0) {
+            let drop_pad = if self.bytes.len() == 1 {
+                true
+            } else if self.bytes.len() > OUTER {
+                !Self::valid_frame_header(&self.bytes)
+                    && Self::valid_frame_header(&self.bytes[1..])
+            } else {
+                false
+            };
+            if drop_pad {
+                self.bytes.remove(0);
+            }
+        }
+        Ok(Some(bytes))
+    }
+}
+
 pub struct Link {
     read: Endpoint<Bulk, In>,
     write: Endpoint<Bulk, Out>,
-    received: Vec<u8>,
+    received: FrameBuffer,
     read_buffer: Option<Buffer>,
     write_buffer: Option<Buffer>,
     packets: VecDeque<Vec<u8>>,
@@ -173,7 +254,10 @@ impl Link {
         Ok(Self {
             read,
             write,
-            received: Vec::with_capacity(MAX_FRAME),
+            received: FrameBuffer {
+                bytes: Vec::with_capacity(MAX_FRAME),
+                fatal_error: None,
+            },
             read_buffer: None,
             write_buffer: None,
             packets: VecDeque::new(),
@@ -183,6 +267,7 @@ impl Link {
     }
 
     fn send_frame(&mut self, data: &[u8]) -> Result<()> {
+        self.received.check()?;
         if std::env::var_os("TI_RESPIRE_TRACE_USB").is_some() {
             eprintln!("USB OUT {:02x?}", &data[..OUTER]);
         }
@@ -207,26 +292,8 @@ impl Link {
 
     fn read_frame(&mut self, deadline: Instant) -> Result<Vec<u8>> {
         loop {
-            if self.received.len() >= OUTER {
-                let size = usize::from(be16(&self.received, 6));
-                if !(OUTER..=MAX_FRAME).contains(&size) {
-                    return Err(Error::Protocol("Ungültige NNSE-Länge"));
-                }
-                if self.received.len() >= size {
-                    // CX II can append a zero byte to a completed bulk read
-                    // containing a full-size file-data message.
-                    let padded = size == MAX_FRAME
-                        && self.received.len() == size + 1
-                        && self.received.last() == Some(&0);
-                    let bytes: Vec<_> = self.received.drain(..size).collect();
-                    if padded {
-                        self.received.clear();
-                    }
-                    if checksum(&bytes) != u16::MAX {
-                        return Err(Error::Protocol("Falsche NNSE-Prüfsumme"));
-                    }
-                    return Ok(bytes);
-                }
+            if let Some(bytes) = self.received.take_frame()? {
+                return Ok(bytes);
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -234,7 +301,7 @@ impl Link {
             }
             if self.read.pending() == 0 {
                 let size = self.read.max_packet_size().max(1);
-                let len = MAX_FRAME.div_ceil(size) * size;
+                let len = MAX_RX_FRAME.div_ceil(size) * size;
                 let mut buffer = self
                     .read_buffer
                     .take()
@@ -254,6 +321,7 @@ impl Link {
             }
             done.status?;
             self.received
+                .bytes
                 .extend_from_slice(&done.buffer[..done.actual_len]);
             self.read_buffer = Some(done.buffer);
         }
@@ -311,7 +379,7 @@ impl Link {
                 self.emit(8, &[0x81, 3], false)?;
             }
             (STREAM, _) if self.last_stream != Some(sequence) => {
-                if self.packets.len() >= 32 {
+                if self.packets.len() >= MAX_QUEUED_PACKETS {
                     return Err(Error::Protocol("Zu viele unerwartete NavNet-Nachrichten"));
                 }
                 self.last_stream = Some(sequence);
@@ -383,18 +451,39 @@ impl Link {
         }
     }
 
+    pub fn next_port(&self) -> u16 {
+        0x8000 | (NEXT_PORT.fetch_add(1, Ordering::Relaxed) & 0x7fff)
+    }
+
+    pub fn send_on(&mut self, port: u16, destination: u16, payload: &[u8]) -> Result<()> {
+        self.send(port, destination, payload)
+    }
+
+    pub fn receive_on(&mut self, port: u16) -> Result<Vec<u8>> {
+        self.receive(port)
+    }
+
+    pub fn close_service(&mut self, port: u16, destination: u16) -> Result<()> {
+        if self.received.fatal_error.is_none() {
+            self.send(0x40de, destination, &port.to_be_bytes())?;
+        }
+        Ok(())
+    }
+
     pub fn service<T>(
         &mut self,
         destination: u16,
         work: impl FnOnce(&mut Service<'_>) -> Result<T>,
     ) -> Result<T> {
-        let port = 0x8000 | (NEXT_PORT.fetch_add(1, Ordering::Relaxed) & 0x7fff);
+        let port = self.next_port();
         let result = work(&mut Service {
             link: self,
             port,
             destination,
         });
-        if !matches!(&result, Err(Error::Timeout | Error::UsbTransfer(_))) {
+        if self.received.fatal_error.is_none()
+            && !matches!(&result, Err(Error::Timeout | Error::UsbTransfer(_)))
+        {
             let closed = self.send(0x40de, destination, &port.to_be_bytes());
             if result.is_ok() {
                 closed?;
@@ -430,6 +519,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_nnse_frame_never_allows_another_write_on_that_link() {
+        let valid = frame([0, STREAM, HANDHELD, COMPUTER, 0, 0], 1, &[1, 2]);
+        let mut short_length = valid.clone();
+        short_length[6..8].copy_from_slice(&((OUTER - 1) as u16).to_be_bytes());
+        let mut long_length = valid.clone();
+        long_length[6..8].copy_from_slice(&((MAX_RX_FRAME + 1) as u16).to_be_bytes());
+        let mut bad_checksum = valid.clone();
+        bad_checksum[10] ^= 1;
+        for (invalid, reason) in [
+            (short_length, "Ungültige NNSE-Länge"),
+            (long_length, "Ungültige NNSE-Länge"),
+            (bad_checksum, "Falsche NNSE-Prüfsumme"),
+        ] {
+            let mut input = FrameBuffer {
+                bytes: invalid,
+                fatal_error: None,
+            };
+            assert!(matches!(input.take_frame(), Err(Error::Protocol(error)) if error == reason));
+            assert!(input.bytes.is_empty());
+            input.bytes.extend_from_slice(&valid);
+            assert!(matches!(input.check(), Err(Error::Protocol(error)) if error == reason));
+            assert!(matches!(input.take_frame(), Err(Error::Protocol(error)) if error == reason));
+        }
+    }
+
+    #[test]
+    fn full_size_nnse_frame_accepts_zero_padding_outside_the_declared_length() {
+        let data = navnet(0x4060, 0x8001, &vec![0x42; MAX_PAYLOAD]).unwrap();
+        let full = frame([0, STREAM, HANDHELD, COMPUTER, 0, 1], 0x122, &data);
+        assert_eq!(full.len(), MAX_FRAME);
+        let mut input = FrameBuffer {
+            bytes: full.clone(),
+            fatal_error: None,
+        };
+        input.bytes.push(0);
+        assert_eq!(input.take_frame().unwrap(), Some(full));
+        assert!(input.bytes.is_empty());
+
+        // A 12-byte stream ACK with sequence 0x0123 and checksum 0xfc4e.
+        let ack = [
+            0x00, 0x84, 0x01, 0xfe, 0x00, 0x00, 0x00, 0x0c, 0x01, 0x23, 0xfc, 0x4e,
+        ];
+        input.bytes.extend_from_slice(&ack);
+        assert_eq!(input.take_frame().unwrap(), Some(ack.to_vec()));
+        assert!(input.check().is_ok());
+    }
+
+    #[test]
+    fn fragmented_valid_nnse_frame_preserves_the_next_frame() {
+        let first = frame([0, STREAM, HANDHELD, COMPUTER, 0, 0], 1, &[1, 2]);
+        let second = frame([0, STREAM, HANDHELD, COMPUTER, 0, 0], 2, &[3]);
+        let mut input = FrameBuffer {
+            bytes: first[..OUTER - 1].to_vec(),
+            fatal_error: None,
+        };
+        assert!(input.take_frame().unwrap().is_none());
+        input
+            .bytes
+            .extend_from_slice(&first[OUTER - 1..first.len() - 1]);
+        assert!(input.take_frame().unwrap().is_none());
+        input.bytes.extend_from_slice(&first[first.len() - 1..]);
+        input.bytes.extend_from_slice(&second);
+        assert_eq!(input.take_frame().unwrap(), Some(first));
+        assert_eq!(input.take_frame().unwrap(), Some(second));
+        assert!(input.check().is_ok());
+    }
+
+    #[test]
     fn published_checksums_and_long_navnet_payload() {
         assert_eq!(data_checksum(&[0, 0xff]), 0xff00);
         assert_eq!(data_checksum(&[0x05, 0, 0]), 0x57ad);
@@ -447,5 +604,50 @@ mod tests {
         let mut broken = navnet;
         broken[17] ^= 1;
         assert!(navnet_contents(&broken).is_err());
+    }
+
+    #[test]
+    fn accepts_1484_byte_rx_frame_and_trailing_zero_pad_before_second_frame() {
+        let max_rx_body = vec![0x5a; MAX_RX_PAYLOAD];
+        let nav = navnet_encode(0x4024, 0x8002, &max_rx_body, MAX_RX_PAYLOAD).unwrap();
+        assert_eq!(
+            navnet_contents(&nav).unwrap(),
+            (0x4024, 0x8002, max_rx_body.as_slice())
+        );
+        let big_frame = frame([0, STREAM, HANDHELD, COMPUTER, 0, 1], 10, &nav);
+        assert_eq!(big_frame.len(), MAX_RX_FRAME);
+
+        let second = frame([0, STREAM, HANDHELD, COMPUTER, 0, 0], 11, &[1, 2, 3]);
+        let mut input = FrameBuffer {
+            bytes: big_frame.clone(),
+            fatal_error: None,
+        };
+        input.bytes.push(0);
+        input.bytes.extend_from_slice(&second);
+        assert_eq!(input.take_frame().unwrap(), Some(big_frame));
+        assert_eq!(input.take_frame().unwrap(), Some(second));
+        assert!(input.bytes.is_empty());
+        assert!(input.check().is_ok());
+
+        let mut too_big = vec![0; MAX_RX_FRAME + 1];
+        too_big[6..8].copy_from_slice(&((MAX_RX_FRAME + 1) as u16).to_be_bytes());
+        let mut over = FrameBuffer {
+            bytes: too_big,
+            fatal_error: None,
+        };
+        assert!(matches!(
+            over.take_frame(),
+            Err(Error::Protocol("Ungültige NNSE-Länge"))
+        ));
+    }
+
+    #[test]
+    fn packet_queue_supports_more_than_32_packets() {
+        let mut buf = VecDeque::new();
+        for i in 0..100 {
+            assert!(buf.len() < MAX_QUEUED_PACKETS);
+            buf.push_back(vec![i as u8]);
+        }
+        assert_eq!(buf.len(), 100);
     }
 }

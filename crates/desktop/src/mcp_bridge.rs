@@ -344,6 +344,187 @@ impl App {
         }
     }
 
+    pub(crate) fn handle_live_request_deferred(&mut self, live: LiveRequest) -> Task<Message> {
+        if let BridgeRequest::GetLiveHandheld {
+            path,
+            capture_if_idle,
+            include_image,
+            ..
+        } = &live.request
+        {
+            if let Some(raw_path) = path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                match ti_usb::DevicePath::parse(raw_path) {
+                    Ok(parsed) => {
+                        if parsed != self.live.synced.watched_path {
+                            self.live.set_watched_path(parsed);
+                        }
+                    }
+                    Err(err) => {
+                        live.respond(BridgeResponse::err(err.to_string()));
+                        return Task::none();
+                    }
+                }
+            }
+            let allow_idle = capture_if_idle.unwrap_or(true);
+            let want_sync = self.device().is_some()
+                && (path.is_some()
+                    || (allow_idle && (!self.live.active || self.live.synced.snapshot.is_none())));
+            let want_image = self.device().is_some()
+                && include_image.unwrap_or(false)
+                && allow_idle
+                && (self.live.frame.is_none() || !self.live.active);
+
+            if want_sync || want_image {
+                if let Some(device) = self.device().cloned() {
+                    let usb_gate = self.usb_gate.clone();
+                    let target_path = self.live.synced.watched_path.clone();
+                    return Task::perform(
+                        blocking::unblock(move || {
+                            let sync_res = if want_sync {
+                                crate::live::sync_document_once(&device, &usb_gate, &target_path)
+                                    .map(Some)
+                            } else {
+                                Ok(None)
+                            };
+                            let frame_res = if want_image {
+                                let _guard = usb_gate.acquire_file_op();
+                                Some(
+                                    device
+                                        .open()
+                                        .and_then(|mut session| session.screenshot())
+                                        .map_err(|e| e.to_string()),
+                                )
+                            } else {
+                                None
+                            };
+                            (sync_res, frame_res)
+                        }),
+                        move |(sync_res, frame_res)| {
+                            Message::LiveSnapshotDone(Some(live.clone()), sync_res, frame_res)
+                        },
+                    );
+                }
+            }
+        }
+        let request = live.request.clone();
+        let (response, task) = self.handle_live_request(request);
+        live.respond(response);
+        task
+    }
+
+    pub(crate) fn build_live_handheld_response(&self, request: &BridgeRequest) -> BridgeResponse {
+        match self.live_handheld_json(request) {
+            Ok(val) => BridgeResponse::ok(val),
+            Err(err) => BridgeResponse::err(err),
+        }
+    }
+
+    fn live_handheld_json(&self, request: &BridgeRequest) -> Result<serde_json::Value, String> {
+        let BridgeRequest::GetLiveHandheld {
+            include_image,
+            max_keys,
+            ..
+        } = request
+        else {
+            return Err("Unerwarteter Request-Typ".into());
+        };
+        let Some(device) = self.device() else {
+            return Ok(serde_json::json!({ "status": "disconnected" }));
+        };
+        let max_keys = max_keys.unwrap_or(20).min(100);
+        let recent_keys: Vec<_> = self
+            .live
+            .keys
+            .iter()
+            .rev()
+            .take(max_keys)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|k| {
+                serde_json::json!({
+                    "seq": k.seq,
+                    "raw": k.raw,
+                    "label": k.label,
+                    "at_unix_ms": k.at_unix_ms,
+                })
+            })
+            .collect();
+        let synced = &self.live.synced;
+        let available_files: Vec<_> = synced
+            .available_files
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let (pending_expression, pending_cursor, settings_json, calculations) =
+            if let Some(snap) = &synced.snapshot {
+                let calcs: Vec<_> = snap
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, r)| {
+                        serde_json::json!({
+                            "index": idx + 1,
+                            "problem": r.problem,
+                            "widget": r.widget,
+                            "input": r.input,
+                            "executed": r.executed,
+                            "display_result": r.display_result,
+                            "full_result": r.full_result,
+                            "interactive_output": r.interactive_output,
+                            "settings": settings_to_json(&r.settings),
+                        })
+                    })
+                    .collect();
+                (
+                    snap.pending_expression.as_str(),
+                    snap.pending_cursor,
+                    Some(settings_to_json(&snap.effective_settings)),
+                    calcs,
+                )
+            } else {
+                ("", None, None, Vec::new())
+            };
+        let mut obj = serde_json::json!({
+            "status": self.live.status_key(),
+            "source": "device_tns",
+            "device": device.label(),
+            "os": self.device_info.as_ref().map(|info| &info.os),
+            "transport": self.live.transport_key(),
+            "last_error": self.live.last_error(),
+            "display_visible": self.live.show_display,
+            "watched_path": synced.watched_path.to_string(),
+            "available_files": available_files,
+            "missing_on_device": synced.missing_on_device,
+            "sync_count": synced.sync_count,
+            "last_synced_unix_ms": synced.last_synced_unix_ms,
+            "sync_age_ms": synced.age_ms(),
+            "file_size": synced.last_size,
+            "settings": settings_json,
+            "pending_expression": pending_expression,
+            "pending_cursor": pending_cursor,
+            "calculations": calculations,
+            "recent_keys": recent_keys,
+            "note": "Saved Calculator state from the selected .tns document. Save with Ctrl+S on the handheld. Pending input is returned when the document contains it. Pass an explicit path to fetch the saved file on demand."
+        });
+        if let Some(frame) = &self.live.frame {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("width".into(), serde_json::json!(frame.width));
+                map.insert("height".into(), serde_json::json!(frame.height));
+                map.insert("frame_count".into(), serde_json::json!(frame.frame_count));
+                map.insert("frame_age_ms".into(), serde_json::json!(frame.age_ms()));
+                if include_image.unwrap_or(false) {
+                    let png = frame.to_screen_frame().to_png();
+                    map.insert(
+                        "image_png_base64".into(),
+                        serde_json::json!(crate::live::base64_encode(&png)),
+                    );
+                }
+            }
+        }
+        Ok(obj)
+    }
+
     pub(crate) fn handle_live_request(&mut self, request: BridgeRequest) -> (BridgeResponse, Task<Message>) {
         match self.dispatch_live_request(request) {
             Ok((data, task)) => (BridgeResponse::ok(data), task),
@@ -391,6 +572,37 @@ impl App {
                     .into_iter()
                     .map(|(name, signature)| serde_json::json!({ "name": name, "signature": signature }))
                     .collect();
+                let handheld_scratchpad = match self.device() {
+                    Some(device) => {
+                        let synced = &self.live.synced;
+                        let snap = synced.snapshot.as_ref();
+                        serde_json::json!({
+                            "status": self.live.status_key(),
+                            "source": "device_tns",
+                            "device": device.label(),
+                            "os": self.device_info.as_ref().map(|info| &info.os),
+                            "transport": self.live.transport_key(),
+                            "watched_path": synced.watched_path.to_string(),
+                            "missing_on_device": synced.missing_on_device,
+                            "sync_count": synced.sync_count,
+                            "display_visible": self.live.show_display,
+                            "pending_expression": snap.map_or("", |s| s.pending_expression.as_str()),
+                            "calculation_count": synced.rows_desc.len(),
+                            "last_calculation": synced.rows_desc.first().map(|r| {
+                                serde_json::json!({
+                                    "input": r.input,
+                                    "display_result": r.display_result,
+                                    "full_result": r.full_result,
+                                    "interactive_output": r.interactive_output,
+                                })
+                            }),
+                            "settings": snap.map(|s| settings_to_json(&s.effective_settings)),
+                            "frame_count": self.live.frame.as_ref().map_or(0, |f| f.frame_count),
+                            "last_error": self.live.last_error(),
+                        })
+                    }
+                    None => serde_json::json!({ "status": "disconnected" }),
+                };
                 Ok((
                     serde_json::json!({
                         "mode": "live",
@@ -398,6 +610,7 @@ impl App {
                         "library_root": self.library.as_ref().map(|l| crate::editor::display_path(l.root())),
                         "current_folder": self.folder.as_ref().map(|p| crate::editor::display_path(p)),
                         "open_documents": open_documents,
+                        "handheld_scratchpad": handheld_scratchpad,
                         "calculator": {
                             "settings": self.calculator.session.settings,
                             "variables": variables,
@@ -682,6 +895,9 @@ impl App {
                     }),
                     task,
                 ))
+            }
+            req @ BridgeRequest::GetLiveHandheld { .. } => {
+                Ok((self.live_handheld_json(&req)?, Task::none()))
             }
         }
     }
@@ -1754,6 +1970,14 @@ fn compile_status_json(result: Result<ti_basic::CompiledRoutine, ti_basic::Diagn
     }
 }
 
+fn settings_to_json(settings: &ti_tns::CalculatorSettings) -> serde_json::Value {
+    serde_json::json!({
+        "angle_mode": settings.angle_mode,
+        "calc_mode": settings.calc_mode,
+        "complex_format": settings.complex_format,
+    })
+}
+
 fn editor_origin_json(origin: &DraftOrigin) -> serde_json::Value {
     match origin {
         DraftOrigin::New => serde_json::json!({ "type": "new" }),
@@ -1937,6 +2161,34 @@ fn compute_reorder_permutation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn get_live_handheld_disconnected_returns_disconnected_status() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::test_app(directory.path());
+        let (response, _) = app.handle_live_request(BridgeRequest::GetLiveHandheld {
+            path: None,
+            capture_if_idle: Some(false),
+            include_image: Some(true),
+            max_keys: None,
+        });
+        assert!(response.ok);
+        assert_eq!(response.data, serde_json::json!({ "status": "disconnected" }));
+    }
+
+    #[test]
+    fn workspace_status_reports_missing_handheld_without_using_local_calculator_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::test_app(directory.path());
+        let (response, _) = app.handle_live_request(BridgeRequest::WorkspaceStatus);
+
+        assert!(response.ok);
+        assert_eq!(
+            response.data["handheld_scratchpad"],
+            serde_json::json!({ "status": "disconnected" })
+        );
+        assert!(response.data["calculator"]["settings"].is_object());
+    }
 
     #[test]
     fn live_interactive_requests_defaults_folder_blocker_and_variable_rules() {

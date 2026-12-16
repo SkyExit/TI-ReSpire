@@ -16,6 +16,7 @@ use crate::editor::{Editor, Field, Mode, Template, stem};
 use crate::files::{FileAction, FileResult, Modal};
 use crate::i18n::Language;
 use crate::listing::{DeviceEntry, Listing, LocalEntry};
+use crate::live::{self, LiveState, UsbGate};
 use crate::mcp_bridge::{self, BridgeEvent};
 use crate::{math, perf, updates};
 
@@ -25,6 +26,7 @@ pub enum Page {
     Device,
     Editor,
     Calculator,
+    LiveCalculator,
     Variables,
 }
 
@@ -34,7 +36,7 @@ impl Page {
             Self::Local => "local",
             Self::Device => "device",
             Self::Editor => "editor",
-            Self::Calculator => "calculator",
+            Self::Calculator | Self::LiveCalculator => "calculator",
             Self::Variables => "variables",
         }
     }
@@ -46,6 +48,14 @@ impl Page {
             "calculator" => Self::Calculator,
             "variables" => Self::Variables,
             _ => Self::Local,
+        }
+    }
+
+    fn for_connection(self, connected: bool) -> Self {
+        if self == Self::LiveCalculator && !connected {
+            Self::Calculator
+        } else {
+            self
         }
     }
 }
@@ -97,6 +107,12 @@ pub enum Message {
     CacheCleared(Result<(), String>),
     Shortcut(Box<Message>),
     Calculator(calculator::Action),
+    Live(live::Action),
+    LiveSnapshotDone(
+        Option<mcp_bridge::LiveRequest>,
+        Result<Option<live::SingleSyncOutcome>, String>,
+        Option<Result<ti_usb::ScreenFrame, String>>,
+    ),
     Search(String),
     Scroll(usize, usize),
     Files(FileAction),
@@ -202,6 +218,8 @@ pub struct App {
     pub bridge_active: bool,
     bridge_shutdown: mcp_bridge::Shutdown,
     pub ai_activity: Option<AiActivity>,
+    pub live: LiveState,
+    pub usb_gate: UsbGate,
     pub perf: perf::Tracker,
     autosave_dirty_ids: HashSet<String>,
     autosave_scheduled: bool,
@@ -290,6 +308,8 @@ impl App {
             bridge_active: false,
             bridge_shutdown: mcp_bridge::Shutdown::default(),
             ai_activity: None,
+            live: LiveState::default(),
+            usb_gate: UsbGate::default(),
             perf: perf::Tracker::default(),
             autosave_dirty_ids: HashSet::new(),
             autosave_scheduled: false,
@@ -518,6 +538,7 @@ impl App {
                 Task::none()
             }
             Message::CloseRequested(window_id) => {
+                self.live.stop();
                 self.save_all_sync();
                 self.bridge_shutdown.stop(self.data.as_ref());
                 iced::window::close(window_id)
@@ -543,6 +564,7 @@ impl App {
             }
             Message::Page(page) => {
                 self.flush_autosave_now();
+                let page = page.for_connection(self.device().is_some());
                 self.page = page;
                 self.save_session();
                 self.set_search(String::new());
@@ -608,6 +630,152 @@ impl App {
                 Task::none()
             }
             Message::Calculator(action) => self.calculate(action),
+            Message::Live(action) => match action {
+                live::Action::Start => {
+                    if self.device().is_some() {
+                        self.live.start();
+                    }
+                    Task::none()
+                }
+                live::Action::Stop => {
+                    self.live.stop();
+                    Task::none()
+                }
+                live::Action::SyncNow => {
+                    if self.live.active {
+                        self.live.request_sync_now();
+                        return Task::none();
+                    }
+                    let Some(device) = self.device().cloned() else {
+                        return Task::none();
+                    };
+                    let usb_gate = self.usb_gate.clone();
+                    let path = self.live.synced.watched_path.clone();
+                    Task::perform(
+                        blocking::unblock(move || live::sync_document_once(&device, &usb_gate, &path)),
+                        |res| Message::Live(live::Action::SyncOnceDone(res)),
+                    )
+                }
+                live::Action::SyncOnceDone(res) => {
+                    match res {
+                        Ok(outcome) => self.live.apply_single_sync_outcome(outcome),
+                        Err(err) => self.error(err),
+                    }
+                    Task::none()
+                }
+                live::Action::SelectDocument(path) => {
+                    self.live.set_watched_path(path);
+                    if !self.live.active {
+                        return self.update(Message::Live(live::Action::SyncNow));
+                    }
+                    Task::none()
+                }
+                live::Action::CreateLiveDocument => {
+                    if self.live.synced.creating_file {
+                        return Task::none();
+                    }
+                    let Some(device) = self.device().cloned() else {
+                        return Task::none();
+                    };
+                    self.live.synced.creating_file = true;
+                    self.live.synced.create_error = None;
+                    let usb_gate = self.usb_gate.clone();
+                    let path = live::default_live_path();
+                    Task::perform(
+                        blocking::unblock(move || {
+                            live::create_live_document_on_device(&device, &usb_gate, &path)
+                        }),
+                        |res| Message::Live(live::Action::CreateLiveDocumentDone(res)),
+                    )
+                }
+                live::Action::CreateLiveDocumentDone(res) => {
+                    self.live.synced.creating_file = false;
+                    match res {
+                        Ok(path) => {
+                            self.live.set_watched_path(path.clone());
+                            self.success(self.language.live_created_notice(&path.to_string()));
+                            if !self.live.active && self.device().is_some() {
+                                self.live.start();
+                            }
+                        }
+                        Err(err) => {
+                            self.live.synced.create_error = Some(err.clone());
+                            self.error(err);
+                        }
+                    }
+                    Task::none()
+                }
+                live::Action::ToggleDisplay => {
+                    self.live.toggle_display();
+                    Task::none()
+                }
+                live::Action::CopyToCalculator(expr) => {
+                    self.calculator.test_expression(&expr);
+                    self.page = Page::Calculator;
+                    if let Some(root) = self.library.as_ref().map(|l| l.root().to_path_buf()) {
+                        self.catalog.scan_root(&root);
+                    }
+                    self.save_session();
+                    iced::widget::operation::focus(calculator::INPUT_ID)
+                }
+                live::Action::CopyLatex(index) => {
+                    let Some(row) = self.live.synced.rows_desc.get(index) else {
+                        return Task::none();
+                    };
+                    let latex = crate::math::latex::calculation(row);
+                    self.success(self.language.strings().live_latex_copied);
+                    iced::clipboard::write(latex)
+                }
+                live::Action::Event(event) => {
+                    if let Some(info) = self.live.apply_event(event) {
+                        self.device_info = Some(info);
+                    }
+                    Task::none()
+                }
+            },
+            Message::LiveSnapshotDone(pending_request, sync_result, frame_result) => {
+                let mut fatal_err: Option<String> = None;
+                match sync_result {
+                    Ok(Some(outcome)) => self.live.apply_single_sync_outcome(outcome),
+                    Ok(None) => {}
+                    Err(err) => fatal_err = Some(err),
+                }
+                if let Some(frame_res) = frame_result {
+                    match frame_res {
+                        Ok(frame) => {
+                            let next_count = self
+                                .live
+                                .frame
+                                .as_ref()
+                                .map_or(1, |f| f.frame_count + 1);
+                            let live_frame = live::LiveFrame::from_screen_light(
+                                frame,
+                                next_count,
+                                0,
+                                self.live.show_display,
+                            );
+                            self.live.frame = Some(live_frame);
+                            if self.live.transport.is_none() {
+                                self.live.transport = Some(ti_usb::LiveTransport::ScreenRle);
+                            }
+                        }
+                        Err(err) => {
+                            if fatal_err.is_none() {
+                                fatal_err = Some(err);
+                            }
+                        }
+                    }
+                }
+                if let Some(req) = pending_request {
+                    let response = if let Some(err) = fatal_err {
+                        ti_library::bridge::BridgeResponse::err(err)
+                    } else {
+                        self.build_live_handheld_response(&req.request)
+                    };
+                    req.respond(response);
+                }
+                Task::none()
+            }
             Message::Search(text) => {
                 self.set_search(text);
                 self.reset_scroll()
@@ -639,6 +807,7 @@ impl App {
                             .filter(|id| self.devices.iter().any(|d| d.id() == *id))
                             .or_else(|| self.devices.first().map(Device::id));
                         if next != self.selected_device {
+                            self.live.reset_for_device_change();
                             self.selected_device = next;
                             self.device_folder = DevicePath::root();
                             self.device_files = Listing::default();
@@ -647,6 +816,10 @@ impl App {
                             if self.page == Page::Device && next.is_some() {
                                 return self.refresh_device();
                             }
+                        }
+                        let page = self.page.for_connection(next.is_some());
+                        if page != self.page {
+                            return self.update(Message::Page(page));
                         }
                     }
                     Err(error) => self.error(error.to_string()),
@@ -662,6 +835,9 @@ impl App {
             Message::SelectDevice(id) => {
                 if self.usb_busy {
                     return Task::none();
+                }
+                if self.selected_device != Some(id) {
+                    self.live.reset_for_device_change();
                 }
                 self.selected_device = Some(id);
                 self.device_folder = DevicePath::root();
@@ -797,10 +973,7 @@ impl App {
                 Task::none()
             }
             Message::BridgeEvent(BridgeEvent::Request(live)) => {
-                let request = live.request.clone();
-                let (response, task) = self.handle_live_request(request);
-                live.respond(response);
-                task
+                self.handle_live_request_deferred(live)
             }
             Message::OpenMcpModal => self.open_popout(Modal::McpInfo { copied: false }),
             Message::CopyMcpConfig => {
@@ -842,6 +1015,23 @@ impl App {
         if let Some(data) = &self.data {
             subscriptions.push(
                 mcp_bridge::subscription(data, &self.bridge_shutdown).map(Message::BridgeEvent),
+            );
+        }
+        if self.live.active
+            && let Some(device) = self.device()
+            && let Some(stop_flag) = self.live.stop_flag.clone()
+        {
+            subscriptions.push(
+                    live::subscription(
+                        self.live.session_id,
+                        device.clone(),
+                        self.usb_gate.clone(),
+                        stop_flag,
+                        self.live.show_display_flag.clone(),
+                        self.live.force_sync_flag.clone(),
+                        self.live.watched_path_shared.clone(),
+                    )
+                .map(|event| Message::Live(live::Action::Event(event))),
             );
         }
         Subscription::batch(subscriptions)
@@ -1440,6 +1630,8 @@ impl App {
             bridge_active: false,
             bridge_shutdown: mcp_bridge::Shutdown::default(),
             ai_activity: None,
+            live: LiveState::default(),
+            usb_gate: UsbGate::default(),
             perf: perf::Tracker::default(),
             autosave_dirty_ids: HashSet::new(),
             autosave_scheduled: false,
@@ -1451,6 +1643,24 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_calculator_requires_a_connected_device_and_restores_as_local() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::test_app(directory.path());
+
+        assert_eq!(
+            Page::LiveCalculator.for_connection(true),
+            Page::LiveCalculator
+        );
+        assert_eq!(
+            Page::from_key(Page::LiveCalculator.as_key()),
+            Page::Calculator
+        );
+        assert_eq!(Page::Editor.for_connection(false), Page::Editor);
+        let _ = app.update(Message::Page(Page::LiveCalculator));
+        assert_eq!(app.page, Page::Calculator);
+    }
 
     #[test]
     fn popouts_stay_modal_until_the_close_animation_finishes() {

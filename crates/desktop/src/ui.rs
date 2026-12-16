@@ -16,9 +16,10 @@ use ti_library::{NumberDisplay, NumberNotation};
 use crate::app::{App, LIST_ID, Message, Page};
 use crate::editor::display_path;
 use crate::files::{FileAction as File, Modal};
-use crate::i18n::Language;
+use crate::i18n::{Language, Strings};
 use crate::icon::{self, Icon};
-use crate::{perf, updates};
+use crate::live::{self, LiveStatus, ScanRun};
+use crate::{math, perf, updates};
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -169,6 +170,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         Page::Device => device(app, p),
         Page::Editor => crate::ui_editor::document(app, p),
         Page::Calculator => crate::ui_calculator::view(app, p),
+        Page::LiveCalculator => live_calculator(app, p),
         Page::Variables => crate::ui_calculator::variables_view(app, p),
     };
     let main = row![
@@ -350,6 +352,19 @@ impl Widget<Message, Theme, Renderer> for ThemeSlider {
     }
 }
 
+fn calculator_navigation(
+    s: &Strings,
+    device_connected: bool,
+) -> impl Iterator<Item = (Page, Icon, &'static str)> {
+    [
+        Some((Page::Calculator, Icon::Calculator, s.calculator_view)),
+        device_connected.then_some((Page::LiveCalculator, Icon::Device, s.live_calculator)),
+        Some((Page::Variables, Icon::Variables, s.variables_and_functions)),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 fn rail(app: &App, p: Palette) -> Element<'_, Message> {
     let s = app.language.strings();
     let logo = row![
@@ -377,20 +392,9 @@ fn rail(app: &App, p: Palette) -> Element<'_, Message> {
             p,
         ))
         .push(rail_divider())
-        .push(rail_button(
-            s.calculator_view,
-            Icon::Calculator,
-            Message::Page(Page::Calculator),
-            app.page == Page::Calculator,
-            p,
-        ))
-        .push(rail_button(
-            s.variables_and_functions,
-            Icon::Variables,
-            Message::Page(Page::Variables),
-            app.page == Page::Variables,
-            p,
-        ))
+        .extend(calculator_navigation(s, app.device().is_some()).map(|(page, icon, label)| {
+            rail_button(label, icon, Message::Page(page), app.page == page, p)
+        }))
         .push(rail_divider());
 
     if app.editors.is_empty() {
@@ -790,6 +794,535 @@ fn local(app: &App, p: Palette) -> Element<'_, Message> {
     ])
 }
 
+fn live_calculator(app: &App, p: Palette) -> Element<'_, Message> {
+    let s = app.language.strings();
+    let Some(device) = app.device() else {
+        return content(column![
+            heading(s.live_calculator, "", p),
+            empty(Icon::Device, s.connect_cx_title, s.connect_cx_desc, None, p),
+        ]);
+    };
+    let label = match &app.device_info {
+        Some(info) => format!("{} · TI-OS {}", info.model, info.os),
+        None => device.label().to_owned(),
+    };
+    let (status_label, status_color) = match &app.live.status {
+        LiveStatus::Idle => (s.live_status_idle, p.muted),
+        LiveStatus::Connecting => (s.live_connecting, p.focus),
+        LiveStatus::Synced => (s.live_status_synced, p.green),
+        LiveStatus::Streaming(ti_usb::LiveTransport::Presentation) => {
+            (s.live_transport_presenter, p.green)
+        }
+        LiveStatus::Streaming(ti_usb::LiveTransport::ScreenRle) => {
+            (s.live_transport_rle, p.green)
+        }
+        LiveStatus::MissingDocument => (s.live_status_missing, p.warning),
+        LiveStatus::PausedForUsb => (s.live_paused_usb, p.warning),
+        LiveStatus::Error(_) => (s.live_status_error, p.danger),
+    };
+    let display_toggle_btn = action(
+        if app.live.show_display {
+            s.live_hide_display
+        } else {
+            s.live_show_display
+        },
+        Message::Live(live::Action::ToggleDisplay),
+        false,
+        p,
+    );
+    let toggle_btn = if app.live.active {
+        action(s.live_stop, Message::Live(live::Action::Stop), false, p)
+    } else {
+        action(s.live_start, Message::Live(live::Action::Start), true, p)
+    };
+    let status_badge = container(text(status_label).font(SEMIBOLD).size(12).color(status_color))
+        .padding([4, 10])
+        .style(move |_| {
+            container::background(p.panel)
+                .border(Border::default().color(status_color).width(1).rounded(99))
+        });
+    let header = row![
+        heading(s.live_calculator, label, p),
+        status_badge,
+        display_toggle_btn,
+        toggle_btn,
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    let synced = &app.live.synced;
+    let picker_options = synced.picker_options();
+    let doc_picker = settings_picker(
+        picker_options,
+        synced.watched_path.clone(),
+        |path| Message::Live(live::Action::SelectDocument(path)),
+        p,
+    );
+    let create_btn = action_if(
+        if synced.creating_file {
+            s.live_creating_doc
+        } else {
+            s.live_create_doc
+        },
+        (!synced.creating_file).then_some(Message::Live(live::Action::CreateLiveDocument)),
+        false,
+        p,
+    );
+    let mut toolbar = row![
+        text(s.live_document_label).size(13).color(p.muted),
+        doc_picker,
+        action(s.live_sync_now, Message::Live(live::Action::SyncNow), false, p),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    if !synced.has_default_live_file() || synced.missing_on_device {
+        toolbar = toolbar.push(create_btn);
+    }
+    toolbar = toolbar.push(Space::new().width(Length::Fill));
+
+    if let Some(snap) = &synced.snapshot {
+        let mode_pill = |txt: &'static str| {
+            container(text(txt).font(SEMIBOLD).size(11).color(p.text))
+                .padding([2, 7])
+                .style(move |_| {
+                    container::background(p.field)
+                        .border(Border::default().color(p.border).width(1).rounded(4))
+                })
+        };
+        if let Some(ang) = snap.effective_settings.angle_mode {
+            toolbar = toolbar.push(mode_pill(ang.label()));
+        }
+        if let Some(calc) = snap.effective_settings.calc_mode {
+            toolbar = toolbar.push(mode_pill(calc.label()));
+        }
+        if let Some(cplx) = snap.effective_settings.complex_format {
+            toolbar = toolbar.push(mode_pill(cplx.label()));
+        }
+    }
+    if let Some(lat) = synced.last_latency_ms {
+        toolbar = toolbar.push(
+            text(format!("#{} · {} ms", synced.sync_count, lat))
+                .font(CODE)
+                .size(11)
+                .color(p.muted),
+        );
+    }
+
+    let main_area: Element<'_, Message> = if !app.live.active
+        && synced.snapshot.is_none()
+        && !synced.missing_on_device
+        && !app.live.show_display
+        && !matches!(app.live.status, LiveStatus::Error(_))
+    {
+        let actions = row![
+            action(s.live_start, Message::Live(live::Action::Start), true, p),
+            action_if(
+                if synced.creating_file {
+                    s.live_creating_doc
+                } else {
+                    s.live_create_doc
+                },
+                (!synced.creating_file).then_some(Message::Live(live::Action::CreateLiveDocument)),
+                false,
+                p,
+            ),
+        ]
+        .spacing(10);
+        empty(
+            Icon::Calculator,
+            s.live_ready_title,
+            s.live_ready_desc,
+            Some(actions.into()),
+            p,
+        )
+    } else if synced.missing_on_device && !app.live.show_display {
+        let create = action_if(
+            if synced.creating_file {
+                s.live_creating_doc
+            } else {
+                s.live_create_doc
+            },
+            (!synced.creating_file).then_some(Message::Live(live::Action::CreateLiveDocument)),
+            true,
+            p,
+        );
+        empty(
+            Icon::Document,
+            s.live_missing_title,
+            s.live_missing_desc,
+            Some(create),
+            p,
+        )
+    } else if let LiveStatus::Error(err) = &app.live.status
+        && synced.snapshot.is_none()
+        && !app.live.show_display
+    {
+        let retry = action(s.live_start, Message::Live(live::Action::Start), true, p);
+        container(
+            column![
+                icon::draw(Icon::Device, 32.0, p.danger),
+                text(s.live_status_error)
+                    .font(SEMIBOLD)
+                    .size(22)
+                    .color(p.text),
+                text(err.as_str()).size(14).color(p.muted),
+                retry,
+            ]
+            .spacing(12)
+            .align_x(Alignment::Center),
+        )
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| {
+            container::background(p.panel)
+                .border(Border::default().color(p.border).width(1).rounded(8))
+        })
+        .into()
+    } else {
+        let mut sync_col = column![].spacing(12).width(Length::Fill).height(Length::Fill);
+
+        if let Some(snap) = &synced.snapshot
+            && !snap.pending_expression.is_empty()
+        {
+            let input_header = row![
+                text(s.live_current_input)
+                    .font(SEMIBOLD)
+                    .size(13)
+                    .color(p.muted),
+                Space::new().width(Length::Fill),
+                action(
+                    s.live_copy_to_calc,
+                    Message::Live(live::Action::CopyToCalculator(
+                        snap.pending_expression.clone()
+                    )),
+                    false,
+                    p,
+                ),
+            ]
+            .align_y(Alignment::Center);
+            let math_view = math::scroll_formula(math::calculator_display(
+                &synced.pending_parts,
+                &snap.pending_expression,
+                21,
+                p.text,
+                false,
+                None,
+            ));
+            let pending_card = container(
+                column![
+                    input_header,
+                    container(math_view).padding([4, 0]),
+                    text(&snap.pending_expression)
+                        .font(CODE)
+                        .size(13)
+                        .color(p.muted),
+                ]
+                .spacing(6),
+            )
+            .padding([12, 16])
+            .width(Length::Fill)
+            .style(move |_| {
+                container::background(p.panel)
+                    .border(Border::default().color(p.border).width(1).rounded(8))
+            });
+            sync_col = sync_col.push(pending_card);
+        }
+
+        let mut history_rows = column![].width(Length::Fill);
+        if synced.rows_desc.is_empty() {
+            history_rows = history_rows.push(
+                container(text(s.live_empty_doc_hint).size(14).color(p.muted)).padding([16, 16]),
+            );
+        } else {
+            for (index, row_item) in synced.rows_desc.iter().enumerate() {
+                let mut entry_col = column![].spacing(6);
+                let entry_top = row![
+                    math::scroll_formula(math::calculator_display(
+                        &row_item.input_parts,
+                        &row_item.input,
+                        17,
+                        p.text,
+                        false,
+                        None,
+                    )),
+                    Space::new().width(Length::Fill),
+                    quiet_action(
+                        s.live_copy_latex,
+                        Message::Live(live::Action::CopyLatex(index)),
+                        p,
+                    ),
+                    quiet_action(
+                        s.live_copy_to_calc,
+                        Message::Live(live::Action::CopyToCalculator(row_item.input.clone())),
+                        p,
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                entry_col = entry_col.push(entry_top);
+
+                for line in &row_item.interactive_output {
+                    entry_col = entry_col.push(
+                        text(line)
+                            .font(CODE)
+                            .size(13)
+                            .color(p.muted)
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                            .width(Length::Fill),
+                    );
+                }
+                if let Some(disp) = &row_item.display_result {
+                    let result_view: Element<'_, Message> = if matches!(
+                        row_item.display_result_parts.as_slice(),
+                        [math::Part::Text { .. }] | []
+                    ) {
+                        text(disp)
+                            .font(CODE)
+                            .size(16)
+                            .color(p.green)
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                            .width(Length::Fill)
+                            .into()
+                    } else {
+                        math::scroll_formula(math::calculator_display(
+                            &row_item.display_result_parts,
+                            disp,
+                            17,
+                            p.green,
+                            false,
+                            None,
+                        ))
+                    };
+                    entry_col = entry_col.push(result_view);
+                }
+                if let Some(full) = &row_item.full_result
+                    && row_item.display_result.as_deref() != Some(full.as_str())
+                {
+                    entry_col = entry_col.push(
+                        text(format!("{} {}", s.live_full_precision, full))
+                            .font(CODE)
+                            .size(12)
+                            .color(p.muted)
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                            .width(Length::Fill),
+                    );
+                }
+                history_rows = history_rows
+                    .push(
+                        container(entry_col.padding([10, 16]))
+                            .width(Length::Fill)
+                            .clip(true)
+                            .style(move |_| {
+                                container::background(if index == 0 { p.tint } else { p.panel })
+                            }),
+                    )
+                    .push(divider(p.border));
+            }
+        }
+
+        let history_header = row![
+            text(s.live_history_title)
+                .font(SEMIBOLD)
+                .size(14)
+                .color(p.text),
+            text(format!("  ({})", synced.watched_path))
+                .font(CODE)
+                .size(12)
+                .color(p.muted),
+            Space::new().width(Length::Fill),
+            text(format!("{}", synced.rows_desc.len()))
+                .font(CODE)
+                .size(12)
+                .color(p.muted),
+        ]
+        .padding([10, 16])
+        .align_y(Alignment::Center);
+
+        let history_card = panel(
+            column![
+                history_header,
+                divider(p.border),
+                scrollable(history_rows).height(Length::Fill),
+            ],
+            p.panel,
+            p.border,
+            8,
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true);
+        sync_col = sync_col.push(history_card);
+
+        if app.live.show_display {
+            let display_card: Element<'_, Message> = if let Some(frame) = &app.live.frame {
+                let transport_label = match app.live.transport {
+                    Some(ti_usb::LiveTransport::Presentation) => s.live_transport_presenter,
+                    Some(ti_usb::LiveTransport::ScreenRle) => s.live_transport_rle,
+                    None => s.live_status_streaming,
+                };
+                let meta = row![
+                    text(format!(
+                        "{transport_label} · {}x{} · #{} · {} ms",
+                        frame.width, frame.height, frame.frame_count, frame.latency_ms
+                    ))
+                    .size(11)
+                    .color(p.muted),
+                    Space::new().width(Length::Fill),
+                    text(s.live_readonly_hint).size(11).color(p.muted),
+                ]
+                .align_y(Alignment::Center);
+                let screen = container(Element::new(HandheldScreenWidget {
+                    width: frame.width,
+                    height: frame.height,
+                    bg_color: frame.bg_color,
+                    runs: std::sync::Arc::clone(&frame.runs),
+                    border_color: p.border,
+                }))
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .width(Length::Fill)
+                .height(Length::Fill);
+                container(column![screen, meta].spacing(8).height(Length::Fill))
+                    .padding(12)
+                    .width(360)
+                    .height(Length::Fill)
+                    .style(move |_| {
+                        container::background(p.panel)
+                            .border(Border::default().color(p.border).width(1).rounded(8))
+                    })
+                    .into()
+            } else {
+                container(
+                    text(s.live_display_waiting)
+                        .size(13)
+                        .color(p.muted)
+                        .align_x(Alignment::Center),
+                )
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .padding(16)
+                .width(360)
+                .height(Length::Fill)
+                .style(move |_| {
+                    container::background(p.panel)
+                        .border(Border::default().color(p.border).width(1).rounded(8))
+                })
+                .into()
+            };
+            row![sync_col, display_card]
+                .spacing(14)
+                .height(Length::Fill)
+                .into()
+        } else {
+            sync_col.into()
+        }
+    };
+
+    content(column![header, device_choices(app, p), toolbar, main_area])
+}
+
+struct HandheldScreenWidget {
+    width: u16,
+    height: u16,
+    bg_color: Color,
+    runs: std::sync::Arc<Vec<ScanRun>>,
+    border_color: Color,
+}
+
+impl Widget<Message, Theme, Renderer> for HandheldScreenWidget {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
+        let max = limits.max();
+        let aspect = f32::from(self.width.max(1)) / f32::from(self.height.max(1));
+        let max_w = max.width.min(640.0).max(160.0);
+        let max_h = max.height.min(480.0).max(120.0);
+        let (w, h) = if max_w / max_h > aspect {
+            (max_h * aspect, max_h)
+        } else {
+            (max_w, max_w / aspect)
+        };
+        layout::atomic(limits, w, h)
+    }
+
+    fn draw(
+        &self,
+        _: &Tree,
+        renderer: &mut Renderer,
+        _: &Theme,
+        _: &renderer::Style,
+        layout: Layout<'_>,
+        _: mouse::Cursor,
+        _: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let outer = Rectangle {
+            x: bounds.x - 4.0,
+            y: bounds.y - 4.0,
+            width: bounds.width + 8.0,
+            height: bounds.height + 8.0,
+        };
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: outer,
+                border: Border::default()
+                    .color(self.border_color)
+                    .width(1.0)
+                    .rounded(6.0),
+                ..Default::default()
+            },
+            self.bg_color,
+        );
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds,
+                ..Default::default()
+            },
+            self.bg_color,
+        );
+        let sx = bounds.width / f32::from(self.width.max(1));
+        let sy = bounds.height / f32::from(self.height.max(1));
+        for run in self.runs.iter() {
+            let x0 = (bounds.x + f32::from(run.x) * sx).floor();
+            let y0 = (bounds.y + f32::from(run.y) * sy).floor();
+            let x1 = (bounds.x + f32::from(run.x + run.w) * sx).ceil();
+            let y1 = (bounds.y + f32::from(run.y + 1) * sy).ceil();
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle {
+                        x: x0,
+                        y: y0,
+                        width: (x1 - x0).max(1.0),
+                        height: (y1 - y0).max(1.0),
+                    },
+                    ..Default::default()
+                },
+                run.color,
+            );
+        }
+    }
+}
+
+fn device_choices(app: &App, p: Palette) -> Row<'_, Message> {
+    let mut choices = Row::new().spacing(6);
+    if app.devices.len() > 1 {
+        for (index, device) in app.devices.iter().enumerate() {
+            choices = choices.push(action(
+                format!("{} · {}", device.label(), index + 1),
+                Message::SelectDeviceIndex(index),
+                app.selected_device == Some(device.id()),
+                p,
+            ));
+        }
+    }
+    choices
+}
+
 fn device(app: &App, p: Palette) -> Element<'_, Message> {
     let s = app.language.strings();
     let info = app
@@ -829,17 +1362,7 @@ fn device(app: &App, p: Palette) -> Element<'_, Message> {
     if !app.usb_busy {
         header_row = header_row.push(action(s.new_folder_btn, Message::Files(File::NewFolder), false, p));
     }
-    let mut choices = Row::new().spacing(6);
-    if app.devices.len() > 1 {
-        for (index, device) in app.devices.iter().enumerate() {
-            choices = choices.push(action(
-                format!("{} · {}", device.label(), index + 1),
-                Message::SelectDeviceIndex(index),
-                app.selected_device == Some(device.id()),
-                p,
-            ));
-        }
-    }
+    let choices = device_choices(app, p);
     let mut nav = row![
         icon::draw(Icon::Device, 18.0, p.green),
         container(
@@ -2058,6 +2581,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn live_calculator_navigation_is_below_the_calculator_only_while_connected() {
+        for (language, expected_label) in [
+            (Language::German, "Live-Rechner"),
+            (Language::English, "Live Calculator"),
+        ] {
+            let entries: Vec<_> = calculator_navigation(language.strings(), true)
+                .map(|(page, _, label)| (page, label))
+                .collect();
+            assert_eq!(entries[0].0, Page::Calculator);
+            assert_eq!(entries[1], (Page::LiveCalculator, expected_label));
+            assert_eq!(entries[2].0, Page::Variables);
+            assert_eq!(
+                calculator_navigation(language.strings(), false)
+                    .map(|(page, _, _)| page)
+                    .collect::<Vec<_>>(),
+                [Page::Calculator, Page::Variables]
+            );
+        }
+    }
+
+    #[test]
     fn both_popouts_capture_background_clicks_and_leave_interior_clicks_open() {
         let directory = tempfile::tempdir().unwrap();
         let mut app = App::test_app(directory.path());
@@ -2110,6 +2654,114 @@ pub(crate) mod tests {
                     if close {
                         assert!(matches!(messages[0], Message::Files(File::CloseModal)));
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn handheld_screen_widget_renders_offscreen_in_both_themes_and_languages() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::test_app(directory.path());
+        let mut renderer = renderer();
+        let size = Size::new(920.0, 610.0);
+        let viewport = Rectangle::with_size(size);
+
+        let mut rgb565 = vec![0xff_u8; 320 * 240 * 2];
+        rgb565[0..4].copy_from_slice(&[0x00, 0x00, 0x00, 0xf8]);
+        let frame = live::LiveFrame::from_screen(
+            ti_usb::ScreenFrame {
+                width: 320,
+                height: 240,
+                rgb565,
+            },
+            4,
+            18,
+        );
+        let (sid, _) = app.live.start();
+        app.live.frame = Some(frame);
+        app.live.apply_event(live::LiveEvent::DocumentSynced {
+            session_id: sid,
+            path: live::default_live_path(),
+            snapshot: ti_tns::CalculatorSnapshot {
+                document_settings: ti_tns::CalculatorSettings {
+                    angle_mode: Some(ti_basic::AngleMode::Degree),
+                    ..Default::default()
+                },
+                effective_settings: ti_tns::CalculatorSettings {
+                    angle_mode: Some(ti_basic::AngleMode::Degree),
+                    ..Default::default()
+                },
+                pending_expression: "((1)/(2))+".into(),
+                pending_cursor: Some(10),
+                rows: vec![ti_tns::CalculatorRow {
+                    problem: 1,
+                    widget: 1,
+                    input: "14+3".into(),
+                    executed: Some("14+3".into()),
+                    display_result: Some("17".into()),
+                    full_result: None,
+                    interactive_output: Vec::new(),
+                    context: Default::default(),
+                    settings: Default::default(),
+                }],
+            },
+            digest: [1u8; 32],
+            size: 1529,
+            synced_at_unix_ms: 42,
+            latency_ms: 14,
+        });
+
+        for language in [Language::German, Language::English] {
+            app.language = language;
+            for dark in [false, true] {
+                app.dark_mode = dark;
+                let mut screen_widget = Element::new(HandheldScreenWidget {
+                    width: 320,
+                    height: 240,
+                    bg_color: Color::WHITE,
+                    runs: std::sync::Arc::clone(&app.live.frame.as_ref().unwrap().runs),
+                    border_color: palette(dark).border,
+                });
+                let mut tree = Tree::new(&screen_widget);
+                let node = screen_widget.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, size),
+                );
+                let layout = Layout::new(&node);
+                assert!((layout.bounds().width / layout.bounds().height - 320.0 / 240.0).abs() < 0.02);
+                screen_widget.as_widget().draw(
+                    &tree,
+                    &mut renderer,
+                    &theme(&app),
+                    &renderer::Style::default(),
+                    layout,
+                    mouse::Cursor::Unavailable,
+                    &viewport,
+                );
+
+                // Verify live_calculator layout both with display hidden and visible.
+                app.live.show_display = false;
+                {
+                    let mut page_widget = live_calculator(&app, palette(dark));
+                    let mut page_tree = Tree::new(&page_widget);
+                    let _ = page_widget.as_widget_mut().layout(
+                        &mut page_tree,
+                        &renderer,
+                        &layout::Limits::new(Size::ZERO, size),
+                    );
+                }
+
+                app.live.show_display = true;
+                {
+                    let mut page_with_display = live_calculator(&app, palette(dark));
+                    let mut display_tree = Tree::new(&page_with_display);
+                    let _ = page_with_display.as_widget_mut().layout(
+                        &mut display_tree,
+                        &renderer,
+                        &layout::Limits::new(Size::ZERO, size),
+                    );
                 }
             }
         }

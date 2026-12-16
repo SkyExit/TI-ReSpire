@@ -2,6 +2,11 @@
 
 This history summarizes the changes recorded in each beta version. The next version is still in development.
 
+## v0.7.0-BETA
+
+- The **Live Calculator** preview syncs saved calculations from a USB-connected TI-Nspire CX II. Create or select a Calculator document and press **Ctrl+S** on the handheld after calculating. The `get_live_handheld` MCP tool can read the saved inputs and results when the MCP client uses the updated CLI.
+- Use **Copy LaTeX** on a synced row to copy the input and the handheld's displayed result together with any program output.
+
 ## v0.6.0-BETA
 
 - The main window opens at 1230 × 960 logical pixels so the calculator keypad fits in the default view.

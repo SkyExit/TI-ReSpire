@@ -1,5 +1,6 @@
-//! File access over the TI-Nspire CX II's normal USB document service.
+//! File access and live presentation over the TI-Nspire CX II's USB services.
 
+mod screen;
 mod transaction;
 mod wire;
 
@@ -11,6 +12,11 @@ use nusb::hotplug::HotplugWatch;
 
 pub use nusb::DeviceId;
 pub use nusb::hotplug::HotplugEvent;
+pub use screen::{
+    LiveTransport, PresentationStream, PresentationUpdate, SCREEN_HEIGHT, SCREEN_WIDTH,
+    ScreenFrame, apply_xor_delta, decode_rle2_32bit, decode_screen_rle8, decode_screen_rle32,
+    grayscale4_to_rgb565, parse_key_tokens,
+};
 pub use transaction::{Expected, digest};
 
 use wire::{Link, MAX_PAYLOAD};

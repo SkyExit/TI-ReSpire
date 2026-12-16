@@ -76,6 +76,51 @@ fn main() -> Result<()> {
         ["entry", file, entry] => {
             io::stdout().write_all(&open(file)?.entry(entry)?)?;
         }
+        ["scratchpad-reference", file] => {
+            let snap = open(file)?.calculator_snapshot()?;
+            let rows: Vec<_> = snap
+                .rows
+                .into_iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "problem": row.problem,
+                        "widget": row.widget,
+                        "input": row.input,
+                        "executed": row.executed,
+                        "display_result": row.display_result,
+                        "full_result": row.full_result,
+                        "interactive_output": row.interactive_output,
+                        "settings": {
+                            "angle_mode": row.settings.angle_mode,
+                            "calc_mode": row.settings.calc_mode,
+                            "complex_format": row.settings.complex_format,
+                        },
+                        "context": row.context,
+                    })
+                })
+                .collect();
+            let mut output = io::stdout().lock();
+            serde_json::to_writer_pretty(
+                &mut output,
+                &serde_json::json!({
+                    "source": "saved_tns",
+                    "document_settings": {
+                        "angle_mode": snap.document_settings.angle_mode,
+                        "calc_mode": snap.document_settings.calc_mode,
+                        "complex_format": snap.document_settings.complex_format,
+                    },
+                    "effective_settings": {
+                        "angle_mode": snap.effective_settings.angle_mode,
+                        "calc_mode": snap.effective_settings.calc_mode,
+                        "complex_format": snap.effective_settings.complex_format,
+                    },
+                    "pending_expression": snap.pending_expression,
+                    "pending_cursor": snap.pending_cursor,
+                    "calculations": rows,
+                }),
+            )?;
+            writeln!(output)?;
+        }
         ["run", file, expression] => {
             let file_path = Path::new(file);
             let document = open(file)?;
@@ -171,6 +216,22 @@ fn main() -> Result<()> {
             )?;
             println!("Übertragung und Rückleseprüfung abgeschlossen");
         }
+        ["screenshot", target] => {
+            let frame = connect()?.screenshot()?;
+            let png = frame.to_png();
+            std::fs::write(target, &png)?;
+            println!("{}x{} · {} Bytes -> {target}", frame.width, frame.height, png.len());
+        }
+        ["live-probe"] => {
+            run_live_probe(None, 1)?;
+        }
+        ["live-probe", target] => {
+            run_live_probe(Some(target), 1)?;
+        }
+        ["live-probe", target, count] => {
+            let count = count.parse::<usize>().context("Ungültige Frame-Anzahl")?.clamp(1, 60);
+            run_live_probe(Some(target), count)?;
+        }
         _ => {
             println!(
                 "TI-ReSpire {}\n\
@@ -180,13 +241,37 @@ fn main() -> Result<()> {
                 build DOKUMENT.tns QUELLE [QUELLE …]\n\
                 inspect DOKUMENT.tns\n\
                 entry DOKUMENT.tns Document.xml\n\
+                scratchpad-reference DOKUMENT.tns\n\
                 run DOKUMENT.tns AUSDRUCK\n\
                 devices | device-info | device-list PFAD | device-stat PFAD\n\
+                screenshot ZIEL.png | live-probe [ZIEL.png [ANZAHL]]\n\
                 pull GERÄTEPFAD DOKUMENT.tns | push DOKUMENT.tns GERÄTEPFAD",
                 env!("CARGO_PKG_VERSION")
             );
         }
     }
+    Ok(())
+}
+
+fn run_live_probe(target: Option<&str>, count: usize) -> Result<()> {
+    let mut session = connect()?;
+    let mut stream = session.open_presentation();
+    let mut last_png = Vec::new();
+    for i in 1..=count {
+        let update = stream.next_frame(50)?;
+        if i == count && target.is_some() {
+            last_png = update.frame.to_png();
+        }
+        println!(
+            "frame={i}/{count} keyframe={} {}x{} keys={:?}",
+            update.is_keyframe, update.frame.width, update.frame.height, update.keys
+        );
+    }
+    if let Some(path) = target {
+        std::fs::write(path, &last_png)?;
+        println!("saved {} Bytes -> {path}", last_png.len());
+    }
+    let _ = stream.close();
     Ok(())
 }
 

@@ -28,6 +28,21 @@ Inspect the current calculator state at any time with **`get_workspace_status`**
 - `variables`: session globals (including `ans` / numeric/symbolic variables)
 - `user_routines`: session-local `Define`d functions/programs
 
+`handheld_scratchpad` reports the status of the physical USB device:
+- `desktop_required`: desktop bridge unavailable (when querying `get_workspace_status` offline).
+- `disconnected`: no selected USB handheld.
+- `idle` / `connecting` / `streaming` / `paused_for_usb` / `error`: live handheld mirroring state when a CX II is selected, including `device`, `os`, `transport` (`"presentation_0x4052"` or `"screen_rle_0x4024"`), `frame_count`, `key_count`, and the latest `recent_keys`.
+
+**Read calculations from the USB handheld**
+
+1. Connect the CX II and open **Live Calculator**. Use **Create live.tns on Device** to create a Calculator page in `/live.tns` at the root of the handheld. You can also select an existing Calculator document from the picker.
+2. Open that document on the handheld. Submit a calculation with **Enter**, then press **Ctrl+S** on the handheld. Start Live Sync for automatic refreshes or use **Sync Now**.
+3. Call **`get_live_handheld`** with `{"path":"/live.tns"}` to fetch the saved file on demand. The `calculations` array contains each saved `input`, `display_result`, `full_result`, and `interactive_output`. Match the handheld's displayed value with `display_result`.
+
+The file sync reads saved document contents, including `pending_expression` when the saved page contains it. Unsaved keystrokes and the native Scratchpad editor buffer are unavailable as structured text. Set `include_image` to `true` to request a 320×240 PNG. A screenshot can show the current display, including visible unsaved input.
+
+Use **Copy LaTeX** on a saved row in **Live Calculator** to copy the input and handheld output together. The display value keeps the handheld's digits and notation. The export uses the stored full result when only that result is available, and uses `amsmath` for the display block.
+
 ### Stateful vs. Isolated `run_expression`
 - **`use_session: true`**: Executes inside the persistent calculator session (visible in the desktop Calculator UI in live mode; persists globals, `ans`, mode changes, and inline `Define`d routines across calls). Also required when testing stateful TI-Nspire programs (such as `statik_v2.tns`: run `assemblierung()`, then `kraftvektor_s()`).
 - **`use_session: false` (default)**: Clones the current calculator settings and runs isolated without mutating the persistent session.
@@ -138,6 +153,7 @@ Unless the user explicitly requests a different structure, follow these conventi
 | `run_expression` | Evaluates any CAS expression, session command, library routine, or interactive `Request` program (`inputs`, `angle_mode`, `calc_mode`, `complex_format`, `use_session`). |
 | `reset_calculator` | Clears persistent calculator session state and optionally sets CAS modes. |
 | `save_document` | Compiles and saves a single routine (`routine`) or the entire document as a `.tns` file in both live and offline modes (never overwrites a different existing file). |
+| `get_live_handheld` | Reads exact synced calculations, results, settings, and any pending expression over `0x4060` from the watched Calculator `.tns` document (default `/live.tns`) on a connected CX II; optionally includes a 320×240 PNG screenshot when `include_image: true`. |
 
 ### Examples
 
