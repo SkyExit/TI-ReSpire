@@ -21,7 +21,7 @@ In the calculator view, use your keyboard or the on-screen keys. The up and down
 | Ubuntu x86-64 | `.deb`, built on Ubuntu 24.04 |
 | Fedora x86-64 | `.rpm`, built on Fedora 44 |
 | CachyOS and Arch x86-64 | `.pkg.tar.zst` |
-| macOS Intel and Apple Silicon | Manual build recipe for a universal `.dmg` on macOS 12 or later |
+| macOS Intel and Apple Silicon | Universal `.dmg` for macOS 12 or later |
 
 On Windows, TI-ReSpire uses the existing WinUSB binding. Close TI-Nspire Student Software before transferring files if it has the device open. On Linux, the package installs the udev rule for the CX II. Reconnect the handheld after installation so the rule takes effect in the active desktop session.
 
@@ -40,9 +40,21 @@ Use `ti-respire-cli` to test without the desktop app. `inspect` lists saved defi
 
 ## Build a release locally
 
-Both scripts in the project root build the app and CLI in release mode and write the installer to `.dist/`.
+The commands below compile both the app and CLI in release mode and write the installer to `.dist/`.
 
 - On **Windows**, double-click `build-windows.bat` or run it in `cmd.exe`. The script detects x64 or ARM64. Use `build-windows.bat x64` or `build-windows.bat arm64` to select the target explicitly. You need Rust with the matching MSVC target and MSVC Build Tools. If WiX is missing, the script installs WiX 5.0.2 with the .NET SDK.
 - On **Linux x86-64**, run `./build-linux.sh`. The script builds a `.deb` on Debian and Ubuntu, an `.rpm` on Fedora, and a `.pkg.tar.zst` on Arch and CachyOS. To select a format explicitly, pass `deb`, `rpm`, or `arch`. You need Rust, a native linker, and the tools for your package format. Debian packages require `dpkg-deb` and `objdump`. Fedora packages require `rpmbuild` and the systemd RPM macros. Arch packages require `makepkg` and the dependencies in `packaging/linux/PKGBUILD`.
 
-GitHub Actions builds and tests the supported Windows and Linux packages. On a push to the default branch, it uploads successful builds to a draft for the Cargo workspace version and takes the release description from [Patchnotes.md](docs/Patchnotes.md). Hardware acceptance tests require a connected CX II. [Repository workflow](workflow.md)
+- On **macOS**, install the Xcode Command Line Tools and build both Rust targets from the project root:
+
+  ```sh
+  rustup target add aarch64-apple-darwin x86_64-apple-darwin
+  export MACOSX_DEPLOYMENT_TARGET=12.0
+  cargo build --workspace --locked --release --target aarch64-apple-darwin
+  cargo build --workspace --locked --release --target x86_64-apple-darwin
+  bash packaging/macos/package.sh target/aarch64-apple-darwin/release target/x86_64-apple-darwin/release .dist
+  ```
+
+  The universal disk image contains the app and CLI and uses ad-hoc code signing.
+
+GitHub Actions builds and tests the supported Windows, Linux, and macOS packages. On a push to the default branch, it uploads successful builds to a draft for the Cargo workspace version and takes the release description from [Patchnotes.md](docs/Patchnotes.md). Hardware acceptance tests require a connected CX II. [Repository workflow](workflow.md)

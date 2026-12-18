@@ -13,6 +13,7 @@ PACKAGE_FORMATS = {
     "ubuntu-amd64": "deb",
     "fedora-x86_64": "rpm",
     "arch-x86_64": "pkg.tar.zst",
+    "macos-universal": "dmg",
 }
 
 

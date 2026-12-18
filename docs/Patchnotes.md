@@ -6,6 +6,7 @@ This history summarizes the changes recorded in each beta version. The next vers
 
 - The **Live Calculator** preview syncs saved calculations from a USB-connected TI-Nspire CX II. Create or select a Calculator document and press **Ctrl+S** on the handheld after calculating. The `get_live_handheld` MCP tool can read the saved inputs and results when the MCP client uses the updated CLI.
 - Use **Copy LaTeX** on a synced row to copy the input and the handheld's displayed result together with any program output.
+- Restored Linux installation package builds and added a universal macOS disk image for Intel and Apple Silicon Macs.
 
 ## v0.6.0-BETA
 
