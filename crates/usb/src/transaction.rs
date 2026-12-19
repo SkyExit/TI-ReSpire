@@ -48,12 +48,14 @@ impl Remote for Session {
     }
 
     fn read(&mut self, path: &DevicePath) -> Result<Vec<u8>> {
-        self.download(path)
+        let mut data = Vec::new();
+        self.download_file(path, &mut data)?;
+        Ok(data)
     }
 
     fn hash(&mut self, path: &DevicePath) -> Result<[u8; 32]> {
         let mut writer = HashWriter(Sha256::new());
-        self.download_into(path, &mut writer)?;
+        self.download_file(path, &mut writer)?;
         Ok(writer.0.finalize().into())
     }
 
@@ -115,7 +117,7 @@ pub(super) fn upload(
     expected: Expected,
     data: &[u8],
     backup: impl FnOnce(&[u8]) -> io::Result<()>,
-) -> Result<()> {
+) -> Result<bool> {
     let target_hash = digest(data);
     match expected {
         Expected::Content(hash) => {
@@ -124,7 +126,7 @@ pub(super) fn upload(
                 return Err(Error::Conflict(path.clone()));
             }
             if hash == target_hash {
-                return Ok(());
+                return Ok(false);
             }
             backup(&previous)?;
         }
@@ -178,8 +180,9 @@ pub(super) fn upload(
         remote
             .rm(&old)
             .map_err(|error| recovery(path, &old, error))?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]

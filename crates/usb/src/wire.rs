@@ -172,10 +172,13 @@ impl FrameBuffer {
         if checksum(&self.bytes[..size]) != u16::MAX {
             return self.reject("Falsche NNSE-Prüfsumme", size);
         }
-        // A full-size message can end with an extra zero pad byte before the end
-        // of the USB transfer or before the next consecutive frame.
+        // TI-OS can add an extra pad byte to 64-byte-aligned frames. The
+        // trailing value is not part of the checksummed message (observed 0xff
+        // after a 576-byte screen frame and zero after full-size frames).
         let bytes: Vec<u8> = self.bytes.drain(..size).collect();
-        if size >= MAX_FRAME && self.bytes.first() == Some(&0) {
+        if size.is_multiple_of(64) && self.bytes.len() == 1 {
+            self.bytes.clear();
+        } else if size >= MAX_FRAME && self.bytes.first() == Some(&0) {
             let drop_pad = if self.bytes.len() == 1 {
                 true
             } else if self.bytes.len() > OUTER {
@@ -451,6 +454,19 @@ impl Link {
         }
     }
 
+    pub fn drain_pending(&mut self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.read_frame(deadline) {
+                Ok(bytes) => {
+                    self.handle_frame(bytes)?;
+                }
+                Err(Error::Timeout) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     pub fn next_port(&self) -> u16 {
         0x8000 | (NEXT_PORT.fetch_add(1, Ordering::Relaxed) & 0x7fff)
     }
@@ -564,6 +580,23 @@ mod tests {
         input.bytes.extend_from_slice(&ack);
         assert_eq!(input.take_frame().unwrap(), Some(ack.to_vec()));
         assert!(input.check().is_ok());
+    }
+
+    #[test]
+    fn aligned_short_nnse_frame_accepts_nonzero_padding() {
+        let data = navnet(0x4024, 0x8001, &vec![0x42; 544]).unwrap();
+        let short = frame([0, STREAM, HANDHELD, COMPUTER, 0, 1], 0x123, &data);
+        assert_eq!(short.len(), 576);
+        let mut input = FrameBuffer {
+            bytes: short.clone(),
+            fatal_error: None,
+        };
+        input.bytes.push(0xff);
+        assert_eq!(input.take_frame().unwrap(), Some(short));
+        assert!(input.bytes.is_empty());
+        let ack = frame([0, STREAM | ACK, HANDHELD, COMPUTER, 0, 0], 0x124, &[]);
+        input.bytes.extend_from_slice(&ack);
+        assert_eq!(input.take_frame().unwrap(), Some(ack));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! File access and live presentation over the TI-Nspire CX II's USB services.
 
+mod notification;
 mod screen;
 mod transaction;
 mod wire;
@@ -348,6 +349,12 @@ impl Session {
     }
 
     pub fn download_into(&mut self, path: &DevicePath, destination: &mut impl Write) -> Result<()> {
+        self.download_file(path, destination)?;
+        self.dismiss_transfer_dialog(false);
+        Ok(())
+    }
+
+    fn download_file(&mut self, path: &DevicePath, destination: &mut impl Write) -> Result<()> {
         path.tns()?;
         self.link.service(FILE_SERVICE, |service| {
             let mut request = vec![0x07, 1];
@@ -432,6 +439,8 @@ impl Session {
         backup: impl FnOnce(&[u8]) -> io::Result<()>,
     ) -> Result<()> {
         path.tns()?;
-        transaction::upload(self, path, expected, data, backup)
+        let removed_previous = transaction::upload(self, path, expected, data, backup)?;
+        self.dismiss_transfer_dialog(removed_previous);
+        Ok(())
     }
 }

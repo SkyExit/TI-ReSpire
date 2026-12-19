@@ -2,6 +2,11 @@
 
 This history summarizes the changes recorded in each beta version. The next version is still in development.
 
+## v0.7.1-BETA
+
+- TI-ReSpire automatically dismisses recognized German TI-OS transfer confirmations on supported CX II handhelds after successful uploads, downloads, and live document synchronization. Upload verification, including temporary-file cleanup when replacing a document, is covered.
+- Fixed USB screen captures containing an extra padding byte after a short aligned NNSE frame.
+
 ## v0.7.0-BETA
 
 - The **Live Calculator** preview syncs saved calculations from a USB-connected TI-Nspire CX II. Create or select a Calculator document and press **Ctrl+S** on the handheld after calculating. The `get_live_handheld` MCP tool can read the saved inputs and results when the MCP client uses the updated CLI.
